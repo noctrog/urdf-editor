@@ -567,3 +567,109 @@ TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_link_
     null_col.execute();
     null_col.undo();
 }
+
+TEST_CASE("CreateJointCommand preserves node identity on redo, deduplicates names, and runs FK") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    root->w_T_l = MatrixTranslate(3.0f, 4.0f, 5.0f);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    CommandBuffer cb;
+    cb.add(std::make_shared<CreateJointCommand>("new_joint", root, robot));
+    cb.add(std::make_shared<CreateJointCommand>("new_joint", root, robot));
+    cb.execute();
+
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[0]->joint.name == "new_joint");
+    CHECK(root->children[1]->joint.name == "new_joint_1");
+    CHECK(root->children[0]->child->link.name == "new_link");
+    CHECK(root->children[1]->child->link.name == "new_link_1");
+
+    // FK must have positioned the newly created child links at parent's world transform.
+    CHECK(root->children[0]->child->w_T_l.m12 == doctest::Approx(3.0f));
+    CHECK(root->children[0]->child->w_T_l.m13 == doctest::Approx(4.0f));
+    CHECK(root->children[0]->child->w_T_l.m14 == doctest::Approx(5.0f));
+
+    // Undo and redo must restore the exact same JointNode/LinkNode instances.
+    urdf::JointNodePtr second_joint = root->children[1];
+    urdf::LinkNodePtr second_link = second_joint->child;
+    cb.undo();
+    REQUIRE(root->children.size() == 1);
+    cb.redo();
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[1] == second_joint);
+    CHECK(root->children[1]->child == second_link);
+
+    // Deleting the first joint and adding another must not collide with remaining "new_joint_1".
+    urdf::TreeNodePtr sel = root->children[0];
+    urdf::OriginRawPtr origin_ptr = nullptr;
+    cb.add(std::make_shared<DeleteJointCommand>(root->children[0], robot, sel, origin_ptr));
+    cb.add(std::make_shared<CreateJointCommand>("new_joint", root, robot));
+    cb.execute();
+
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[0]->joint.name != root->children[1]->joint.name);
+    CHECK(root->children[0]->child->link.name != root->children[1]->child->link.name);
+}
+
+TEST_CASE("DeleteCollisionCommand undo updates restored collision transform via FK") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    root->w_T_l = MatrixTranslate(2.0f, 3.0f, 4.0f);
+
+    urdf::Collision col;
+    col.origin = urdf::Origin(Vector3{0.5f, -0.5f, 1.0f}, Vector3{0.0f, 0.0f, 0.0f});
+    // Use nonexistent mesh so generateModelSafely stays headless without an OpenGL context.
+    col.geometry.type = std::make_shared<urdf::Mesh>("/nonexistent/collision.stl");
+    root->link.collision.push_back(col);
+    root->collision_models.push_back(Model{});
+    urdf::Robot::forwardKinematics(root);
+
+    urdf::OriginRawPtr selected_origin = &*root->link.collision[0].origin;
+    DeleteCollisionCommand cmd(root, 0, selected_origin);
+    cmd.execute();
+    CHECK(root->link.collision.empty());
+    CHECK(selected_origin == nullptr);
+
+    cmd.undo();
+    REQUIRE(root->collision_models.size() == 1);
+    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(2.5f));
+    CHECK(root->collision_models[0].transform.m13 == doctest::Approx(2.5f));
+    CHECK(root->collision_models[0].transform.m14 == doctest::Approx(5.0f));
+}
+
+TEST_CASE("DeleteMaterialCommand undo is a no-op when target material did not exist") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    DeleteMaterialCommand cmd(robot, "missing_mat");
+    cmd.execute();
+    cmd.undo();
+    CHECK(robot->getMaterials().empty());
+}
+
+TEST_CASE("RenameMaterialCommand updates material key, visual references, and undo") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    attachMockVisual(root, "v0");
+    root->link.visual[0].material_name = "old_mat";
+
+    urdf::Material mat;
+    mat.name = "old_mat";
+    mat.rgba = Vector4{0.2f, 0.4f, 0.6f, 1.0f};
+    mat.texture_file = "tex.png";
+    mat.resolved_texture_file = "/dir/tex.png";
+    auto robot = std::make_shared<urdf::Robot>(root, std::map<std::string, urdf::Material>{
+                                                         {"old_mat", mat},
+                                                     });
+
+    RenameMaterialCommand cmd(robot, "old_mat", "new_mat");
+    cmd.execute();
+    CHECK(robot->getMaterials().count("old_mat") == 0);
+    REQUIRE(robot->getMaterials().count("new_mat") == 1);
+    CHECK(robot->getMaterials().at("new_mat").name == "new_mat");
+    CHECK(*robot->getMaterials().at("new_mat").texture_file == "tex.png");
+    CHECK(*root->link.visual[0].material_name == "new_mat");
+
+    cmd.undo();
+    CHECK(robot->getMaterials().count("new_mat") == 0);
+    REQUIRE(robot->getMaterials().count("old_mat") == 1);
+    CHECK(*root->link.visual[0].material_name == "old_mat");
+}

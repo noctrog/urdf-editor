@@ -530,7 +530,9 @@ void App::drawScene(Rectangle viewport) {
     // TODO(ramon): links can't be selected. Select instead visual, collision,
     // inertial and modify it's origin, if it exists. const auto selected_link =
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
+    std::optional<urdf::Origin> pre_gizmo_origin;
     if (selected_link and selected_link_origin_) {
+        pre_gizmo_origin = *selected_link_origin_;
         // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
         const Matrix& w_t_l = selected_link->w_T_l;
         Matrix l_t_o = selected_link_origin_->toMatrix();
@@ -561,6 +563,7 @@ void App::drawScene(Rectangle viewport) {
     if (selected_joint and selected_joint->joint.origin) {
         if (auto parent_link = selected_joint->parent.lock()) {
             urdf::Origin& joint_origin = *selected_joint->joint.origin;
+            pre_gizmo_origin = joint_origin;
 
             // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
             const Matrix& w_t_p = parent_link->w_T_l;
@@ -593,15 +596,15 @@ void App::drawScene(Rectangle viewport) {
     bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
 
     if (!was_active && is_active) {
-        // Drag just started — snapshot the origin and a container-safe resolver
+        // Drag just started — snapshot the pre-update origin and a container-safe resolver
         if (selected_link && selected_link_origin_) {
             gizmo_drag_origin_ = selected_link_origin_;
             gizmo_drag_resolver_ = originResolverForSelection();
-            snapshot_gizmo_origin_ = *selected_link_origin_;
+            snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_link_origin_);
         } else if (selected_joint && selected_joint->joint.origin) {
             gizmo_drag_origin_ = &(*selected_joint->joint.origin);
             gizmo_drag_resolver_ = originResolverForSelection();
-            snapshot_gizmo_origin_ = *selected_joint->joint.origin;
+            snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_joint->joint.origin);
         }
     }
 
@@ -896,7 +899,7 @@ void App::handleShortcuts() {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
         if (link_node) {
             command_buffer_.add(
-                std::make_shared<CreateJointCommand>("New Joint", link_node, robot_));
+                std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
         }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
@@ -957,7 +960,7 @@ void App::drawToolbar() {
             if (ImGui::MenuItem("Create Joint", fmt::format("{}+J", kModName).c_str(), false,
                                 link_node != nullptr)) {
                 command_buffer_.add(
-                    std::make_shared<CreateJointCommand>("New Joint", link_node, robot_));
+                    std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
             }
             bool can_duplicate = link_node && !link_node->parent.expired();
             if (ImGui::MenuItem("Duplicate", nullptr, false, can_duplicate)) {
@@ -1840,7 +1843,8 @@ void App::menuGeometry(const ModelTarget& target) {
                                 std::filesystem::is_regular_file(gmesh->resolved_path)) {
                                 *mod = gmesh->generateGeometry();
                             }
-                            if (mod->materialCount > 0 && mod->materials != nullptr) {
+                            if (target.is_visual && mod->materialCount > 0 &&
+                                mod->materials != nullptr) {
                                 mod->materials[0].shader = shader_;
                                 if (has_mat_map && mod->materials[0].maps != nullptr) {
                                     mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
@@ -1952,12 +1956,13 @@ void App::inputColorEdit4Undoable(const char* label, Vector4& color,
 void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
                                               std::function<Vector4*()> resolver,
                                               std::function<void()> post_action) {
+    const Vector4 pre = color;
     float c[4] = {color.x, color.y, color.z, color.w};
     if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
         color = Vector4{c[0], c[1], c[2], c[3]};
         if (post_action) post_action();
     }
-    if (ImGui::IsItemActivated()) snapshot_vec4_ = color;
+    if (ImGui::IsItemActivated()) snapshot_vec4_ = pre;
     if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec4_) {
         command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector4>>(
             std::move(resolver), *snapshot_vec4_, color, std::move(post_action)));

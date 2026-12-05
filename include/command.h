@@ -166,6 +166,7 @@ class JointChangeParentCommand : public Command {
 class CreateJointCommand : public Command {
    public:
     CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent, urdf::RobotPtr& robot);
+    ~CreateJointCommand() override;
     void execute() override;
     void undo() override;
 
@@ -174,6 +175,7 @@ class CreateJointCommand : public Command {
     urdf::LinkNodePtr parent_;
     urdf::JointNodePtr new_joint_;
     urdf::RobotPtr& robot_;
+    bool attached_ = false;
 };
 
 // Deletes a joint and its entire child subtree from the tree.
@@ -452,6 +454,7 @@ class DeleteMaterialCommand : public Command {
     urdf::RobotPtr& robot_;
     std::string name_;
     urdf::Material saved_material_;
+    bool deleted_ = false;
 };
 
 // Renames a link and updates parent/child references in every joint.

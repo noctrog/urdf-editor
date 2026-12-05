@@ -401,6 +401,8 @@ class Robot {
     void loadTextures();
     // Replaces the GPU texture for one material after its texture path changes.
     void reloadTexture(const std::string& material_name);
+    // Moves a cached GPU texture entry when a material is renamed.
+    void renameTexture(const std::string& old_name, const std::string& new_name);
 
    private:
     // Loads and caches the texture referenced by one material.

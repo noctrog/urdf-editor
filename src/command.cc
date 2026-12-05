@@ -6,6 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <loguru.hpp>
+#include <set>
 #include <utility>
 
 static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root) {
@@ -43,7 +44,7 @@ static Model generateModelSafely(const urdf::GeometryTypePtr& geom) {
 }
 
 template <typename Fn>
-static void rebuildPrimitiveModel(Model* mod, const Shader& shader, Fn&& generate) {
+static void rebuildPrimitiveModel(Model* mod, bool is_visual, const Shader& shader, Fn&& generate) {
     if (!mod) return;
     const bool has_mat_map =
         mod->materialCount > 0 && mod->materials != nullptr && mod->materials[0].maps != nullptr;
@@ -58,9 +59,11 @@ static void rebuildPrimitiveModel(Model* mod, const Shader& shader, Fn&& generat
     *mod = generate();
 
     if (mod->materialCount > 0 && mod->materials != nullptr) {
-        mod->materials[0].shader = shader;
-        if (has_mat_map && mod->materials[0].maps != nullptr) {
-            mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+        if (is_visual) {
+            mod->materials[0].shader = shader;
+            if (has_mat_map && mod->materials[0].maps != nullptr) {
+                mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+            }
         }
     }
     mod->transform = t;
@@ -269,55 +272,61 @@ void JointChangeParentCommand::undo() {
     if (robot_) robot_->forwardKinematics();
 }
 
+static std::string makeUniqueName(const std::string& base, const std::set<std::string>& existing) {
+    if (existing.count(base) == 0) return base;
+    for (int i = 1;; ++i) {
+        std::string candidate = fmt::format("{}_{}", base, i);
+        if (existing.count(candidate) == 0) return candidate;
+    }
+}
+
 CreateJointCommand::CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent,
                                        urdf::RobotPtr& robot)
     : joint_name_(joint_name), parent_(parent), robot_(robot) {}
 
+CreateJointCommand::~CreateJointCommand() {
+    if (new_joint_ && !attached_) {
+        unloadSubtreeModels(new_joint_->child);
+    }
+}
+
 void CreateJointCommand::execute() {
-    // Count existing generated names to choose deterministic, human-readable names.
-    int new_link_count = 0;
-    int new_joint_count = 0;
-    std::deque<urdf::LinkNodePtr> deq{robot_->getRoot()};
-    while (not deq.empty()) {
-        auto current_link = deq.front();
-        deq.pop_front();
+    if (!parent_ || !robot_ || attached_) return;
 
-        new_link_count +=
-            static_cast<int>(current_link->link.name.find("New link") != std::string::npos);
+    if (!new_joint_) {
+        std::set<std::string> link_names;
+        std::set<std::string> joint_names;
+        robot_->forEveryLink([&](const urdf::LinkNodePtr& l) { link_names.insert(l->link.name); });
+        robot_->forEveryJoint(
+            [&](const urdf::JointNodePtr& j) { joint_names.insert(j->joint.name); });
 
-        for (const auto& joint : current_link->children) {
-            new_joint_count +=
-                static_cast<int>(joint->joint.name.find(joint_name_) != std::string::npos);
-            deq.push_back(joint->child);
-        }
+        const std::string resolved_joint_name = makeUniqueName(joint_name_, joint_names);
+        const std::string new_link_name = makeUniqueName("new_link", link_names);
+
+        urdf::LinkNodePtr child =
+            std::make_shared<urdf::LinkNode>(urdf::Link{new_link_name}, nullptr);
+
+        // The joint and link form an inseparable parent-to-child tree edge.
+        new_joint_ = std::make_shared<urdf::JointNode>(
+            urdf::JointNode{urdf::Joint(resolved_joint_name.c_str(), parent_->link.name.c_str(),
+                                        new_link_name.c_str(), "fixed"),
+                            parent_, child});
+        child->parent = new_joint_;
     }
 
-    // Avoid collisions because URDF link and joint names must be unique.
-    std::string resolved_joint_name = joint_name_;
-    if (new_joint_count > 0) resolved_joint_name += fmt::format(" {}", new_joint_count);
-
-    std::string new_link_name =
-        (new_link_count == 0) ? "New link" : fmt::format("New link {}", new_link_count);
-    urdf::LinkNodePtr child = std::make_shared<urdf::LinkNode>(urdf::Link{new_link_name}, nullptr);
-
-    // The joint and link form an inseparable parent-to-child tree edge.
-    new_joint_ = std::make_shared<urdf::JointNode>(
-        urdf::JointNode{urdf::Joint(resolved_joint_name.c_str(), parent_->link.name.c_str(),
-                                    new_link_name.c_str(), "fixed"),
-                        parent_, child});
-
-    child->parent = new_joint_;
-
     parent_->children.push_back(new_joint_);
+    attached_ = true;
+    robot_->forwardKinematics();
 }
 
 void CreateJointCommand::undo() {
-    if (!parent_ || !new_joint_) return;
+    if (!attached_ || !parent_ || !new_joint_) return;
     auto it = std::find(parent_->children.begin(), parent_->children.end(), new_joint_);
     if (it != parent_->children.end()) {
         parent_->children.erase(it);
     }
-    new_joint_.reset();
+    attached_ = false;
+    if (robot_) robot_->forwardKinematics();
 }
 
 DeleteJointCommand::DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
@@ -462,7 +471,7 @@ void ChangeGeometryCommand::applyGeometry(const urdf::GeometryTypePtr& geom) {
     UnloadModel(*mod);
     *mod = generateModelSafely(geom_target->type);
 
-    if (mod->materialCount > 0 && mod->materials != nullptr) {
+    if (target_.is_visual && mod->materialCount > 0 && mod->materials != nullptr) {
         mod->materials[0].shader = shader_;
     }
     if (target_.is_visual && robot_) {
@@ -505,7 +514,10 @@ void CreateVisualCommand::execute() {
     }
     link_->visual_models.push_back(model);
     selected_origin_ = nullptr;
-    if (robot_) robot_->forwardKinematics();
+    if (robot_) {
+        robot_->updateMaterial(link_);
+        robot_->forwardKinematics();
+    }
 }
 
 void CreateVisualCommand::undo() {
@@ -555,11 +567,7 @@ void AddCollisionCommand::execute() {
     if (!link_) return;
     link_->addCollision();
     selected_origin_ = nullptr;
-    if (auto p_joint = link_->parent.lock()) {
-        if (auto p_link = p_joint->parent.lock()) {
-            urdf::Robot::forwardKinematics(p_link);
-        }
-    }
+    urdf::Robot::forwardKinematics(link_);
 }
 
 void AddCollisionCommand::undo() {
@@ -585,6 +593,7 @@ void DeleteCollisionCommand::undo() {
     link_->collision_models.insert(link_->collision_models.begin() + i_,
                                    generateModelSafely(old_collision_.geometry.type));
     selected_origin_ = nullptr;
+    urdf::Robot::forwardKinematics(link_);
 }
 
 AddMaterialCommand::AddMaterialCommand(urdf::RobotPtr& robot, urdf::Material material)
@@ -600,10 +609,13 @@ DeleteMaterialCommand::DeleteMaterialCommand(urdf::RobotPtr& robot, const std::s
 void DeleteMaterialCommand::execute() {
     auto& materials = robot_->getMutableMaterials();
     auto it = materials.find(name_);
-    if (it != materials.end()) {
-        saved_material_ = it->second;
-        materials.erase(it);
+    if (it == materials.end()) {
+        deleted_ = false;
+        return;
     }
+    saved_material_ = it->second;
+    materials.erase(it);
+    deleted_ = true;
     // Refresh affected links so unresolved material references use the fallback.
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
         for (const auto& vis : link->link.visual) {
@@ -616,7 +628,9 @@ void DeleteMaterialCommand::execute() {
 }
 
 void DeleteMaterialCommand::undo() {
+    if (!deleted_) return;
     robot_->getMutableMaterials()[saved_material_.name] = saved_material_;
+    deleted_ = false;
     // Restore the material appearance on every visual that references it.
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
         for (const auto& vis : link->link.visual) {
@@ -657,6 +671,7 @@ void RenameMaterialCommand::renameMaterial(const std::string& from, const std::s
     mat.name = to;
     materials.erase(it);
     materials[to] = mat;
+    robot_->renameTexture(from, to);
 
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
         for (auto& vis : link->link.visual) {
@@ -746,13 +761,15 @@ UpdateGeometryBoxCommand::UpdateGeometryBoxCommand(std::shared_ptr<urdf::Box>& b
 void UpdateGeometryBoxCommand::execute() {
     if (!box_) return;
     box_->size = new_size_;
-    rebuildPrimitiveModel(target_.model(), shader_, [&]() { return box_->generateGeometry(); });
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
+                          [&]() { return box_->generateGeometry(); });
 }
 
 void UpdateGeometryBoxCommand::undo() {
     if (!box_) return;
     box_->size = old_size_;
-    rebuildPrimitiveModel(target_.model(), shader_, [&]() { return box_->generateGeometry(); });
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
+                          [&]() { return box_->generateGeometry(); });
 }
 
 UpdateGeometryCylinderCommand::UpdateGeometryCylinderCommand(
@@ -770,7 +787,7 @@ void UpdateGeometryCylinderCommand::execute() {
     if (!cylinder_) return;
     cylinder_->radius = new_radius_;
     cylinder_->length = new_length_;
-    rebuildPrimitiveModel(target_.model(), shader_,
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
                           [&]() { return cylinder_->generateGeometry(); });
 }
 
@@ -778,7 +795,7 @@ void UpdateGeometryCylinderCommand::undo() {
     if (!cylinder_) return;
     cylinder_->radius = old_radius_;
     cylinder_->length = old_length_;
-    rebuildPrimitiveModel(target_.model(), shader_,
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
                           [&]() { return cylinder_->generateGeometry(); });
 }
 
@@ -794,13 +811,15 @@ UpdateGeometrySphereCommand::UpdateGeometrySphereCommand(std::shared_ptr<urdf::S
 void UpdateGeometrySphereCommand::execute() {
     if (!sphere_) return;
     sphere_->radius = new_radius_;
-    rebuildPrimitiveModel(target_.model(), shader_, [&]() { return sphere_->generateGeometry(); });
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
+                          [&]() { return sphere_->generateGeometry(); });
 }
 
 void UpdateGeometrySphereCommand::undo() {
     if (!sphere_) return;
     sphere_->radius = old_radius_;
-    rebuildPrimitiveModel(target_.model(), shader_, [&]() { return sphere_->generateGeometry(); });
+    rebuildPrimitiveModel(target_.model(), target_.is_visual, shader_,
+                          [&]() { return sphere_->generateGeometry(); });
 }
 
 UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh,
@@ -833,7 +852,7 @@ void UpdateGeometryMeshCommand::applyMesh(const std::string& filename,
     UnloadModel(*mod);
     *mod = generateModelSafely(mesh_);
 
-    if (mod->materialCount > 0 && mod->materials != nullptr) {
+    if (target_.is_visual && mod->materialCount > 0 && mod->materials != nullptr) {
         mod->materials[0].shader = shader_;
         if (has_mat_map && mod->materials[0].maps != nullptr) {
             mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;

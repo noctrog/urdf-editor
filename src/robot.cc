@@ -1543,6 +1543,22 @@ void Robot::reloadTexture(const std::string& material_name) {
     }
 }
 
+void Robot::renameTexture(const std::string& old_name, const std::string& new_name) {
+    if (old_name == new_name) return;
+    auto it = loaded_textures_.find(old_name);
+    if (it == loaded_textures_.end()) return;
+
+    auto dst = loaded_textures_.find(new_name);
+    if (dst != loaded_textures_.end()) {
+        UnloadTexture(dst->second);
+        loaded_textures_.erase(dst);
+    }
+
+    Texture2D tex = it->second;
+    loaded_textures_.erase(it);
+    loaded_textures_[new_name] = tex;
+}
+
 void Robot::loadTextureForMaterial(const std::string& name, const Material& mat) {
     if (!mat.texture_file || mat.texture_file->empty()) return;
 
