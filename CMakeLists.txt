@@ -65,7 +65,7 @@ add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
 )
 
-target_include_directories(imgui PUBLIC
+target_include_directories(imgui SYSTEM PUBLIC
     ${imgui_SOURCE_DIR}
     ${raylib_SOURCE_DIR}/src/external/glfw/include
 )
@@ -94,6 +94,9 @@ configure_file(
 
 set(SRC_FILES
     src/app.cc
+    src/app_inspector.cc
+    src/app_materials.cc
+    src/app_viewport.cc
     src/command.cc
     src/import_mesh.cc
     src/main.cc

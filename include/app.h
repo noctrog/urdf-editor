@@ -43,6 +43,8 @@ class App {
     void drawViewport();
     // Recreates the off-screen color and depth-stencil attachments at the given size.
     void recreateSceneTexture(int width, int height);
+    // Releases the off-screen scene color texture, framebuffer, and depth-stencil renderbuffer.
+    void unloadSceneTexture();
     // Releases graphics and UI resources before the window closes.
     void cleanup();
 
@@ -73,6 +75,8 @@ class App {
     //   A post-edit callback suitable for an undoable property widget.
     std::function<void()> materialUpdateAction(const std::string& material_name);
 
+    // Updates camera orbit, pan, and zoom from viewport mouse/trackpad input.
+    void updateCamera();
     // Resets the camera to its default isometric position and target.
     void resetCamera();
     // Centers the camera target on the currently selected link or joint.
@@ -117,6 +121,10 @@ class App {
 
     void menuPropertiesInertial(urdf::LinkNodePtr link_node);
     void menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i);
+
+    static constexpr float kMinSidePanelWidth = 220.0F;
+    static constexpr float kMinViewportWidth = 100.0F;
+    static constexpr float kPrismaticDefaultRange = 1.0F;
 
     CommandBuffer command_buffer_;
 

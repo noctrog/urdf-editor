@@ -1,0 +1,603 @@
+#include <app.h>
+#include <glad.h>
+#include <imgui.h>
+#include <raygizmo.h>
+#include <raymath.h>
+#include <rcamera.h>
+#include <rlImGui.h>
+#include <rlgl.h>
+#include <robot.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+// Camera control speeds
+constexpr float kCameraRotSpeed = 0.003F;
+constexpr float kCameraMoveSpeed = 0.01F;
+constexpr float kCameraZoomSpeed = 1.0F;
+const Vector3 kDefaultCameraPosition = {0.0F, 1.5F, 2.5F};
+const Vector3 kDefaultCameraTarget = {0.0F, 0.0F, 0.0F};
+const Vector3 kDefaultCameraUp = {0.0F, 0.0F, 1.0F};
+
+// Grid
+constexpr int kGridSlices = 10;
+constexpr float kGridSpacing = 1.0F;
+constexpr float kGridAxisColor = 0.5F;
+constexpr float kGridLineColor = 0.75F;
+constexpr float kWorldAxesLength = 0.5F;
+
+// Selection outline
+constexpr float kOutlineWidthPx = 5.0F;
+constexpr float kOutlineColor[4] = {1.0F, 0.65F, 0.0F, 1.0F};
+
+// Joint axis visualization
+constexpr float kAxisLength = 0.3F;
+constexpr float kAxisTipLength = 0.04F;
+constexpr float kAxisTipRadius = 0.015F;
+constexpr float kAxisSphereRadius = 0.015F;
+const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
+
+void drawGridZUp(int slices, float spacing) {
+    int half_slices = slices / 2;
+
+    rlBegin(RL_LINES);
+    for (int i = -half_slices; i <= half_slices; i++) {
+        if (i == 0) {
+            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
+            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
+            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
+            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
+        } else {
+            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
+            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
+            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
+            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
+        }
+
+        rlVertex3f(static_cast<float>(i) * spacing, static_cast<float>(-half_slices) * spacing,
+                   0.0F);
+        rlVertex3f(static_cast<float>(i) * spacing, static_cast<float>(half_slices) * spacing,
+                   0.0F);
+
+        rlVertex3f(static_cast<float>(-half_slices) * spacing, static_cast<float>(i) * spacing,
+                   0.0F);
+        rlVertex3f(static_cast<float>(half_slices) * spacing, static_cast<float>(i) * spacing,
+                   0.0F);
+    }
+    rlEnd();
+}
+
+void drawWorldAxes(float length) {
+    DrawLine3D(Vector3Zero(), {length, 0.0F, 0.0F}, RED);
+    DrawLine3D(Vector3Zero(), {0.0F, length, 0.0F}, GREEN);
+    DrawLine3D(Vector3Zero(), {0.0F, 0.0F, length}, BLUE);
+}
+
+// Pan the camera right and up by the given amounts, keeping the target in sync.
+void cameraPan(Camera3D* camera, float dx, float dy) {
+    CameraMoveRight(camera, dx, true);
+    Vector3 right = GetCameraRight(camera);
+    Vector3 up = Vector3CrossProduct(Vector3Subtract(camera->position, camera->target), right);
+    up = Vector3Scale(Vector3Normalize(up), dy);
+    camera->position = Vector3Add(camera->position, up);
+    camera->target = Vector3Add(camera->target, up);
+}
+
+// Orbit the camera around its target by yaw and pitch deltas.
+void cameraOrbit(Camera3D* camera, float dx, float dy) {
+    CameraYaw(camera, dx, true);
+    CameraPitch(camera, dy, true, true, false);
+}
+
+// Compute the center of the combined bounding box of all meshes in a model.
+Vector3 getModelBoundingBoxCenter(const Model& model) {
+    BoundingBox bbox = GetMeshBoundingBox(model.meshes[0]);
+    for (int i = 1; i < model.meshCount; i++) {
+        BoundingBox mb = GetMeshBoundingBox(model.meshes[i]);
+        if (mb.min.x < bbox.min.x) bbox.min.x = mb.min.x;
+        if (mb.min.y < bbox.min.y) bbox.min.y = mb.min.y;
+        if (mb.min.z < bbox.min.z) bbox.min.z = mb.min.z;
+        if (mb.max.x > bbox.max.x) bbox.max.x = mb.max.x;
+        if (mb.max.y > bbox.max.y) bbox.max.y = mb.max.y;
+        if (mb.max.z > bbox.max.z) bbox.max.z = mb.max.z;
+    }
+    return {(bbox.min.x + bbox.max.x) * 0.5F, (bbox.min.y + bbox.max.y) * 0.5F,
+            (bbox.min.z + bbox.max.z) * 0.5F};
+}
+
+}  // namespace
+
+void App::updateCamera() {
+    Camera3D* camera = &camera_;
+    bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
+    bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+
+    // MMB controls (mouse users)
+    if (is_mmb_down) {
+        Vector2 mouse_delta = GetMouseDelta();
+        if (mouse_delta.x != 0.0F || mouse_delta.y != 0.0F) {
+            if (is_shift_down) {
+                cameraPan(camera, -kCameraMoveSpeed * mouse_delta.x,
+                          -kCameraMoveSpeed * mouse_delta.y);
+            } else {
+                cameraOrbit(camera, -kCameraRotSpeed * mouse_delta.x,
+                            -kCameraRotSpeed * mouse_delta.y);
+            }
+        }
+    }
+
+    // Scroll-based controls (trackpad + mouse wheel)
+    Vector2 wheel = Vector2Scale(GetMouseWheelMoveV(), 3.0F);
+    if (wheel.x != 0.0F || wheel.y != 0.0F) {
+        bool is_ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+        if (is_ctrl_down) {
+            CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
+        } else if (is_shift_down) {
+            cameraPan(camera, -wheel.x * kCameraMoveSpeed, wheel.y * kCameraMoveSpeed);
+        } else {
+            cameraOrbit(camera, -wheel.x * kCameraRotSpeed, -wheel.y * kCameraRotSpeed);
+        }
+    }
+}
+
+void App::resetCamera() {
+    camera_.position = kDefaultCameraPosition;
+    camera_.target = kDefaultCameraTarget;
+    camera_.up = kDefaultCameraUp;
+}
+
+void App::focusSelected() {
+    if (!selected_node_) return;
+    Vector3 target = Vector3Zero();
+    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+        if (selected_link_origin_) {
+            Matrix w_t_o = MatrixMultiply(selected_link_origin_->toMatrix(), link->w_T_l);
+            target = urdf::PosFromMatrix(w_t_o);
+        } else {
+            target = urdf::PosFromMatrix(link->w_T_l);
+        }
+    } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+        if (auto parent_link = joint->parent.lock()) {
+            Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
+            target = urdf::PosFromMatrix(MatrixMultiply(p_t_j, parent_link->w_T_l));
+        }
+    }
+    Vector3 offset = Vector3Subtract(camera_.position, camera_.target);
+    if (Vector3Length(offset) < 0.1F) {
+        offset = Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget);
+    }
+    camera_.target = target;
+    camera_.position = Vector3Add(target, offset);
+}
+
+void App::drawViewport() {
+    const Rectangle vp = getViewportRect();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::SetNextWindowPos(ImVec2(vp.x, vp.y), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(vp.width, vp.height), ImGuiCond_Always);
+
+    ImGui::Begin("##Viewport", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    rlImGuiImageRect(&scene_texture_.texture, static_cast<int>(vp.width),
+                     static_cast<int>(vp.height),
+                     {0, 0, static_cast<float>(scene_texture_.texture.width),
+                      -static_cast<float>(scene_texture_.texture.height)});
+    viewport_hovered_ = ImGui::IsWindowHovered();
+
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+
+void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rectangle viewport) {
+    if (link->visual_models.empty()) return;
+
+    rlDrawRenderBatchActive();
+
+    // Pass 1: Fill stencil buffer with 1 where the selected meshes are drawn
+    glEnable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glStencilFunc(GL_ALWAYS, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glStencilMask(0xFF);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDepthMask(GL_FALSE);
+
+    rlDrawRenderBatchActive();
+    for (const Model& vm : link->visual_models) {
+        if (vm.meshCount <= 0) continue;
+        DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
+    }
+    rlDrawRenderBatchActive();
+
+    // Pass 2: Draw expanded mesh only where stencil != 1 (the border region)
+    glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
+    glStencilMask(0x00);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    for (Model& vm : link->visual_models) {
+        if (vm.meshCount <= 0) continue;
+
+        // Set outline shader uniforms (locations cached at load time)
+        float vp_size[2] = {viewport.width, viewport.height};
+        Vector3 center = getModelBoundingBoxCenter(vm);
+
+        SetShaderValue(outline_shader_, outline_loc_width_, &kOutlineWidthPx, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(outline_shader_, outline_loc_viewport_, vp_size, SHADER_UNIFORM_VEC2);
+        SetShaderValue(outline_shader_, outline_loc_color_, kOutlineColor, SHADER_UNIFORM_VEC4);
+        SetShaderValue(outline_shader_, outline_loc_center_, &center, SHADER_UNIFORM_VEC3);
+
+        // Temporarily swap to outline shader while preserving original per-material shaders
+        std::vector<Shader> prev_shaders;
+        prev_shaders.reserve(static_cast<size_t>(vm.materialCount));
+        for (int i = 0; i < vm.materialCount; i++) {
+            prev_shaders.push_back(vm.materials[i].shader);
+            vm.materials[i].shader = outline_shader_;
+        }
+
+        DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
+
+        for (int i = 0; i < vm.materialCount; i++) {
+            vm.materials[i].shader = prev_shaders[static_cast<size_t>(i)];
+        }
+    }
+
+    rlDrawRenderBatchActive();
+
+    // Restore GL state
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glStencilMask(0xFF);
+
+    rlDrawRenderBatchActive();
+}
+
+void App::drawJointAxis(const urdf::JointNodePtr& joint) {
+    if (!joint->joint.isArticulated()) return;
+
+    // Compute world-space joint transform: w_T_j = w_T_p * p_T_j
+    auto parent_link = joint->parent.lock();
+    if (!parent_link) return;
+    const Matrix& w_t_p = parent_link->w_T_l;
+    Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
+    Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
+
+    Vector3 origin = urdf::PosFromMatrix(w_t_j);
+
+    // Rotate local axis into world space (strip translation to get rotation only)
+    Vector3 local_axis = joint->joint.axis ? joint->joint.axis->xyz : kUrdfDefaultAxis;
+    Matrix w_rot_j = w_t_j;
+    w_rot_j.m12 = 0.0F;
+    w_rot_j.m13 = 0.0F;
+    w_rot_j.m14 = 0.0F;
+    Vector3 world_axis = Vector3Normalize(Vector3Transform(local_axis, w_rot_j));
+
+    // Draw on top of everything (like gizmos)
+    rlDrawRenderBatchActive();
+    rlDisableDepthTest();
+
+    switch (joint->joint.type) {
+        case urdf::Joint::kRevolute:
+        case urdf::Joint::kContinuous: {
+            // Arrow: line + cone tip
+            float line_len = kAxisLength - kAxisTipLength;
+            Vector3 line_end = Vector3Add(origin, Vector3Scale(world_axis, line_len));
+            Vector3 tip_end = Vector3Add(origin, Vector3Scale(world_axis, kAxisLength));
+
+            DrawLine3D(origin, line_end, YELLOW);
+            DrawCylinderEx(line_end, tip_end, kAxisTipRadius, 0.0F, 8, YELLOW);
+
+            // For revolute joints with finite limits, draw an angular limit arc and current q tick.
+            if (joint->joint.type == urdf::Joint::kRevolute && joint->joint.limit &&
+                joint->joint.limit->upper > joint->joint.limit->lower) {
+                const float lower = joint->joint.limit->lower;
+                const float upper = joint->joint.limit->upper;
+                const float span = std::min(upper - lower, 2.0F * PI);
+                const float arc_r = kAxisLength * 0.6F;
+
+                Vector3 ref = (std::fabs(Vector3DotProduct(world_axis, {1.0F, 0.0F, 0.0F})) < 0.9F)
+                                  ? Vector3{1.0F, 0.0F, 0.0F}
+                                  : Vector3{0.0F, 1.0F, 0.0F};
+                Vector3 u = Vector3Normalize(Vector3CrossProduct(world_axis, ref));
+                Vector3 v = Vector3CrossProduct(world_axis, u);
+
+                auto arcPoint = [&](float angle) -> Vector3 {
+                    return Vector3Add(origin, Vector3Add(Vector3Scale(u, std::cos(angle) * arc_r),
+                                                         Vector3Scale(v, std::sin(angle) * arc_r)));
+                };
+
+                constexpr int kArcSegments = 24;
+                Vector3 prev = arcPoint(lower);
+                DrawLine3D(origin, prev, ORANGE);
+                for (int s = 1; s <= kArcSegments; ++s) {
+                    float a =
+                        lower + span * (static_cast<float>(s) / static_cast<float>(kArcSegments));
+                    Vector3 cur = arcPoint(a);
+                    DrawLine3D(prev, cur, ORANGE);
+                    prev = cur;
+                }
+                DrawLine3D(origin, prev, ORANGE);
+                DrawLine3D(origin, arcPoint(joint->q), LIME);
+            }
+            break;
+        }
+        case urdf::Joint::kPrismatic: {
+            // Line segment along axis between lower/upper limits, with spheres at endpoints
+            float lower = -kPrismaticDefaultRange;
+            float upper = kPrismaticDefaultRange;
+            if (joint->joint.limit && joint->joint.limit->upper > joint->joint.limit->lower) {
+                lower = joint->joint.limit->lower;
+                upper = joint->joint.limit->upper;
+            }
+
+            Vector3 start = Vector3Add(origin, Vector3Scale(world_axis, lower));
+            Vector3 end = Vector3Add(origin, Vector3Scale(world_axis, upper));
+
+            DrawLine3D(start, end, YELLOW);
+            DrawSphere(start, kAxisSphereRadius, YELLOW);
+            DrawSphere(end, kAxisSphereRadius, YELLOW);
+            break;
+        }
+        default:
+            break;
+    }
+
+    rlDrawRenderBatchActive();
+    rlEnableDepthTest();
+}
+
+void App::drawScene(Rectangle viewport) {
+    ClearBackground(LIGHTGRAY);
+    glClear(GL_STENCIL_BUFFER_BIT);
+
+    // Keep the lighting shader's view position synchronized with the camera.
+    float camera_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
+    SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
+
+    // Skip the gizmo picking FBO readback unless the cursor is over the viewport or dragging.
+    const bool allow_gizmo_update = viewport_hovered_ || gizmo_.state >= RGIZMO_STATE_ACTIVE;
+    if (!allow_gizmo_update) {
+        gizmo_.state = RGIZMO_STATE_COLD;
+    }
+
+    const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
+    std::optional<urdf::Origin>* link_opt_origin =
+        (selected_link && selected_optional_origin_resolver_) ? selected_optional_origin_resolver_()
+                                                              : nullptr;
+    const bool has_link_gizmo =
+        selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr);
+
+    std::optional<urdf::Origin> pre_gizmo_origin;
+    bool pre_gizmo_had_origin = false;
+    if (allow_gizmo_update && has_link_gizmo) {
+        pre_gizmo_had_origin =
+            link_opt_origin ? link_opt_origin->has_value() : (selected_link_origin_ != nullptr);
+        pre_gizmo_origin =
+            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
+
+        // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
+        const Matrix& w_t_l = selected_link->w_T_l;
+        Matrix l_t_o = pre_gizmo_origin->toMatrix();
+        Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
+
+        const Vector3 position{urdf::PosFromMatrix(w_t_o)};
+        if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
+            // Apply gizmo delta in world space, then recover local origin:
+            // l_T_o = w_T_o' * inv(w_T_l)
+            w_t_o = MatrixMultiply(w_t_o, rgizmo_get_transform(gizmo_, position));
+            l_t_o = MatrixMultiply(w_t_o, MatrixInvert(w_t_l));
+
+            urdf::Origin updated({l_t_o.m12, l_t_o.m13, l_t_o.m14}, urdf::MatrixToXYZ(l_t_o));
+            if (link_opt_origin) {
+                *link_opt_origin = updated;
+                selected_link_origin_ = &**link_opt_origin;
+            } else {
+                *selected_link_origin_ = updated;
+            }
+
+            // Update the robot
+            robot_->forwardKinematics();
+        }
+        // Re-bind scene FBO after rgizmo_update's internal picking pass
+        rlEnableFramebuffer(scene_texture_.id);
+        rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
+    }
+
+    const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
+    if (allow_gizmo_update && selected_joint) {
+        if (auto parent_link = selected_joint->parent.lock()) {
+            pre_gizmo_had_origin = selected_joint->joint.origin.has_value();
+            pre_gizmo_origin = selected_joint->joint.origin.value_or(urdf::Origin{});
+
+            // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
+            const Matrix& w_t_p = parent_link->w_T_l;
+            Matrix p_t_j = pre_gizmo_origin->toMatrix();
+            Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
+
+            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
+            if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
+                // Apply gizmo delta in world space, then recover local joint origin:
+                // p_T_j = w_T_j' * inv(w_T_parent)
+                w_t_j = MatrixMultiply(w_t_j, rgizmo_get_transform(gizmo_, position));
+                p_t_j = MatrixMultiply(w_t_j, MatrixInvert(w_t_p));
+
+                // Lazily create joint <origin> if it was previously omitted.
+                selected_joint->joint.origin =
+                    urdf::Origin({p_t_j.m12, p_t_j.m13, p_t_j.m14}, urdf::MatrixToXYZ(p_t_j));
+
+                // Update the robot
+                robot_->forwardKinematics();
+            }
+            // Re-bind scene FBO after rgizmo_update's internal picking pass
+            rlEnableFramebuffer(scene_texture_.id);
+            rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
+        }
+    }
+
+    bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
+    bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
+
+    if (!was_active && is_active) {
+        // Drag just started — snapshot the pre-update origin and a container-safe resolver
+        if (has_link_gizmo) {
+            if (link_opt_origin) {
+                gizmo_drag_opt_resolver_ = selected_optional_origin_resolver_;
+                gizmo_drag_resolver_ = nullptr;
+                snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+                gizmo_drag_active_ = true;
+            } else if (selected_link_origin_) {
+                gizmo_drag_origin_ = selected_link_origin_;
+                gizmo_drag_resolver_ = originResolverForSelection();
+                gizmo_drag_opt_resolver_ = nullptr;
+                snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_link_origin_);
+                gizmo_drag_active_ = true;
+            }
+        } else if (selected_joint) {
+            auto joint = selected_joint;
+            gizmo_drag_opt_resolver_ = [joint]() -> std::optional<urdf::Origin>* {
+                return &joint->joint.origin;
+            };
+            gizmo_drag_resolver_ = nullptr;
+            snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+            gizmo_drag_active_ = true;
+        }
+    }
+
+    if (was_active && !is_active && gizmo_drag_active_) {
+        // Drag just ended — create undo command
+        auto fk = [this]() {
+            if (robot_) robot_->forwardKinematics();
+        };
+        if (gizmo_drag_opt_resolver_) {
+            if (auto* cur_opt = gizmo_drag_opt_resolver_(); cur_opt && cur_opt->has_value()) {
+                auto opt_resolver = gizmo_drag_opt_resolver_;
+                auto post = [this, opt_resolver]() {
+                    if (auto* cur = opt_resolver ? opt_resolver() : nullptr) {
+                        if (std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+                            selected_link_origin_ = cur->has_value() ? &**cur : nullptr;
+                        }
+                    }
+                    if (robot_) robot_->forwardKinematics();
+                };
+                command_buffer_.add(
+                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                        opt_resolver, snapshot_gizmo_opt_origin_, *cur_opt, post));
+            }
+        } else if (gizmo_drag_resolver_ && snapshot_gizmo_origin_) {
+            if (auto* cur = gizmo_drag_resolver_()) {
+                command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                    gizmo_drag_resolver_, *snapshot_gizmo_origin_, *cur, fk));
+            }
+        }
+        gizmo_drag_origin_ = nullptr;
+        gizmo_drag_resolver_ = nullptr;
+        gizmo_drag_opt_resolver_ = nullptr;
+        snapshot_gizmo_origin_.reset();
+        snapshot_gizmo_opt_origin_.reset();
+        gizmo_drag_active_ = false;
+    }
+
+    prev_gizmo_state_ = gizmo_.state;
+
+    BeginMode3D(camera_);
+
+    if (bShowGrid_) {
+        drawGridZUp(kGridSlices, kGridSpacing);
+        drawWorldAxes(kWorldAxesLength);
+    }
+
+    if (robot_) {
+        const auto hovered_node = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
+        robot_->draw(hovered_node, selected_link, bShowCollisions_);
+    }
+
+    if (selected_link) {
+        drawSelectionOutline(selected_link, viewport);
+    }
+
+    if (selected_joint) {
+        drawJointAxis(selected_joint);
+    }
+
+    if (has_link_gizmo) {
+        const Matrix& w_t_l = selected_link->w_T_l;
+        const urdf::Origin cur_origin =
+            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
+        Matrix l_t_o = cur_origin.toMatrix();
+        Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
+
+        const Vector3 position{urdf::PosFromMatrix(w_t_o)};
+        rgizmo_draw(gizmo_, camera_, position, viewport);
+    }
+
+    if (selected_joint) {
+        if (auto parent_link = selected_joint->parent.lock()) {
+            const Matrix& w_t_p = parent_link->w_T_l;
+            const Matrix p_t_j = selected_joint->joint.origin
+                                     ? selected_joint->joint.origin->toMatrix()
+                                     : MatrixIdentity();
+            const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
+
+            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
+            rgizmo_draw(gizmo_, camera_, position, viewport);
+        }
+    }
+
+    EndMode3D();
+}
+
+void App::unloadSceneTexture() {
+    if (scene_texture_.id != 0) {
+        rlUnloadTexture(scene_texture_.texture.id);
+        rlUnloadFramebuffer(scene_texture_.id);
+    }
+    if (depth_stencil_rbo_ != 0) {
+        glDeleteRenderbuffers(1, &depth_stencil_rbo_);
+    }
+    scene_texture_ = {};
+    depth_stencil_rbo_ = 0;
+}
+
+void App::recreateSceneTexture(int width, int height) {
+    unloadSceneTexture();
+
+    scene_texture_.id = rlLoadFramebuffer();
+    if (scene_texture_.id > 0) {
+        rlEnableFramebuffer(scene_texture_.id);
+
+        // Color texture
+        scene_texture_.texture.id =
+            rlLoadTexture(nullptr, width, height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+        scene_texture_.texture.width = width;
+        scene_texture_.texture.height = height;
+        scene_texture_.texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        scene_texture_.texture.mipmaps = 1;
+
+        // Combined depth-stencil renderbuffer (required for stencil outline pass)
+        glGenRenderbuffers(1, &depth_stencil_rbo_);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_rbo_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+        rlFramebufferAttach(scene_texture_.id, scene_texture_.texture.id,
+                            RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+        rlFramebufferAttach(scene_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_DEPTH,
+                            RL_ATTACHMENT_RENDERBUFFER, 0);
+        rlFramebufferAttach(scene_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_STENCIL,
+                            RL_ATTACHMENT_RENDERBUFFER, 0);
+
+        scene_texture_.depth.id = depth_stencil_rbo_;
+        scene_texture_.depth.width = width;
+        scene_texture_.depth.height = height;
+
+        rlFramebufferComplete(scene_texture_.id);
+        rlDisableFramebuffer();
+    }
+
+    SetTextureFilter(scene_texture_.texture, TEXTURE_FILTER_BILINEAR);
+}
