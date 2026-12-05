@@ -1770,7 +1770,7 @@ void App::menuGeometry(const ModelTarget& target) {
                             NFD::UniquePath out_path;
 
                             // prepare filters for the dialog
-                            nfdfilteritem_t filter_item[2] = {{"Mesh filename", "dae,stl"}};
+                            nfdfilteritem_t filter_item[1] = {{"Mesh filename", "dae,stl,obj"}};
 
                             // show the dialog
                             nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
