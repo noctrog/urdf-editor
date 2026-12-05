@@ -37,22 +37,42 @@ static Matrix geometryLocalTransform(const Geometry& geometry) {
     return MatrixScale(mesh->scale.x, mesh->scale.y, mesh->scale.z);
 }
 
-static void storeFloat(const char* s, float& f) {
+static bool tryParseFloat(const char* s, float& f) {
+    if (!s) return false;
     std::stringstream iss(s);
-    iss >> f;
-    CHECK_F(iss && (iss >> std::ws).eof(), "storeFloat: invalid string");
+    float tmp = 0.0F;
+    iss >> tmp;
+    if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp)) {
+        return false;
+    }
+    f = tmp;
+    return true;
 }
 
-static void storeVec3(const char* s, Vector3& vec) {
+static bool tryParseVec3(const char* s, Vector3& vec) {
+    if (!s) return false;
     std::stringstream iss(s);
-    iss >> vec.x >> vec.y >> vec.z;
-    CHECK_F(iss && (iss >> std::ws).eof(), "store_vec3: invalid string");
+    Vector3 tmp{};
+    iss >> tmp.x >> tmp.y >> tmp.z;
+    if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp.x) || !std::isfinite(tmp.y) ||
+        !std::isfinite(tmp.z)) {
+        return false;
+    }
+    vec = tmp;
+    return true;
 }
 
-static void storeVec4(const char* s, Vector4& vec) {
+static bool tryParseVec4(const char* s, Vector4& vec) {
+    if (!s) return false;
     std::stringstream iss(s);
-    iss >> vec.x >> vec.y >> vec.z >> vec.w;
-    CHECK_F(iss && (iss >> std::ws).eof(), "store_vec4: invalid string");
+    Vector4 tmp{};
+    iss >> tmp.x >> tmp.y >> tmp.z >> tmp.w;
+    if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp.x) || !std::isfinite(tmp.y) ||
+        !std::isfinite(tmp.z) || !std::isfinite(tmp.w)) {
+        return false;
+    }
+    vec = tmp;
+    return true;
 }
 
 std::string resolveFilePath(const std::string& mesh_filename, const std::string& urdf_dir) {
@@ -97,14 +117,14 @@ Origin::Origin(const char* xyz_s, const char* rpy_s) {
 
     if (!xyz_s || std::strlen(xyz_s) == 0) {
         LOG_F(WARNING, "Origin xyz is empty");
-    } else {
-        storeVec3(xyz_s, xyz);
+    } else if (!tryParseVec3(xyz_s, xyz)) {
+        LOG_F(WARNING, "Invalid origin xyz: '%s'", xyz_s);
     }
 
     if (!rpy_s || std::strlen(rpy_s) == 0) {
         LOG_F(WARNING, "Origin rpy is empty");
-    } else {
-        storeVec3(rpy_s, rpy);
+    } else if (!tryParseVec3(rpy_s, rpy)) {
+        LOG_F(WARNING, "Invalid origin rpy: '%s'", rpy_s);
     }
 }
 
@@ -118,7 +138,12 @@ Matrix Origin::toMatrix() const {
 
 Box::Box() { size.x = size.y = size.z = kDefaultGeometrySize; }
 
-Box::Box(const char* _size) { storeVec3(_size, size); }
+Box::Box(const char* _size) {
+    size.x = size.y = size.z = kDefaultGeometrySize;
+    if (!_size || !tryParseVec3(_size, size)) {
+        LOG_F(WARNING, "Invalid box size: '%s'", _size ? _size : "(null)");
+    }
+}
 
 Box::Box(const Vector3& size) : size(size) {}
 
@@ -131,8 +156,12 @@ Cylinder::Cylinder() { radius = length = kDefaultGeometrySize; }
 
 Cylinder::Cylinder(const char* _radius, const char* _length) {
     radius = length = 0.0F;
-    if (_radius) storeFloat(_radius, radius);
-    if (_length) storeFloat(_length, length);
+    if (_radius && !tryParseFloat(_radius, radius)) {
+        LOG_F(WARNING, "Invalid cylinder radius: '%s'", _radius);
+    }
+    if (_length && !tryParseFloat(_length, length)) {
+        LOG_F(WARNING, "Invalid cylinder length: '%s'", _length);
+    }
 }
 
 Model Cylinder::generateGeometry() {
@@ -142,7 +171,12 @@ Model Cylinder::generateGeometry() {
 
 Sphere::Sphere() { radius = kDefaultGeometrySize; }
 
-Sphere::Sphere(const char* _radius) { storeFloat(_radius, radius); }
+Sphere::Sphere(const char* _radius) {
+    radius = kDefaultGeometrySize;
+    if (!_radius || !tryParseFloat(_radius, radius)) {
+        LOG_F(WARNING, "Invalid sphere radius: '%s'", _radius ? _radius : "(null)");
+    }
+}
 
 Sphere::Sphere(float _radius) : radius(_radius) {}
 
@@ -152,8 +186,8 @@ Model Sphere::generateGeometry() {
 }
 
 Mesh::Mesh(const char* filename, const std::string& resolved_path, const Vector3& scale)
-    : filename(filename),
-      resolved_path(resolved_path.empty() ? filename : resolved_path),
+    : filename(filename ? filename : ""),
+      resolved_path(resolved_path.empty() ? (filename ? filename : "") : resolved_path),
       scale(scale) {}
 
 Model Mesh::generateGeometry() {
@@ -173,7 +207,12 @@ Axis::Axis() : xyz{} {}
 
 Axis::Axis(const Vector3& _xyz) : xyz(_xyz) {}
 
-Axis::Axis(const char* s_xyz) { storeVec3(s_xyz, xyz); }
+Axis::Axis(const char* s_xyz) {
+    xyz.x = xyz.y = xyz.z = 0.0F;
+    if (!s_xyz || !tryParseVec3(s_xyz, xyz)) {
+        LOG_F(WARNING, "Invalid axis xyz: '%s'", s_xyz ? s_xyz : "(null)");
+    }
+}
 
 Dynamics::Dynamics() : damping(0.0F), friction(0.0F) {}
 
@@ -185,8 +224,8 @@ Limit::Limit(float _lower, float _upper, float _effort, float _velocity)
 Link::Link(string name) : name(std::move(name)) {}
 
 Joint::Joint(const char* _name, const char* _parent, const char* _child, const char* _type)
-    : name(_name), parent(_parent), child(_child) {
-    std::string stype(_type);
+    : name(_name ? _name : ""), parent(_parent ? _parent : ""), child(_child ? _child : "") {
+    std::string stype(_type ? _type : "");
     if (stype == "revolute") {
         type = kRevolute;
     } else if (stype == "continuous") {
@@ -360,40 +399,34 @@ JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_p
     return recurse(parent_joint, attach_parent);
 }
 
-RobotPtr buildRobot(const char* urdf_file) {
-    pugi::xml_document doc;
-    pugi::xml_parse_result result = doc.load_file(urdf_file);
-    CHECK_F(result, "Failed to open %s", urdf_file);
-
-    bool is_root_robot = doc.root().name() != std::string("robot");
-    CHECK_F(is_root_robot, "The urdf root name (%s) is not robot", doc.root().name());
-    LOG_F(INFO, "Building robot from: %s", urdf_file);
-
-    std::string urdf_dir = std::filesystem::path(urdf_file).parent_path().string();
-
-    pugi::xml_node root_link = findRoot(doc);
-    CHECK_F(not root_link.empty(), "No root link found");
-
-    auto tree_root = std::make_shared<LinkNode>();
-    tree_root->link = xmlNodeToLink(root_link, urdf_dir);
-    tree_root->w_T_l = MatrixIdentity();
+static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
+                                               const std::string& urdf_dir) {
+    pugi::xml_node robot_el = doc.document_element();
+    if (!robot_el || robot_el.name() != std::string("robot")) {
+        const char* found = robot_el ? robot_el.name() : "(empty)";
+        return {std::nullopt, fmt::format("URDF root element must be <robot>, found <{}>", found)};
+    }
 
     // Global definitions take precedence; inline definitions are promoted only
     // when they introduce a material not already present in the global map.
     std::map<std::string, Material> materials;
-    for (pugi::xml_node& mat : doc.child("robot").children("material")) {
-        if (const auto m = xmlNodeToMaterial(mat)) {
-            materials.insert({m->name, *m});
+    for (pugi::xml_node mat : robot_el.children("material")) {
+        auto mat_res = parseMaterial(mat);
+        if (!mat_res) return {std::nullopt, mat_res.error};
+        if (*mat_res.value) {
+            materials.insert({(*mat_res.value)->name, **mat_res.value});
         }
     }
 
     // Promote visual-local definitions because the editor stores materials globally.
-    for (const pugi::xml_node& link : doc.child("robot").children("link")) {
+    for (const pugi::xml_node& link : robot_el.children("link")) {
         for (const pugi::xml_node& vis : link.children("visual")) {
             const pugi::xml_node& mat_node = vis.child("material");
             if (mat_node && (mat_node.child("color") || mat_node.child("texture"))) {
-                if (const auto m = xmlNodeToMaterial(mat_node)) {
-                    materials.insert({m->name, *m});
+                auto mat_res = parseMaterial(mat_node);
+                if (!mat_res) return {std::nullopt, mat_res.error};
+                if (*mat_res.value) {
+                    materials.insert({(*mat_res.value)->name, **mat_res.value});
                 }
             }
         }
@@ -406,32 +439,63 @@ RobotPtr buildRobot(const char* urdf_file) {
         }
     }
 
-    // TODO(ramon): every link uses the same shader, the material properties change the shader
-    // color.
-
     // Preserve unsupported transmission data exactly enough to export it again.
     std::vector<std::string> transmissions;
-    for (const pugi::xml_node& tx : doc.child("robot").children("transmission")) {
+    for (const pugi::xml_node& tx : robot_el.children("transmission")) {
         std::ostringstream oss;
         tx.print(oss);
         transmissions.push_back(oss.str());
     }
 
+    // Index links by name so each indexed joint can validate and attach its endpoints.
+    std::map<std::string, Link> link_hash;
+    for (const pugi::xml_node& link_node : robot_el.children("link")) {
+        auto link_res = parseLink(link_node, urdf_dir);
+        if (!link_res) return {std::nullopt, link_res.error};
+        Link& l = *link_res.value;
+        if (link_hash.find(l.name) != link_hash.end()) {
+            return {std::nullopt, fmt::format("Duplicate link name '{}'", l.name)};
+        }
+        link_hash.insert({l.name, std::move(l)});
+    }
+
+    if (link_hash.empty()) {
+        return {std::nullopt, "No root link found (missing links or cycle in joint hierarchy)"};
+    }
+
     // Index joints by parent before breadth-first tree construction.
     std::map<std::string, std::vector<Joint>> joint_p_hash;
-    for (const pugi::xml_node& joint : doc.child("robot").children("joint")) {
-        Joint j = xmlNodeToJoint(joint);
+    for (const pugi::xml_node& joint_node : robot_el.children("joint")) {
+        auto joint_res = parseJoint(joint_node);
+        if (!joint_res) return {std::nullopt, joint_res.error};
+        const Joint& j = *joint_res.value;
+        if (link_hash.find(j.parent) == link_hash.end()) {
+            return {std::nullopt, fmt::format("Joint '{}' references unknown parent link '{}'",
+                                              j.name, j.parent)};
+        }
+        if (link_hash.find(j.child) == link_hash.end()) {
+            return {std::nullopt,
+                    fmt::format("Joint '{}' references unknown child link '{}'", j.name, j.child)};
+        }
         joint_p_hash[j.parent].push_back(j);
     }
 
-    // Index links by name so each indexed joint can attach its child quickly.
-    std::map<std::string, Link> link_hash;
-    for (const pugi::xml_node& link : doc.child("robot").children("link")) {
-        Link l = xmlNodeToLink(link, urdf_dir);
-        CHECK_F(link_hash.find(l.name) == link_hash.end());
-        link_hash.insert({l.name, l});
+    pugi::xml_node root_link = findRoot(doc);
+    if (root_link.empty()) {
+        return {std::nullopt, "No root link found (missing links or cycle in joint hierarchy)"};
     }
 
+    std::string root_name = root_link.attribute("name").as_string();
+    auto root_it = link_hash.find(root_name);
+    if (root_it == link_hash.end()) {
+        return {std::nullopt, "No root link found (missing links or cycle in joint hierarchy)"};
+    }
+
+    auto tree_root = std::make_shared<LinkNode>();
+    tree_root->link = root_it->second;
+    tree_root->w_T_l = MatrixIdentity();
+
+    std::set<std::string> visited_links{tree_root->link.name};
     std::deque<LinkNodePtr> deq{tree_root};
     while (not deq.empty()) {
         LinkNodePtr current_root = deq.front();
@@ -443,15 +507,31 @@ RobotPtr buildRobot(const char* urdf_file) {
         }
 
         for (const auto& joint : it->second) {
+            if (!visited_links.insert(joint.child).second) {
+                return {
+                    std::nullopt,
+                    fmt::format("Cycle or multiple-parent link detected at joint '{}' -> link '{}'",
+                                joint.name, joint.child)};
+            }
             auto joint_node = std::make_shared<JointNode>(JointNode{joint, current_root, nullptr});
-            CHECK_F(link_hash.find(joint.child) != link_hash.end());
-
             auto child_node =
-                std::make_shared<LinkNode>(LinkNode{link_hash[joint.child], joint_node});
+                std::make_shared<LinkNode>(LinkNode{link_hash.at(joint.child), joint_node});
             joint_node->child = child_node;
             current_root->children.push_back(joint_node);
             deq.push_back(child_node);
         }
+    }
+
+    if (visited_links.size() != link_hash.size()) {
+        std::string unreachable;
+        for (const auto& [name, link] : link_hash) {
+            if (visited_links.count(name) == 0) {
+                if (!unreachable.empty()) unreachable += ", ";
+                unreachable += name;
+            }
+        }
+        return {std::nullopt, fmt::format("Disconnected link(s) unreachable from root '{}': {}",
+                                          tree_root->link.name, unreachable)};
     }
 
     RobotPtr robot = std::make_shared<Robot>(tree_root, materials);
@@ -459,17 +539,48 @@ RobotPtr buildRobot(const char* urdf_file) {
 
     LOG_F(INFO, "URDF Tree built successfully!");
 
-    return robot;
+    return {robot, ""};
+}
+
+ParseResult<RobotPtr> buildRobot(const char* urdf_file) {
+    if (!urdf_file || std::strlen(urdf_file) == 0) {
+        return {std::nullopt, "Failed to load '': empty file path"};
+    }
+
+    pugi::xml_document doc;
+    pugi::xml_parse_result result = doc.load_file(urdf_file);
+    if (!result) {
+        return {std::nullopt,
+                fmt::format("Failed to load '{}': {}", urdf_file, result.description())};
+    }
+
+    LOG_F(INFO, "Building robot from: %s", urdf_file);
+    std::string urdf_dir = std::filesystem::path(urdf_file).parent_path().string();
+    return buildRobotFromDoc(doc, urdf_dir);
+}
+
+ParseResult<RobotPtr> buildRobotFromString(const std::string& xml, const std::string& urdf_dir) {
+    pugi::xml_document doc;
+    pugi::xml_parse_result result = doc.load_string(xml.c_str());
+    if (!result) {
+        return {std::nullopt, fmt::format("Failed to parse URDF XML: {}", result.description())};
+    }
+    return buildRobotFromDoc(doc, urdf_dir);
 }
 
 pugi::xml_node findRoot(const pugi::xml_document& doc) {
+    pugi::xml_node robot_el = doc.document_element();
+    if (!robot_el || robot_el.name() != std::string("robot")) {
+        return {};
+    }
+
     pugi::xml_node root_link;
     std::set<std::string> child_link_names;
 
-    for (const pugi::xml_node joint : doc.child("robot").children("joint")) {
+    for (const pugi::xml_node joint : robot_el.children("joint")) {
         child_link_names.insert(joint.child("child").attribute("link").value());
     }
-    for (const pugi::xml_node link : doc.child("robot").children("link")) {
+    for (const pugi::xml_node link : robot_el.children("link")) {
         if (child_link_names.find(link.attribute("name").value()) == child_link_names.end()) {
             root_link = link;
             break;
@@ -479,11 +590,18 @@ pugi::xml_node findRoot(const pugi::xml_document& doc) {
     return root_link;
 }
 
-Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
-    CHECK_F(static_cast<bool>(xml_node.attribute("name")), "Link has no name");
-    Link link(xml_node.attribute("name").as_string());
+ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
+    pugi::xml_attribute name_attr = xml_node.attribute("name");
+    if (!name_attr || std::strlen(name_attr.as_string()) == 0) {
+        return {std::nullopt, "Link is missing required 'name' attribute"};
+    }
+    Link link(name_attr.as_string());
 
-    link.inertial = xmlNodeToInertial(xml_node.child("inertial"));
+    auto inertial_res = parseInertial(xml_node.child("inertial"));
+    if (!inertial_res) {
+        return {std::nullopt, fmt::format("Link '{}': {}", link.name, inertial_res.error)};
+    }
+    link.inertial = *inertial_res.value;
 
     for (const auto& vis_node : xml_node.children("visual")) {
         Visual vis{};
@@ -493,17 +611,36 @@ Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) 
         if (not visual_name.empty()) vis.name = visual_name;
 
         // --- Origin
-        const auto& ori_node = vis_node.child("origin");
-        vis.origin = xmlNodeToOrigin(ori_node);
+        auto ori_res = parseOrigin(vis_node.child("origin"));
+        if (!ori_res) {
+            return {std::nullopt, fmt::format("Link '{}': visual {}", link.name, ori_res.error)};
+        }
+        vis.origin = *ori_res.value;
 
         // --- Geometry
-        const auto& geom_node = vis_node.child("geometry");
-        vis.geometry = xmlNodeToGeometry(geom_node, urdf_dir);
+        auto geom_res = parseGeometry(vis_node.child("geometry"), urdf_dir);
+        if (!geom_res) {
+            return {std::nullopt, fmt::format("Link '{}': visual {}", link.name, geom_res.error)};
+        }
+        vis.geometry = *geom_res.value;
 
         // --- Material
         if (const auto& mat_node = vis_node.child("material")) {
-            vis.material_name = mat_node.attribute("name").as_string();
-            CHECK_F(not vis.material_name->empty(), "Materials need to have a name!");
+            std::string mat_name = mat_node.attribute("name").as_string();
+            if (mat_name.empty()) {
+                return {std::nullopt,
+                        fmt::format(
+                            "Link '{}': visual <material> must have a non-empty 'name' attribute",
+                            link.name)};
+            }
+            if (mat_node.child("color") || mat_node.child("texture")) {
+                auto mat_res = parseMaterial(mat_node);
+                if (!mat_res) {
+                    return {std::nullopt,
+                            fmt::format("Link '{}': visual {}", link.name, mat_res.error)};
+                }
+            }
+            vis.material_name = mat_name;
         }
 
         link.visual.push_back(vis);
@@ -517,132 +654,413 @@ Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) 
         if (not collision_name.empty()) col.name = collision_name;
 
         // --- Origin
-        const auto& ori_node = col_node.child("origin");
-        col.origin = xmlNodeToOrigin(ori_node);
+        auto ori_res = parseOrigin(col_node.child("origin"));
+        if (!ori_res) {
+            return {std::nullopt, fmt::format("Link '{}': collision {}", link.name, ori_res.error)};
+        }
+        col.origin = *ori_res.value;
 
         // --- Geometry
-        const auto& geom_node = col_node.child("geometry");
-        col.geometry = xmlNodeToGeometry(geom_node, urdf_dir);
+        auto geom_res = parseGeometry(col_node.child("geometry"), urdf_dir);
+        if (!geom_res) {
+            return {std::nullopt,
+                    fmt::format("Link '{}': collision {}", link.name, geom_res.error)};
+        }
+        col.geometry = *geom_res.value;
 
         link.collision.push_back(col);
     }
 
-    return link;
+    return {link, ""};
 }
 
-Joint xmlNodeToJoint(const pugi::xml_node& xml_node) {
-    Joint joint(xml_node.attribute("name").as_string(),
-                xml_node.child("parent").attribute("link").as_string(),
-                xml_node.child("child").attribute("link").as_string(),
-                xml_node.attribute("type").as_string());
-    if (auto origin_node = xml_node.child("origin")) {
-        joint.origin = Origin(origin_node.attribute("xyz").as_string(),
-                              origin_node.attribute("rpy").as_string());
+ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node) {
+    pugi::xml_attribute name_attr = xml_node.attribute("name");
+    if (!name_attr || std::strlen(name_attr.as_string()) == 0) {
+        return {std::nullopt, "Joint is missing required 'name' attribute"};
     }
+    const char* joint_name = name_attr.as_string();
+
+    pugi::xml_attribute type_attr = xml_node.attribute("type");
+    if (!type_attr || std::strlen(type_attr.as_string()) == 0) {
+        return {std::nullopt,
+                fmt::format("Joint '{}': missing required 'type' attribute", joint_name)};
+    }
+
+    pugi::xml_node parent_node = xml_node.child("parent");
+    pugi::xml_attribute parent_attr = parent_node.attribute("link");
+    if (!parent_node || !parent_attr || std::strlen(parent_attr.as_string()) == 0) {
+        return {std::nullopt,
+                fmt::format("Joint '{}': missing required <parent link=\"...\"/>", joint_name)};
+    }
+
+    pugi::xml_node child_node = xml_node.child("child");
+    pugi::xml_attribute child_attr = child_node.attribute("link");
+    if (!child_node || !child_attr || std::strlen(child_attr.as_string()) == 0) {
+        return {std::nullopt,
+                fmt::format("Joint '{}': missing required <child link=\"...\"/>", joint_name)};
+    }
+
+    Joint joint(joint_name, parent_attr.as_string(), child_attr.as_string(), type_attr.as_string());
+
+    auto origin_res = parseOrigin(xml_node.child("origin"));
+    if (!origin_res) {
+        return {std::nullopt, fmt::format("Joint '{}': {}", joint_name, origin_res.error)};
+    }
+    joint.origin = *origin_res.value;
+
     if (auto axis_node = xml_node.child("axis")) {
-        joint.axis = Axis(axis_node.attribute("xyz").as_string());
+        pugi::xml_attribute xyz_attr = axis_node.attribute("xyz");
+        if (!xyz_attr) {
+            return {std::nullopt,
+                    fmt::format("Joint '{}': <axis> is missing 'xyz' attribute", joint_name)};
+        }
+        Vector3 xyz{};
+        if (!tryParseVec3(xyz_attr.as_string(), xyz)) {
+            return {std::nullopt, fmt::format("Joint '{}': invalid <axis> xyz '{}'", joint_name,
+                                              xyz_attr.as_string())};
+        }
+        joint.axis = Axis(xyz);
     }
+
+    auto parseOptionalFloatAttr = [&](const pugi::xml_node& node, const char* tag,
+                                      const char* attr_name, float default_val,
+                                      float& out) -> std::string {
+        out = default_val;
+        pugi::xml_attribute attr = node.attribute(attr_name);
+        if (!attr) return "";
+        if (!tryParseFloat(attr.as_string(), out)) {
+            return fmt::format("Joint '{}': invalid <{}> '{}' value '{}'", joint_name, tag,
+                               attr_name, attr.as_string());
+        }
+        return "";
+    };
+
     if (auto dynamics_node = xml_node.child("dynamics")) {
-        joint.dynamics = Dynamics(dynamics_node.attribute("damping").as_float(),
-                                  dynamics_node.attribute("friction").as_float());
+        float damping = 0.0F;
+        float friction = 0.0F;
+        if (auto err = parseOptionalFloatAttr(dynamics_node, "dynamics", "damping", 0.0F, damping);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err =
+                parseOptionalFloatAttr(dynamics_node, "dynamics", "friction", 0.0F, friction);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        joint.dynamics = Dynamics(damping, friction);
     }
+
     if (auto limit_node = xml_node.child("limit")) {
-        joint.limit = Limit(
-            limit_node.attribute("lower").as_float(), limit_node.attribute("upper").as_float(),
-            limit_node.attribute("effort").as_float(), limit_node.attribute("velocity").as_float());
+        float lower = 0.0F;
+        float upper = 0.0F;
+        float effort = 0.0F;
+        float velocity = 0.0F;
+        if (auto err = parseOptionalFloatAttr(limit_node, "limit", "lower", 0.0F, lower);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(limit_node, "limit", "upper", 0.0F, upper);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(limit_node, "limit", "effort", 0.0F, effort);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(limit_node, "limit", "velocity", 0.0F, velocity);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        joint.limit = Limit(lower, upper, effort, velocity);
     }
+
     if (auto mimic_node = xml_node.child("mimic")) {
+        pugi::xml_attribute m_joint = mimic_node.attribute("joint");
+        if (!m_joint || std::strlen(m_joint.as_string()) == 0) {
+            return {std::nullopt,
+                    fmt::format("Joint '{}': <mimic> is missing required 'joint' attribute",
+                                joint_name)};
+        }
         Mimic m;
-        m.joint = mimic_node.attribute("joint").as_string();
-        m.multiplier = mimic_node.attribute("multiplier").as_float(1.0f);
-        m.offset = mimic_node.attribute("offset").as_float(0.0f);
+        m.joint = m_joint.as_string();
+        if (auto err =
+                parseOptionalFloatAttr(mimic_node, "mimic", "multiplier", 1.0F, m.multiplier);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(mimic_node, "mimic", "offset", 0.0F, m.offset);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
         joint.mimic = m;
     }
+
     if (auto cal_node = xml_node.child("calibration")) {
         Calibration c;
-        c.rising = cal_node.attribute("rising").as_float(0.0f);
-        c.falling = cal_node.attribute("falling").as_float(0.0f);
+        if (auto err = parseOptionalFloatAttr(cal_node, "calibration", "rising", 0.0F, c.rising);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(cal_node, "calibration", "falling", 0.0F, c.falling);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
         joint.calibration = c;
     }
+
     if (auto sc_node = xml_node.child("safety_controller")) {
         SafetyController sc;
-        sc.k_velocity = sc_node.attribute("k_velocity").as_float(0.0f);
-        sc.k_position = sc_node.attribute("k_position").as_float(0.0f);
-        sc.soft_lower_limit = sc_node.attribute("soft_lower_limit").as_float(0.0f);
-        sc.soft_upper_limit = sc_node.attribute("soft_upper_limit").as_float(0.0f);
+        if (auto err = parseOptionalFloatAttr(sc_node, "safety_controller", "k_velocity", 0.0F,
+                                              sc.k_velocity);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(sc_node, "safety_controller", "k_position", 0.0F,
+                                              sc.k_position);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(sc_node, "safety_controller", "soft_lower_limit",
+                                              0.0F, sc.soft_lower_limit);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
+        if (auto err = parseOptionalFloatAttr(sc_node, "safety_controller", "soft_upper_limit",
+                                              0.0F, sc.soft_upper_limit);
+            !err.empty()) {
+            return {std::nullopt, err};
+        }
         joint.safety_controller = sc;
     }
-    return joint;
+
+    return {joint, ""};
 }
 
-std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node) {
-    if (!xml_node) return std::nullopt;
-    return Origin(xml_node.attribute("xyz").as_string(), xml_node.attribute("rpy").as_string());
+ParseResult<std::optional<Origin>> parseOrigin(const pugi::xml_node& xml_node) {
+    if (!xml_node) return {std::optional<Origin>{std::nullopt}, ""};
+    Origin origin;
+    if (auto xyz_attr = xml_node.attribute("xyz")) {
+        const char* val = xyz_attr.as_string();
+        if (std::strlen(val) > 0 && !tryParseVec3(val, origin.xyz)) {
+            return {std::nullopt, fmt::format("Invalid <origin> xyz attribute '{}'", val)};
+        }
+    }
+    if (auto rpy_attr = xml_node.attribute("rpy")) {
+        const char* val = rpy_attr.as_string();
+        if (std::strlen(val) > 0 && !tryParseVec3(val, origin.rpy)) {
+            return {std::nullopt, fmt::format("Invalid <origin> rpy attribute '{}'", val)};
+        }
+    }
+    return {std::optional<Origin>{origin}, ""};
 }
 
-std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node) {
-    if (!xml_node) return std::nullopt;
+ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_node) {
+    if (!xml_node) return {std::optional<Inertial>{std::nullopt}, ""};
 
-    return Inertial(xml_node.child("origin").attribute("xyz").as_string(),
-                    xml_node.child("origin").attribute("rpy").as_string(),
-                    xml_node.child("mass").attribute("value").as_float(),
-                    xml_node.child("inertia").attribute("ixx").as_float(),
-                    xml_node.child("inertia").attribute("iyy").as_float(),
-                    xml_node.child("inertia").attribute("izz").as_float(),
-                    xml_node.child("inertia").attribute("ixy").as_float(),
-                    xml_node.child("inertia").attribute("ixz").as_float(),
-                    xml_node.child("inertia").attribute("iyz").as_float());
+    auto origin_res = parseOrigin(xml_node.child("origin"));
+    if (!origin_res) return {std::nullopt, origin_res.error};
+
+    pugi::xml_node mass_node = xml_node.child("mass");
+    if (!mass_node || !mass_node.attribute("value")) {
+        return {std::nullopt, "<inertial> is missing <mass value=\"...\"/>"};
+    }
+    float mass = 0.0F;
+    const char* mass_str = mass_node.attribute("value").as_string();
+    if (!tryParseFloat(mass_str, mass)) {
+        return {std::nullopt, fmt::format("Invalid <mass> value '{}'", mass_str)};
+    }
+
+    pugi::xml_node inertia_node = xml_node.child("inertia");
+    if (!inertia_node) {
+        return {std::nullopt, "<inertial> is missing <inertia .../>"};
+    }
+
+    auto parseInertiaAttr = [&](const char* attr_name, float& out) -> std::string {
+        pugi::xml_attribute attr = inertia_node.attribute(attr_name);
+        if (!attr) {
+            return fmt::format("<inertia> is missing required '{}' attribute", attr_name);
+        }
+        if (!tryParseFloat(attr.as_string(), out)) {
+            return fmt::format("Invalid <inertia> '{}' value '{}'", attr_name, attr.as_string());
+        }
+        return "";
+    };
+
+    float ixx = 0.0F, iyy = 0.0F, izz = 0.0F, ixy = 0.0F, ixz = 0.0F, iyz = 0.0F;
+    if (auto err = parseInertiaAttr("ixx", ixx); !err.empty()) return {std::nullopt, err};
+    if (auto err = parseInertiaAttr("iyy", iyy); !err.empty()) return {std::nullopt, err};
+    if (auto err = parseInertiaAttr("izz", izz); !err.empty()) return {std::nullopt, err};
+    if (auto err = parseInertiaAttr("ixy", ixy); !err.empty()) return {std::nullopt, err};
+    if (auto err = parseInertiaAttr("ixz", ixz); !err.empty()) return {std::nullopt, err};
+    if (auto err = parseInertiaAttr("iyz", iyz); !err.empty()) return {std::nullopt, err};
+
+    Inertial inertial("0 0 0", "0 0 0", mass, ixx, iyy, izz, ixy, ixz, iyz);
+    inertial.origin = (*origin_res.value).value_or(Origin{});
+    return {std::optional<Inertial>{inertial}, ""};
 }
 
-Geometry xmlNodeToGeometry(const pugi::xml_node& geom_node, const std::string& urdf_dir) {
-    CHECK_F(static_cast<bool>(geom_node), "Missing geometry tag!");
+ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::string& urdf_dir) {
+    if (!geom_node) {
+        return {std::nullopt, "Missing <geometry> tag"};
+    }
 
     Geometry geom;
-    if (geom_node.child("box")) {
-        geom.type = std::make_shared<Box>(geom_node.child("box").attribute("size").as_string());
-    } else if (geom_node.child("cylinder")) {
-        geom.type =
-            std::make_shared<Cylinder>(geom_node.child("cylinder").attribute("radius").as_string(),
-                                       geom_node.child("cylinder").attribute("length").as_string());
-    } else if (geom_node.child("sphere")) {
-        geom.type =
-            std::make_shared<Sphere>(geom_node.child("sphere").attribute("radius").as_string());
-    } else if (geom_node.child("mesh")) {
-        std::string filename = geom_node.child("mesh").attribute("filename").as_string();
+    if (auto box_node = geom_node.child("box")) {
+        pugi::xml_attribute size_attr = box_node.attribute("size");
+        if (!size_attr) {
+            return {std::nullopt, "<box> is missing required 'size' attribute"};
+        }
+        Vector3 size{};
+        if (!tryParseVec3(size_attr.as_string(), size)) {
+            return {std::nullopt, fmt::format("Invalid <box> size '{}'", size_attr.as_string())};
+        }
+        geom.type = std::make_shared<Box>(size);
+    } else if (auto cyl_node = geom_node.child("cylinder")) {
+        pugi::xml_attribute radius_attr = cyl_node.attribute("radius");
+        pugi::xml_attribute length_attr = cyl_node.attribute("length");
+        if (!radius_attr || !length_attr) {
+            return {std::nullopt, "<cylinder> is missing required 'radius' or 'length' attribute"};
+        }
+        float radius = 0.0F;
+        float length = 0.0F;
+        if (!tryParseFloat(radius_attr.as_string(), radius)) {
+            return {std::nullopt,
+                    fmt::format("Invalid <cylinder> radius '{}'", radius_attr.as_string())};
+        }
+        if (!tryParseFloat(length_attr.as_string(), length)) {
+            return {std::nullopt,
+                    fmt::format("Invalid <cylinder> length '{}'", length_attr.as_string())};
+        }
+        auto cyl = std::make_shared<Cylinder>();
+        cyl->radius = radius;
+        cyl->length = length;
+        geom.type = cyl;
+    } else if (auto sph_node = geom_node.child("sphere")) {
+        pugi::xml_attribute radius_attr = sph_node.attribute("radius");
+        if (!radius_attr) {
+            return {std::nullopt, "<sphere> is missing required 'radius' attribute"};
+        }
+        float radius = 0.0F;
+        if (!tryParseFloat(radius_attr.as_string(), radius)) {
+            return {std::nullopt,
+                    fmt::format("Invalid <sphere> radius '{}'", radius_attr.as_string())};
+        }
+        geom.type = std::make_shared<Sphere>(radius);
+    } else if (auto mesh_node = geom_node.child("mesh")) {
+        pugi::xml_attribute fn_attr = mesh_node.attribute("filename");
+        if (!fn_attr || std::strlen(fn_attr.as_string()) == 0) {
+            return {std::nullopt, "<mesh> is missing required non-empty 'filename' attribute"};
+        }
+        std::string filename = fn_attr.as_string();
         std::string resolved = resolveFilePath(filename, urdf_dir);
         LOG_F(1, "Mesh: %s -> %s", filename.c_str(), resolved.c_str());
         Vector3 scale{1.0f, 1.0f, 1.0f};
-        if (geom_node.child("mesh").attribute("scale")) {
-            storeVec3(geom_node.child("mesh").attribute("scale").as_string(), scale);
+        if (auto scale_attr = mesh_node.attribute("scale")) {
+            if (!tryParseVec3(scale_attr.as_string(), scale)) {
+                return {std::nullopt,
+                        fmt::format("Invalid <mesh> scale '{}'", scale_attr.as_string())};
+            }
         }
         geom.type = std::make_shared<Mesh>(filename.c_str(), resolved, scale);
+    } else {
+        return {std::nullopt,
+                "<geometry> has unknown or missing shape tag (expected box, cylinder, sphere, or "
+                "mesh)"};
     }
 
-    return geom;
+    return {geom, ""};
 }
 
-std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& mat_node) {
-    if (!mat_node) return std::nullopt;
+ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& mat_node) {
+    if (!mat_node) return {std::optional<Material>{std::nullopt}, ""};
 
     Material mat;
-
     mat.name = mat_node.attribute("name").as_string();
-    CHECK_F(not mat.name.empty(), "Materials need to have a name!");
+    if (mat.name.empty()) {
+        return {std::nullopt, "Material must have a non-empty 'name' attribute"};
+    }
 
     if (auto color_node = mat_node.child("color")) {
-        CHECK_F(static_cast<bool>(color_node.attribute("rgba")),
-                "The material color tag needs to have an rgba value");
-        mat.rgba = Vector4{};
-        storeVec4(color_node.attribute("rgba").as_string(), mat.rgba.value());
+        pugi::xml_attribute rgba_attr = color_node.attribute("rgba");
+        if (!rgba_attr) {
+            return {std::nullopt,
+                    fmt::format("Material '{}': <color> is missing 'rgba' attribute", mat.name)};
+        }
+        Vector4 rgba{};
+        if (!tryParseVec4(rgba_attr.as_string(), rgba)) {
+            return {std::nullopt, fmt::format("Material '{}': invalid <color> rgba '{}'", mat.name,
+                                              rgba_attr.as_string())};
+        }
+        mat.rgba = rgba;
     }
 
     if (auto texture_node = mat_node.child("texture")) {
-        CHECK_F(static_cast<bool>(texture_node.attribute("filename")),
-                "The texture tag needs to have a filename attribute!");
-        mat.texture_file = texture_node.attribute("filename").as_string();
+        pugi::xml_attribute fn_attr = texture_node.attribute("filename");
+        if (!fn_attr || std::strlen(fn_attr.as_string()) == 0) {
+            return {
+                std::nullopt,
+                fmt::format("Material '{}': <texture> is missing non-empty 'filename' attribute",
+                            mat.name)};
+        }
+        mat.texture_file = fn_attr.as_string();
     }
 
-    return mat;
+    return {std::optional<Material>{mat}, ""};
+}
+
+Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
+    auto res = parseLink(xml_node, urdf_dir);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToLink failed: %s", res.error.c_str());
+        return Link{};
+    }
+    return *res.value;
+}
+
+Joint xmlNodeToJoint(const pugi::xml_node& xml_node) {
+    auto res = parseJoint(xml_node);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToJoint failed: %s", res.error.c_str());
+        return Joint("", "", "", "fixed");
+    }
+    return *res.value;
+}
+
+std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node) {
+    auto res = parseOrigin(xml_node);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToOrigin failed: %s", res.error.c_str());
+        return std::nullopt;
+    }
+    return *res.value;
+}
+
+std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node) {
+    auto res = parseInertial(xml_node);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToInertial failed: %s", res.error.c_str());
+        return std::nullopt;
+    }
+    return *res.value;
+}
+
+Geometry xmlNodeToGeometry(const pugi::xml_node& geom_node, const std::string& urdf_dir) {
+    auto res = parseGeometry(geom_node, urdf_dir);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToGeometry failed: %s", res.error.c_str());
+        return Geometry{};
+    }
+    return *res.value;
+}
+
+std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& mat_node) {
+    auto res = parseMaterial(mat_node);
+    if (!res) {
+        LOG_F(WARNING, "xmlNodeToMaterial failed: %s", res.error.c_str());
+        return std::nullopt;
+    }
+    return *res.value;
 }
 
 void exportRobot(const Robot& robot, std::string out_filename) {
@@ -977,14 +1395,29 @@ void Robot::buildGeometry() {
     auto func = [&](const LinkNodePtr& link) {
         // Visuals use the common shader and any referenced material.
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
+            if (!link->link.visual[i].geometry.type) {
+                LOG_F(WARNING, "Link '%s': visual %zu has null geometry", link->link.name.c_str(),
+                      i);
+                link->visual_models.push_back(Model{});
+                continue;
+            }
             Model model = link->link.visual[i].geometry.type->generateGeometry();
-            model.materials[0].shader = visual_shader_;
+            if (model.materialCount > 0 && model.materials != nullptr) {
+                model.materials[0].shader = visual_shader_;
+            }
             link->visual_models.push_back(model);
         }
         updateMaterial(link);
 
         // Collision models deliberately keep raylib's default material.
-        for (const Collision& col : link->link.collision) {
+        for (size_t i = 0; i < link->link.collision.size(); ++i) {
+            const Collision& col = link->link.collision[i];
+            if (!col.geometry.type) {
+                LOG_F(WARNING, "Link '%s': collision %zu has null geometry",
+                      link->link.name.c_str(), i);
+                link->collision_models.push_back(Model{});
+                continue;
+            }
             link->collision_models.push_back(col.geometry.type->generateGeometry());
         }
     };
@@ -1030,6 +1463,11 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
 
     for (size_t i = 0; i < link->link.visual.size(); ++i) {
         if (i >= link->visual_models.size()) break;
+        if (link->visual_models[i].materialCount == 0 ||
+            link->visual_models[i].materials == nullptr ||
+            link->visual_models[i].materials[0].maps == nullptr) {
+            continue;
+        }
 
         Vector4 color = default_grey;
         Texture2D texture = default_texture;

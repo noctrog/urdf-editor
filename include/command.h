@@ -104,6 +104,8 @@ class CreateRobotCommand : public Command {
 class LoadRobotCommand : public Command {
    public:
     LoadRobotCommand(std::string filename, std::shared_ptr<urdf::Robot>& robot, Shader& shader);
+    void setOnError(std::function<void(const std::string&)> on_error);
+    const std::string& error() const;
     void execute() override;
     void undo() override;
 
@@ -113,6 +115,9 @@ class LoadRobotCommand : public Command {
     std::shared_ptr<urdf::Robot> old_robot_;
     std::shared_ptr<urdf::Robot> future_robot_;
     const Shader& shader_;
+    std::string error_;
+    std::function<void(const std::string&)> on_error_;
+    bool loaded_ = false;
 };
 
 // Reparents a joint and its child subtree to a different link.
