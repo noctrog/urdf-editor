@@ -23,7 +23,7 @@ jobs:
             asset_name: urdf-editor-linux-aarch64
           - runner: macos-15-intel
             asset_name: urdf-editor-macos-x86_64
-          - runner: macos-14
+          - runner: macos-15
             asset_name: urdf-editor-macos-arm64
 
     steps:
