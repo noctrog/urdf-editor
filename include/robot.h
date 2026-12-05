@@ -361,8 +361,8 @@ class Robot {
     // Returns the root link of the editable tree.
     LinkNodePtr getRoot() const;
 
-    // Performs ray-vs-mesh picking against visual and collision geometry.
-    std::optional<HitResult> getLink(const Ray& ray);
+    // Performs ray-vs-mesh picking against visual and optionally collision geometry.
+    std::optional<HitResult> getLink(const Ray& ray, bool include_collisions = true);
 
     // Invokes func once for every link in tree traversal order.
     void forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const;

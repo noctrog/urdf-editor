@@ -341,3 +341,52 @@ TEST_CASE("Forward kinematics drives sibling, chained, and cyclic mimic joints s
     CHECK(std::isfinite(left->w_T_l.m12));
     CHECK(std::isfinite(right->w_T_l.m13));
 }
+
+TEST_CASE("Robot::getLink respects include_collisions flag") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+
+    // Build two CPU-only triangle meshes: collision in front (z = 1), visual behind (z = -1).
+    float col_verts[9] = {-1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    Mesh col_mesh{};
+    col_mesh.vertexCount = 3;
+    col_mesh.triangleCount = 1;
+    col_mesh.vertices = col_verts;
+
+    Model col_model{};
+    col_model.transform = MatrixIdentity();
+    col_model.meshCount = 1;
+    col_model.meshes = &col_mesh;
+    root->collision_models.push_back(col_model);
+
+    float vis_verts[9] = {-1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 1.0f, -1.0f};
+    Mesh vis_mesh{};
+    vis_mesh.vertexCount = 3;
+    vis_mesh.triangleCount = 1;
+    vis_mesh.vertices = vis_verts;
+
+    Model vis_model{};
+    vis_model.transform = MatrixIdentity();
+    vis_model.meshCount = 1;
+    vis_model.meshes = &vis_mesh;
+    root->visual_models.push_back(vis_model);
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    Ray ray{{0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, -1.0f}};
+
+    // With collisions enabled, the closer collision triangle wins.
+    auto hit_with_col = robot->getLink(ray, true);
+    REQUIRE(hit_with_col.has_value());
+    CHECK(hit_with_col->type == urdf::HitResult::kCollision);
+    CHECK(hit_with_col->index == 0);
+
+    // With collisions disabled, collision geometry is ignored and the visual behind it is hit.
+    auto hit_without_col = robot->getLink(ray, false);
+    REQUIRE(hit_without_col.has_value());
+    CHECK(hit_without_col->type == urdf::HitResult::kVisual);
+    CHECK(hit_without_col->index == 0);
+
+    // Clear stack-backed mock models before Robot::~Robot() calls UnloadModel.
+    root->collision_models.clear();
+    root->visual_models.clear();
+}

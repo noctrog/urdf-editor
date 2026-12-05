@@ -244,7 +244,7 @@ void App::update() {
                                   mouse.y - static_cast<float>(menubar_height_)};
         Ray ray = GetScreenToWorldRayEx(viewport_mouse, camera_, vp_w, vp_h);
 
-        auto hit = robot_->getLink(ray);
+        auto hit = robot_->getLink(ray, bShowCollisions_);
 
         hovered_node_ = hit ? hit->link : nullptr;
 
@@ -418,6 +418,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
 
     rlDrawRenderBatchActive();
     for (const Model& vm : link->visual_models) {
+        if (vm.meshCount <= 0) continue;
         DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
     }
     rlDrawRenderBatchActive();
@@ -439,15 +440,18 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
         SetShaderValue(outline_shader_, outline_loc_color_, kOutlineColor, SHADER_UNIFORM_VEC4);
         SetShaderValue(outline_shader_, outline_loc_center_, &center, SHADER_UNIFORM_VEC3);
 
-        // Temporarily swap to outline shader for all materials
+        // Temporarily swap to outline shader while preserving original per-material shaders
+        std::vector<Shader> prev_shaders;
+        prev_shaders.reserve(static_cast<size_t>(vm.materialCount));
         for (int i = 0; i < vm.materialCount; i++) {
+            prev_shaders.push_back(vm.materials[i].shader);
             vm.materials[i].shader = outline_shader_;
         }
 
         DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
 
         for (int i = 0; i < vm.materialCount; i++) {
-            vm.materials[i].shader = shader_;
+            vm.materials[i].shader = prev_shaders[static_cast<size_t>(i)];
         }
     }
 
@@ -527,11 +531,21 @@ void App::drawScene(Rectangle viewport) {
     ClearBackground(LIGHTGRAY);
     glClear(GL_STENCIL_BUFFER_BIT);
 
+    // Keep the lighting shader's view position synchronized with the camera.
+    float camera_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
+    SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
+
+    // Skip the gizmo picking FBO readback unless the cursor is over the viewport or dragging.
+    const bool allow_gizmo_update = viewport_hovered_ || gizmo_.state >= RGIZMO_STATE_ACTIVE;
+    if (!allow_gizmo_update) {
+        gizmo_.state = RGIZMO_STATE_COLD;
+    }
+
     // TODO(ramon): links can't be selected. Select instead visual, collision,
     // inertial and modify it's origin, if it exists. const auto selected_link =
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
     std::optional<urdf::Origin> pre_gizmo_origin;
-    if (selected_link and selected_link_origin_) {
+    if (allow_gizmo_update and selected_link and selected_link_origin_) {
         pre_gizmo_origin = *selected_link_origin_;
         // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
         const Matrix& w_t_l = selected_link->w_T_l;
@@ -560,7 +574,7 @@ void App::drawScene(Rectangle viewport) {
     }
 
     const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
-    if (selected_joint and selected_joint->joint.origin) {
+    if (allow_gizmo_update and selected_joint and selected_joint->joint.origin) {
         if (auto parent_link = selected_joint->parent.lock()) {
             urdf::Origin& joint_origin = *selected_joint->joint.origin;
             pre_gizmo_origin = joint_origin;

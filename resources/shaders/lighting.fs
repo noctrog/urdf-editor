@@ -68,9 +68,9 @@ void main()
         }
     }
 
-    finalColor = (texelColor*((colDiffuse + vec4(specular, 1.0))*vec4(lightDot, 1.0)));
-    finalColor += texelColor*(ambient/10.0)*colDiffuse;
+    vec3 litRgb = texelColor.rgb * ((colDiffuse.rgb + specular) * lightDot);
+    litRgb += texelColor.rgb * (ambient.rgb / 10.0) * colDiffuse.rgb;
 
-    // Gamma correction
-    finalColor = pow(finalColor, vec4(1.0/2.2));
+    // Gamma correction on RGB only; preserve linear material/texture alpha.
+    finalColor = vec4(pow(max(litRgb, vec3(0.0)), vec3(1.0 / 2.2)), texelColor.a * colDiffuse.a);
 }

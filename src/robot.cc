@@ -1658,7 +1658,7 @@ void Robot::printTree() const {
 
 LinkNodePtr Robot::getRoot() const { return root_; }
 
-std::optional<HitResult> Robot::getLink(const Ray& ray) {
+std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions) {
     float closest = FLT_MAX;
     std::optional<HitResult> result;
 
@@ -1674,15 +1674,17 @@ std::optional<HitResult> Robot::getLink(const Ray& ray) {
                 }
             }
         }
-        // Test collision meshes
-        int num_collisions = static_cast<int>(link->collision_models.size());
-        for (int i = 0; i < num_collisions; i++) {
-            const Model& cm = link->collision_models[i];
-            for (int m = 0; m < cm.meshCount; m++) {
-                RayCollision rc = GetRayCollisionMesh(ray, cm.meshes[m], cm.transform);
-                if (rc.hit && rc.distance < closest) {
-                    closest = rc.distance;
-                    result = {link, HitResult::kCollision, i};
+        // Test collision meshes only when collisions are visible/pickable
+        if (include_collisions) {
+            int num_collisions = static_cast<int>(link->collision_models.size());
+            for (int i = 0; i < num_collisions; i++) {
+                const Model& cm = link->collision_models[i];
+                for (int m = 0; m < cm.meshCount; m++) {
+                    RayCollision rc = GetRayCollisionMesh(ray, cm.meshes[m], cm.transform);
+                    if (rc.hit && rc.distance < closest) {
+                        closest = rc.distance;
+                        result = {link, HitResult::kCollision, i};
+                    }
                 }
             }
         }

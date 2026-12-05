@@ -278,11 +278,16 @@ static void draw_gizmo(
 
     // ---------------------------------------------------------------
     // Draw white line from the gizmo's center to the mouse cursor when rotating
-    if (gizmo.state == RGIZMO_STATE_ACTIVE_ROT) {
+    if (gizmo.state == RGIZMO_STATE_ACTIVE_ROT && viewport.width > 0.0f && viewport.height > 0.0f) {
         rlSetLineWidth(gizmo.view.active_axis_draw_thickness);
-        Vector2 screen_pos = GetWorldToScreenEx(position, camera, (int)viewport.width, (int)viewport.height);
+        float fb_w = (float)rlGetFramebufferWidth();
+        float fb_h = (float)rlGetFramebufferHeight();
+        float scale_x = fb_w / viewport.width;
+        float scale_y = fb_h / viewport.height;
+        Vector2 screen_pos = GetWorldToScreenEx(position, camera, (int)fb_w, (int)fb_h);
         Vector2 mouse = GetMousePosition();
-        Vector2 viewport_mouse = {mouse.x - viewport.x, mouse.y - viewport.y};
+        Vector2 viewport_mouse = {(mouse.x - viewport.x) * scale_x,
+                                  (mouse.y - viewport.y) * scale_y};
         DrawLineV(screen_pos, viewport_mouse, WHITE);
     }
 
