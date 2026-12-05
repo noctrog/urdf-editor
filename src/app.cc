@@ -1293,11 +1293,12 @@ void App::drawNodeProperties() {
             }
             if (ImGui::BeginPopup("AddVisColPopup")) {
                 if (ImGui::MenuItem("Add Visual")) {
-                    command_buffer_.add(
-                        std::make_shared<CreateVisualCommand>(link_node, robot_, shader_));
+                    command_buffer_.add(std::make_shared<CreateVisualCommand>(
+                        link_node, robot_, shader_, selected_link_origin_));
                 }
                 if (ImGui::MenuItem("Add Collision")) {
-                    command_buffer_.add(std::make_shared<AddCollisionCommand>(link_node));
+                    command_buffer_.add(
+                        std::make_shared<AddCollisionCommand>(link_node, selected_link_origin_));
                 }
                 ImGui::EndPopup();
             }

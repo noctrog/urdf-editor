@@ -324,8 +324,8 @@ class CreateInertialCommand : public Command {
 // Appends a visual element to a link and creates its render model.
 class CreateVisualCommand : public Command {
    public:
-    CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot,
-                        const Shader& shader_);
+    CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot, const Shader& shader_,
+                        urdf::OriginRawPtr& selected_origin);
     void execute() override;
     void undo() override;
 
@@ -333,6 +333,7 @@ class CreateVisualCommand : public Command {
     urdf::LinkNodePtr link_;
     const urdf::RobotPtr robot_;
     const Shader shader_;
+    urdf::OriginRawPtr& selected_origin_;
 };
 
 // Removes a visual element while retaining its data for undo.
@@ -355,12 +356,13 @@ class DeleteVisualCommand : public Command {
 // Appends a collision element to a link.
 class AddCollisionCommand : public Command {
    public:
-    explicit AddCollisionCommand(urdf::LinkNodePtr& link);
+    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRawPtr& selected_origin);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
+    urdf::OriginRawPtr& selected_origin_;
 };
 
 // Removes a collision element while retaining its data for undo.

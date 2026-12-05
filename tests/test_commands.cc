@@ -458,3 +458,112 @@ TEST_CASE("CreateRobotCommand and LoadRobotCommand invoke on_robot_changed on sw
         fs::remove(urdf_path);
     }
 }
+
+TEST_CASE("JointChangeParentCommand queued multi-reparent tracks live old_parent_ on undo") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    // Queue two reparents of joint_b before either executes: root -> link_a, then link_a -> link_c.
+    CommandBuffer cb;
+    cb.add(std::make_shared<JointChangeParentCommand>(joint_b, link_a, robot));
+    cb.add(std::make_shared<JointChangeParentCommand>(joint_b, link_c, robot));
+    cb.execute();
+
+    CHECK(joint_b->parent.lock() == link_c);
+    CHECK(joint_b->joint.parent == "link_c");
+    CHECK(link_a->children.empty());
+    REQUIRE(link_c->children.size() == 1);
+    CHECK(link_c->children[0] == joint_b);
+
+    // Undoing the second reparent must restore link_a (not the stale constructor-time root).
+    cb.undo();
+    CHECK(joint_b->parent.lock() == link_a);
+    CHECK(joint_b->joint.parent == "link_a");
+    CHECK(link_c->children.empty());
+    REQUIRE(link_a->children.size() == 1);
+    CHECK(link_a->children[0] == joint_b);
+
+    // Undoing the first reparent restores root at original index 1.
+    cb.undo();
+    CHECK(joint_b->parent.lock() == root);
+    CHECK(joint_b->joint.parent == "root");
+    REQUIRE(root->children.size() == 3);
+    CHECK(root->children[1] == joint_b);
+}
+
+TEST_CASE("CreateJointCommand and CloneSubtreeCommand undo guards handle invalid/repeated calls") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    CreateJointCommand create_cmd("extra_joint", root, robot);
+    // Undo before execute must be a safe no-op.
+    create_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+
+    create_cmd.execute();
+    REQUIRE(root->children.size() == 4);
+    create_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+    // Repeated undo must be a safe no-op.
+    create_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+
+    Shader shader{};
+    CloneSubtreeCommand clone_cmd(link_a, robot, shader);
+    // Undo before execute must be a safe no-op.
+    clone_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+
+    clone_cmd.execute();
+    REQUIRE(root->children.size() == 4);
+    clone_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+    // Repeated undo when !attached_ must be a safe no-op.
+    clone_cmd.undo();
+    REQUIRE(root->children.size() == 3);
+}
+
+TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_link_origin_") {
+    // Note: CreateVisualCommand::execute() and AddCollisionCommand::execute() invoke
+    // Box::generateGeometry() -> GenMeshCube() -> UploadMesh() -> glGenBuffers(), which requires an
+    // active OpenGL context; test undo() with CPU-only mock models and null/empty guards.
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    attachMockVisual(root, "v0");
+    attachMockCollision(root);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    Shader shader{};
+
+    urdf::OriginRawPtr selected_origin = &*root->link.visual[0].origin;
+    CreateVisualCommand vis_cmd(root, robot, shader, selected_origin);
+    vis_cmd.undo();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.visual.empty());
+    CHECK(root->visual_models.empty());
+
+    // Repeated undo on empty visual vector must be a safe no-op.
+    urdf::Origin dummy;
+    selected_origin = &dummy;
+    vis_cmd.undo();
+    CHECK(root->link.visual.empty());
+
+    selected_origin = &*root->link.collision[0].origin;
+    AddCollisionCommand col_cmd(root, selected_origin);
+    col_cmd.undo();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.collision.empty());
+    CHECK(root->collision_models.empty());
+
+    // Repeated undo on empty collision vector must be a safe no-op.
+    selected_origin = &dummy;
+    col_cmd.undo();
+    CHECK(root->link.collision.empty());
+
+    // Null link guards on execute/undo must not crash.
+    urdf::LinkNodePtr null_link;
+    CreateVisualCommand null_vis(null_link, robot, shader, selected_origin);
+    null_vis.execute();
+    null_vis.undo();
+    AddCollisionCommand null_col(null_link, selected_origin);
+    null_col.execute();
+    null_col.undo();
+}

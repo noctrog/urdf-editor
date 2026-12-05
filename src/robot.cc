@@ -1073,7 +1073,7 @@ void exportRobot(const Robot& robot, std::string out_filename) {
     // Write links first so their serialized order is stable and independent of joints.
     std::deque<LinkNodePtr> deq{root_node};
     while (not deq.empty()) {
-        const auto& current_link = deq.front();
+        auto current_link = deq.front();
         deq.pop_front();
 
         pugi::xml_node link_node = robot_root.append_child("link");
@@ -1087,7 +1087,7 @@ void exportRobot(const Robot& robot, std::string out_filename) {
     // Write joints in a separate pass because they are children of links in memory.
     deq = std::deque<LinkNodePtr>{root_node};
     while (not deq.empty()) {
-        const auto& current_link = deq.front();
+        auto current_link = deq.front();
         deq.pop_front();
 
         for (const auto& joint : current_link->children) {
@@ -1679,7 +1679,7 @@ void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) co
     std::deque<LinkNodePtr> deq{root_};
 
     while (not deq.empty()) {
-        const auto& current_link = deq.front();
+        auto current_link = deq.front();
         deq.pop_front();
 
         func(current_link);
@@ -1694,7 +1694,7 @@ void Robot::forEveryJoint(const std::function<void(const JointNodePtr&)>& func) 
     std::deque<LinkNodePtr> deq{root_};
 
     while (not deq.empty()) {
-        const auto& current_link = deq.front();
+        auto current_link = deq.front();
         deq.pop_front();
 
         for (const auto& joint : current_link->children) {

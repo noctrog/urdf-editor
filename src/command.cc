@@ -230,12 +230,8 @@ JointChangeParentCommand::JointChangeParentCommand(const urdf::JointNodePtr& nod
       robot_(robot) {}
 
 void JointChangeParentCommand::execute() {
-    if (!joint_ || !new_parent_ || !old_parent_ || createsCycle(joint_, new_parent_)) {
-        applied_ = false;
-        return;
-    }
-    auto cur_parent = joint_->parent.lock();
-    if (!cur_parent) {
+    auto cur_parent = joint_ ? joint_->parent.lock() : nullptr;
+    if (!joint_ || !new_parent_ || !cur_parent || createsCycle(joint_, new_parent_)) {
         applied_ = false;
         return;
     }
@@ -244,6 +240,7 @@ void JointChangeParentCommand::execute() {
         applied_ = false;
         return;
     }
+    old_parent_ = cur_parent;
     old_position_ = static_cast<size_t>(std::distance(cur_parent->children.begin(), it));
     cur_parent->children.erase(it);
     new_parent_->children.push_back(joint_);
@@ -282,7 +279,7 @@ void CreateJointCommand::execute() {
     int new_joint_count = 0;
     std::deque<urdf::LinkNodePtr> deq{robot_->getRoot()};
     while (not deq.empty()) {
-        const auto& current_link = deq.front();
+        auto current_link = deq.front();
         deq.pop_front();
 
         new_link_count +=
@@ -296,26 +293,30 @@ void CreateJointCommand::execute() {
     }
 
     // Avoid collisions because URDF link and joint names must be unique.
-    if (new_joint_count > 0) joint_name_ += fmt::format(" {}", new_joint_count);
+    std::string resolved_joint_name = joint_name_;
+    if (new_joint_count > 0) resolved_joint_name += fmt::format(" {}", new_joint_count);
 
     std::string new_link_name =
         (new_link_count == 0) ? "New link" : fmt::format("New link {}", new_link_count);
     urdf::LinkNodePtr child = std::make_shared<urdf::LinkNode>(urdf::Link{new_link_name}, nullptr);
 
     // The joint and link form an inseparable parent-to-child tree edge.
-    urdf::JointNodePtr new_joint = std::make_shared<urdf::JointNode>(
-        urdf::JointNode{urdf::Joint(joint_name_.c_str(), parent_->link.name.c_str(),
+    new_joint_ = std::make_shared<urdf::JointNode>(
+        urdf::JointNode{urdf::Joint(resolved_joint_name.c_str(), parent_->link.name.c_str(),
                                     new_link_name.c_str(), "fixed"),
                         parent_, child});
 
-    child->parent = new_joint;
+    child->parent = new_joint_;
 
-    parent_->children.push_back(new_joint);
+    parent_->children.push_back(new_joint_);
 }
 
 void CreateJointCommand::undo() {
-    parent_->children.erase(
-        std::find(parent_->children.begin(), parent_->children.end(), new_joint_));
+    if (!parent_ || !new_joint_) return;
+    auto it = std::find(parent_->children.begin(), parent_->children.end(), new_joint_);
+    if (it != parent_->children.end()) {
+        parent_->children.erase(it);
+    }
     new_joint_.reset();
 }
 
@@ -491,10 +492,11 @@ void CreateInertialCommand::undo() {
 }
 
 CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot,
-                                         const Shader& shader)
-    : link_(link), robot_(robot), shader_(shader) {}
+                                         const Shader& shader, urdf::OriginRawPtr& selected_origin)
+    : link_(link), robot_(robot), shader_(shader), selected_origin_(selected_origin) {}
 
 void CreateVisualCommand::execute() {
+    if (!link_) return;
     link_->link.visual.push_back(urdf::Visual{
         std::nullopt, std::nullopt, urdf::Geometry{std::make_shared<urdf::Box>()}, std::nullopt});
     Model model = link_->link.visual.back().geometry.type->generateGeometry();
@@ -502,11 +504,14 @@ void CreateVisualCommand::execute() {
         model.materials[0].shader = shader_;
     }
     link_->visual_models.push_back(model);
-    robot_->forwardKinematics();
+    selected_origin_ = nullptr;
+    if (robot_) robot_->forwardKinematics();
 }
 
 void CreateVisualCommand::undo() {
+    if (!link_ || link_->link.visual.empty()) return;
     link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
+    selected_origin_ = nullptr;
 }
 
 DeleteVisualCommand::DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot,
@@ -542,10 +547,14 @@ void DeleteVisualCommand::undo() {
     }
 }
 
-AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link) : link_(link) {}
+AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link,
+                                         urdf::OriginRawPtr& selected_origin)
+    : link_(link), selected_origin_(selected_origin) {}
 
 void AddCollisionCommand::execute() {
+    if (!link_) return;
     link_->addCollision();
+    selected_origin_ = nullptr;
     if (auto p_joint = link_->parent.lock()) {
         if (auto p_link = p_joint->parent.lock()) {
             urdf::Robot::forwardKinematics(p_link);
@@ -553,7 +562,11 @@ void AddCollisionCommand::execute() {
     }
 }
 
-void AddCollisionCommand::undo() { link_->deleteCollision(link_->link.collision.size() - 1); }
+void AddCollisionCommand::undo() {
+    if (!link_ || link_->link.collision.empty()) return;
+    link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
+    selected_origin_ = nullptr;
+}
 
 DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr& link, int i,
                                                urdf::OriginRawPtr& selected_origin)
@@ -711,9 +724,12 @@ void CloneSubtreeCommand::execute() {
 }
 
 void CloneSubtreeCommand::undo() {
-    if (!cloned_joint_ || !attach_parent_) return;
+    if (!attached_ || !cloned_joint_ || !attach_parent_) return;
     auto& children = attach_parent_->children;
-    children.erase(std::find(children.begin(), children.end(), cloned_joint_));
+    auto it = std::find(children.begin(), children.end(), cloned_joint_);
+    if (it != children.end()) {
+        children.erase(it);
+    }
     attached_ = false;
     robot_->forwardKinematics();
 }
