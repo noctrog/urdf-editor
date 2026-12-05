@@ -100,6 +100,8 @@ set(SRC_FILES
     src/raygizmo.cc
     src/rlImGui.cc
     src/robot.cc
+    src/robot_validation.cc
+    src/urdf_io.cc
 )
 add_executable(${PROJECT_NAME} ${SRC_FILES})
 
@@ -142,6 +144,8 @@ if(BUILD_TESTING)
         tests/test_commands.cc
         tests/test_import_mesh.cc
         src/robot.cc
+        src/robot_validation.cc
+        src/urdf_io.cc
         src/import_mesh.cc
         src/command.cc
         src/raygizmo.cc
