@@ -76,10 +76,20 @@ class App {
 
     // Handles application-wide keyboard shortcuts.
     void handleShortcuts();
+    // Creates a new empty robot document with a clean undo history.
+    void newRobot();
+    // Loads a URDF file from path, showing an error modal without clobbering state on failure.
+    void loadFile(const std::string& path);
     // Opens a URDF file after confirming that unsaved work can be discarded.
     void openFile();
-    // Validates and exports the active robot, or opens validation results.
+    // Saves to the current file path, or delegates to Save As if none is set.
     void saveFile();
+    // Prompts for a destination path and exports the active robot.
+    void saveFileAs();
+    // Validates and exports the active robot to path, or opens validation results.
+    void saveToPath(const std::string& path);
+    // Updates the OS window title with the active filename and dirty marker.
+    void updateWindowTitle();
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
     // Clears selection, hover, origin, gizmo, and active widget snapshot state.
@@ -159,6 +169,11 @@ class App {
     // Tracks a URDF save failure to display in the Save Error modal.
     bool pending_save_error_ = false;
     std::string save_error_message_;
+
+    // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
+    std::string initial_file_path_;
+    std::string current_file_path_;
+    std::string last_window_title_;
 
     RGizmo gizmo_;
 

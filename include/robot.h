@@ -379,6 +379,8 @@ class Robot {
 
     // Returns the URDF <robot name="..."> attribute.
     const std::string& getName() const;
+    // Returns a mutable reference to the URDF <robot name="..."> attribute.
+    std::string& getMutableName();
     // Sets the URDF <robot name="..."> attribute.
     void setName(std::string name);
 

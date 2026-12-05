@@ -172,6 +172,17 @@ static void updateCamera(Camera3D* camera) {
 
 App::App(int argc, char* argv[]) : bShowGrid_(true), selected_link_origin_{nullptr} {
     loguru::init(argc, argv);
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-v" && i + 1 < argc) {
+            ++i;  // Skip loguru verbosity value.
+            continue;
+        }
+        if (!arg.empty() && arg[0] != '-') {
+            initial_file_path_ = std::move(arg);
+            break;
+        }
+    }
 }
 
 void App::run() {
@@ -225,10 +236,16 @@ void App::setup() {
     SetExitKey(KEY_NULL);
     SetTargetFPS(kTargetFps);
     rlImGuiSetup(true);
+
+    if (!initial_file_path_.empty()) {
+        loadFile(initial_file_path_);
+    }
+    updateWindowTitle();
 }
 
 void App::update() {
     command_buffer_.execute();
+    updateWindowTitle();
 
     // Update camera only when mouse is over the viewport
     if (viewport_hovered_) {
@@ -325,6 +342,7 @@ void App::drawMenu() {
         } else {
             if (ImGui::Button("Save anyway")) {
                 if (exportRobot(*robot_, pending_save_path_)) {
+                    current_file_path_ = pending_save_path_;
                     command_buffer_.setSavePoint();
                     LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
                 } else {
@@ -828,26 +846,37 @@ std::function<urdf::Origin*()> App::originResolverForSelection() const {
     return nullptr;
 }
 
+void App::newRobot() {
+    clearSelection();
+    command_buffer_.reset();
+    urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    robot_ = std::make_shared<urdf::Robot>(root);
+    robot_->setShader(shader_);
+    current_file_path_.clear();
+}
+
+void App::loadFile(const std::string& path) {
+    auto res = urdf::buildRobot(path.c_str());
+    if (!res) {
+        load_error_message_ = res.error;
+        pending_load_error_ = true;
+        return;
+    }
+    clearSelection();
+    command_buffer_.reset();
+    robot_ = *res.value;
+    robot_->buildGeometry();
+    robot_->forwardKinematics();
+    robot_->setShader(shader_);
+    current_file_path_ = path;
+}
+
 void App::openFile() {
     NFD::UniquePath out_path;
-    nfdfilteritem_t filter_item[2] = {{"URDF file", "urdf,xml"}};
+    nfdfilteritem_t filter_item[1] = {{"URDF file", "urdf,xml"}};
     nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
     if (result == NFD_OKAY) {
-        auto res = urdf::buildRobot(out_path.get());
-        if (!res) {
-            load_error_message_ = res.error;
-            pending_load_error_ = true;
-            return;
-        }
-        clearSelection();
-        command_buffer_.reset();
-        auto cmd = std::make_shared<LoadRobotCommand>(out_path.get(), robot_, shader_);
-        cmd->setOnError([this](const std::string& err) {
-            load_error_message_ = err;
-            pending_load_error_ = true;
-        });
-        cmd->setOnRobotChanged([this]() { clearSelection(); });
-        command_buffer_.add(std::move(cmd));
+        loadFile(out_path.get());
     } else if (result == NFD_CANCEL) {
         LOG_F(INFO, "User pressed cancel.");
     } else {
@@ -855,29 +884,60 @@ void App::openFile() {
     }
 }
 
+void App::saveToPath(const std::string& path) {
+    if (!robot_) return;
+    validation_results_ = robot_->validate();
+    if (validation_results_.empty()) {
+        if (exportRobot(*robot_, path)) {
+            current_file_path_ = path;
+            LOG_F(INFO, "Saved URDF: %s", path.c_str());
+            command_buffer_.setSavePoint();
+        } else {
+            save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
+            pending_save_error_ = true;
+        }
+    } else {
+        pending_save_ = true;
+        pending_save_path_ = path;
+    }
+}
+
 void App::saveFile() {
+    if (!robot_) return;
+    if (!current_file_path_.empty()) {
+        saveToPath(current_file_path_);
+    } else {
+        saveFileAs();
+    }
+}
+
+void App::saveFileAs() {
+    if (!robot_) return;
     NFD::UniquePath out_path;
-    nfdfilteritem_t filter_item[2] = {{"URDF file", "urdf"}};
+    nfdfilteritem_t filter_item[1] = {{"URDF file", "urdf"}};
     nfdresult_t result = NFD::SaveDialog(out_path, filter_item, 1);
     if (result == NFD_OKAY) {
-        validation_results_ = robot_->validate();
-        if (validation_results_.empty()) {
-            if (exportRobot(*robot_, out_path.get())) {
-                LOG_F(INFO, "Saved URDF: %s", out_path.get());
-                command_buffer_.setSavePoint();
-            } else {
-                save_error_message_ =
-                    fmt::format("Could not write URDF file '{}'.", out_path.get());
-                pending_save_error_ = true;
-            }
-        } else {
-            pending_save_ = true;
-            pending_save_path_ = out_path.get();
-        }
+        saveToPath(out_path.get());
     } else if (result == NFD_CANCEL) {
         LOG_F(INFO, "User pressed cancel.");
     } else {
         LOG_F(ERROR, "Error: %s", NFD::GetError());
+    }
+}
+
+void App::updateWindowTitle() {
+    std::string title = "URDF Editor";
+    if (robot_) {
+        std::string display_name =
+            current_file_path_.empty()
+                ? "Untitled"
+                : std::filesystem::path(current_file_path_).filename().string();
+        title =
+            fmt::format("URDF Editor - {}{}", display_name, command_buffer_.isDirty() ? "*" : "");
+    }
+    if (title != last_window_title_) {
+        SetWindowTitle(title.c_str());
+        last_window_title_ = std::move(title);
     }
 }
 
@@ -897,17 +957,13 @@ void App::handleShortcuts() {
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_O)) {
         guardUnsavedChanges([this]() { openFile(); });
     }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_S)) {
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_S)) {
+        if (robot_) saveFileAs();
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_S)) {
         if (robot_) saveFile();
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_N)) {
-        guardUnsavedChanges([this]() {
-            clearSelection();
-            command_buffer_.reset();
-            auto cmd = std::make_shared<CreateRobotCommand>(robot_, shader_);
-            cmd->setOnRobotChanged([this]() { clearSelection(); });
-            command_buffer_.add(cmd);
-        });
+        guardUnsavedChanges([this]() { newRobot(); });
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_J)) {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
@@ -936,6 +992,9 @@ void App::deleteSelectedJoint() {
 void App::drawToolbar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("New Robot", fmt::format("{}+N", kModName).c_str())) {
+                guardUnsavedChanges([this]() { newRobot(); });
+            }
             if (ImGui::MenuItem("Open", fmt::format("{}+O", kModName).c_str())) {
                 guardUnsavedChanges([this]() { openFile(); });
             }
@@ -944,6 +1003,11 @@ void App::drawToolbar() {
                                 static_cast<bool>(robot_))) {
                 saveFile();
             }
+            if (ImGui::MenuItem("Save As...", fmt::format("{}+Shift+S", kModName).c_str(), false,
+                                static_cast<bool>(robot_))) {
+                saveFileAs();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4")) {
                 guardUnsavedChanges([this]() { bWindowShouldClose_ = true; });
             }
@@ -962,13 +1026,7 @@ void App::drawToolbar() {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("New Robot", fmt::format("{}+N", kModName).c_str())) {
-                guardUnsavedChanges([this]() {
-                    clearSelection();
-                    command_buffer_.reset();
-                    auto cmd = std::make_shared<CreateRobotCommand>(robot_, shader_);
-                    cmd->setOnRobotChanged([this]() { clearSelection(); });
-                    command_buffer_.add(cmd);
-                });
+                guardUnsavedChanges([this]() { newRobot(); });
             }
             auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
             if (ImGui::MenuItem("Create Joint", fmt::format("{}+J", kModName).c_str(), false,
@@ -1015,6 +1073,11 @@ void App::drawToolbar() {
 }
 
 void App::drawRobotTree() {
+    if (robot_) {
+        auto robot = robot_;
+        inputTextUndoableWithResolver("Robot##robot_name", robot->getMutableName(),
+                                      [robot]() { return &robot->getMutableName(); });
+    }
     ImGui::InputTextWithHint("##tree_filter", "Search...", tree_filter_, sizeof(tree_filter_));
 
     // Build visibility set when filtering

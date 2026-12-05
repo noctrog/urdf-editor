@@ -1786,6 +1786,8 @@ std::map<std::string, Material>& Robot::getMutableMaterials() { return materials
 
 const std::string& Robot::getName() const { return name_; }
 
+std::string& Robot::getMutableName() { return name_; }
+
 void Robot::setName(std::string name) { name_ = std::move(name); }
 
 const std::vector<std::string>& Robot::getTransmissions() const { return transmissions_; }
