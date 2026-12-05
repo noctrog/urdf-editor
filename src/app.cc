@@ -55,6 +55,7 @@ constexpr float kRobotTableHeight = 300.0F;
 constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
 constexpr int kSupersamplingScale = 2;
+constexpr float kMinGeometryDim = 0.001F;
 
 // Selection outline
 constexpr float kOutlineWidthPx = 5.0F;
@@ -2096,6 +2097,9 @@ void App::menuGeometry(const ModelTarget& target) {
                         ImGui::InputFloat3("Size", &box->size.x, "%.3f");
                         if (ImGui::IsItemActivated()) snapshot_vec3_ = pre;
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec3_) {
+                            box->size.x = std::max(box->size.x, kMinGeometryDim);
+                            box->size.y = std::max(box->size.y, kMinGeometryDim);
+                            box->size.z = std::max(box->size.z, kMinGeometryDim);
                             command_buffer_.add(std::make_shared<UpdateGeometryBoxCommand>(
                                 box, *snapshot_vec3_, target, shader_));
                             snapshot_vec3_.reset();
@@ -2110,6 +2114,7 @@ void App::menuGeometry(const ModelTarget& target) {
                             snapshot_float_ = pre_r;
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
+                            cylinder->radius = std::max(cylinder->radius, kMinGeometryDim);
                             command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
                                 cylinder, *snapshot_float_, cylinder->length, target, shader_));
                             snapshot_float_.reset();
@@ -2121,6 +2126,7 @@ void App::menuGeometry(const ModelTarget& target) {
                             snapshot_float_ = pre_l;
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
+                            cylinder->length = std::max(cylinder->length, kMinGeometryDim);
                             command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
                                 cylinder, cylinder->radius, *snapshot_float_, target, shader_));
                             snapshot_float_.reset();
@@ -2135,6 +2141,7 @@ void App::menuGeometry(const ModelTarget& target) {
                             snapshot_float_ = pre_r;
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
+                            sphere->radius = std::max(sphere->radius, kMinGeometryDim);
                             command_buffer_.add(std::make_shared<UpdateGeometrySphereCommand>(
                                 sphere, *snapshot_float_, target, shader_));
                             snapshot_float_.reset();

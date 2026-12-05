@@ -1758,22 +1758,94 @@ std::vector<ValidationMessage> Robot::validate() const {
         }
     });
 
-    // Check constraints that apply to links and their visual references.
+    auto validateGeometry = [&](const Geometry& geom, const std::string& label) {
+        if (!geom.type) {
+            msgs.push_back({ValidationMessage::kError, fmt::format("{}: missing geometry", label)});
+            return;
+        }
+        if (auto box = std::dynamic_pointer_cast<Box>(geom.type)) {
+            if (box->size.x <= 0.0f || box->size.y <= 0.0f || box->size.z <= 0.0f) {
+                msgs.push_back({ValidationMessage::kError,
+                                fmt::format("{}: box dimensions must be positive ({}, {}, {})",
+                                            label, box->size.x, box->size.y, box->size.z)});
+            }
+        } else if (auto cyl = std::dynamic_pointer_cast<Cylinder>(geom.type)) {
+            if (cyl->radius <= 0.0f || cyl->length <= 0.0f) {
+                msgs.push_back(
+                    {ValidationMessage::kError,
+                     fmt::format("{}: cylinder radius ({}) and length ({}) must be positive", label,
+                                 cyl->radius, cyl->length)});
+            }
+        } else if (auto sph = std::dynamic_pointer_cast<Sphere>(geom.type)) {
+            if (sph->radius <= 0.0f) {
+                msgs.push_back(
+                    {ValidationMessage::kError,
+                     fmt::format("{}: sphere radius must be positive ({})", label, sph->radius)});
+            }
+        } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geom.type)) {
+            if (mesh->filename.empty()) {
+                msgs.push_back({ValidationMessage::kWarning,
+                                fmt::format("{}: mesh filename is empty", label)});
+            } else if (!std::filesystem::is_regular_file(mesh->resolved_path)) {
+                msgs.push_back(
+                    {ValidationMessage::kWarning,
+                     fmt::format("{}: mesh file not found ('{}')", label, mesh->resolved_path)});
+            }
+            if (mesh->scale.x == 0.0f || mesh->scale.y == 0.0f || mesh->scale.z == 0.0f) {
+                msgs.push_back({ValidationMessage::kWarning,
+                                fmt::format("{}: mesh has zero scale component", label)});
+            }
+        }
+    };
+
+    // Check constraints that apply to links, inertia, geometries, and visual references.
     forEveryLink([&](const LinkNodePtr& ln) {
-        // Non-positive mass is physically invalid but remains exportable for repair.
-        if (ln->link.inertial && ln->link.inertial->mass <= 0.0f) {
-            msgs.push_back({ValidationMessage::kWarning,
-                            fmt::format("Link '{}': zero or negative mass", ln->link.name)});
+        // Non-positive mass or physically invalid inertia remains exportable for repair.
+        if (ln->link.inertial) {
+            if (ln->link.inertial->mass <= 0.0f) {
+                msgs.push_back({ValidationMessage::kWarning,
+                                fmt::format("Link '{}': zero or negative mass", ln->link.name)});
+            }
+
+            const Inertia& in = ln->link.inertial->inertia;
+            const double d2 =
+                static_cast<double>(in.ixx) * in.iyy - static_cast<double>(in.ixy) * in.ixy;
+            const double d3 =
+                static_cast<double>(in.ixx) *
+                    (static_cast<double>(in.iyy) * in.izz - static_cast<double>(in.iyz) * in.iyz) -
+                static_cast<double>(in.ixy) *
+                    (static_cast<double>(in.ixy) * in.izz - static_cast<double>(in.iyz) * in.ixz) +
+                static_cast<double>(in.ixz) *
+                    (static_cast<double>(in.ixy) * in.iyz - static_cast<double>(in.iyy) * in.ixz);
+            if (in.ixx <= 0.0f || in.iyy <= 0.0f || in.izz <= 0.0f || d2 <= 0.0 || d3 <= 0.0) {
+                msgs.push_back({ValidationMessage::kWarning,
+                                fmt::format("Link '{}': inertia tensor is not positive definite",
+                                            ln->link.name)});
+            } else if (in.ixx + in.iyy < in.izz - 1e-6f || in.ixx + in.izz < in.iyy - 1e-6f ||
+                       in.iyy + in.izz < in.ixx - 1e-6f) {
+                msgs.push_back(
+                    {ValidationMessage::kWarning,
+                     fmt::format("Link '{}': inertia tensor violates triangle inequality",
+                                 ln->link.name)});
+            }
         }
 
-        // The renderer uses a fallback color for an unresolved material reference.
-        for (const auto& vis : ln->link.visual) {
+        // Validate visual geometries and material references.
+        for (size_t i = 0; i < ln->link.visual.size(); ++i) {
+            const auto& vis = ln->link.visual[i];
+            validateGeometry(vis.geometry, fmt::format("Link '{}' visual {}", ln->link.name, i));
             if (vis.material_name && materials_.count(*vis.material_name) == 0) {
                 msgs.push_back(
                     {ValidationMessage::kWarning,
                      fmt::format("Link '{}': visual references non-existent material '{}'",
                                  ln->link.name, *vis.material_name)});
             }
+        }
+
+        // Validate collision geometries.
+        for (size_t i = 0; i < ln->link.collision.size(); ++i) {
+            validateGeometry(ln->link.collision[i].geometry,
+                             fmt::format("Link '{}' collision {}", ln->link.name, i));
         }
     });
 

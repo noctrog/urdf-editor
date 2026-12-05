@@ -715,3 +715,71 @@ TEST_CASE("exportRobot returns write status for valid and invalid paths") {
     CHECK_FALSE(
         urdf::exportRobot(*robot, "/nonexistent_dir_urdf_editor_xyz/cannot_write_here.urdf"));
 }
+
+TEST_CASE("Validate: non-positive primitive geometry dimensions are errors") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+    urdf::Visual v_box;
+    v_box.geometry.type = std::make_shared<urdf::Box>(Vector3{1.0f, 0.0f, 1.0f});
+    root->link.visual.push_back(v_box);
+
+    urdf::Visual v_cyl;
+    auto cyl = std::make_shared<urdf::Cylinder>();
+    cyl->radius = -0.2f;
+    cyl->length = 1.0f;
+    v_cyl.geometry.type = cyl;
+    root->link.visual.push_back(v_cyl);
+
+    urdf::Collision c_sph;
+    c_sph.geometry.type = std::make_shared<urdf::Sphere>(0.0f);
+    root->link.collision.push_back(c_sph);
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+    auto msgs = robot->validate();
+    CHECK(hasMessage(msgs, urdf::ValidationMessage::kError, "box dimensions"));
+    CHECK(hasMessage(msgs, urdf::ValidationMessage::kError, "cylinder radius"));
+    CHECK(hasMessage(msgs, urdf::ValidationMessage::kError, "sphere radius"));
+}
+
+TEST_CASE("Validate: missing mesh file and zero scale produce warnings") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+    urdf::Visual v_mesh;
+    v_mesh.geometry.type = std::make_shared<urdf::Mesh>(
+        "missing.stl", "/nonexistent_mesh_path_urdf_editor.stl", Vector3{1.0f, 0.0f, 1.0f});
+    root->link.visual.push_back(v_mesh);
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+    auto msgs = robot->validate();
+    CHECK(hasMessage(msgs, urdf::ValidationMessage::kWarning, "mesh file not found"));
+    CHECK(hasMessage(msgs, urdf::ValidationMessage::kWarning, "zero scale"));
+}
+
+TEST_CASE("Validate: inertia tensor positive-definiteness and triangle inequality") {
+    SUBCASE("Non-positive-definite inertia is warned") {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        root->link.inertial =
+            urdf::Inertial("0 0 0", "0 0 0", 1.0f, 1.0f, 1.0f, 1.0f, 2.0f, 0.0f, 0.0f);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        auto msgs = robot->validate();
+        CHECK(hasMessage(msgs, urdf::ValidationMessage::kWarning, "positive definite"));
+    }
+
+    SUBCASE("Triangle-inequality violation is warned") {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        root->link.inertial =
+            urdf::Inertial("0 0 0", "0 0 0", 1.0f, 1.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        auto msgs = robot->validate();
+        CHECK(hasMessage(msgs, urdf::ValidationMessage::kWarning, "triangle inequality"));
+    }
+
+    SUBCASE("Physically valid inertia passes cleanly") {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto box = std::make_shared<urdf::Box>(Vector3{1.0f, 2.0f, 3.0f});
+        urdf::Inertia in = urdf::computeInertia(2.0f, box);
+        root->link.inertial =
+            urdf::Inertial("0 0 0", "0 0 0", 2.0f, in.ixx, in.iyy, in.izz, in.ixy, in.ixz, in.iyz);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        auto msgs = robot->validate();
+        CHECK(msgs.empty());
+    }
+}
