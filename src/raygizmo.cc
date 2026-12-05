@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdio>
 #include "raygizmo.h"
 #include "raylib.h"
@@ -71,8 +72,8 @@ void main() { \
 ";
 #endif
 
-#define PICKING_FBO_WIDTH 512
-#define PICKING_FBO_HEIGHT 512
+#define PICKING_FBO_WIDTH RGIZMO_PICKING_FBO_WIDTH
+#define PICKING_FBO_HEIGHT RGIZMO_PICKING_FBO_HEIGHT
 
 #define X_AXIS \
     (Vector3) { 1.0, 0.0, 0.0 }
@@ -362,6 +363,31 @@ RGizmo rgizmo_create(void) {
     return gizmo;
 }
 
+void rgizmo_get_picking_coords(Vector2 viewport_mouse, Rectangle viewport, int fbo_width,
+                               int fbo_height, int* out_x, int* out_y) {
+    if (!out_x || !out_y) return;
+    if (!std::isfinite(viewport_mouse.x) || !std::isfinite(viewport_mouse.y) ||
+        !std::isfinite(viewport.width) || !std::isfinite(viewport.height) || fbo_width <= 0 ||
+        fbo_height <= 0 || viewport.width <= 0.0f || viewport.height <= 0.0f) {
+        *out_x = 0;
+        *out_y = 0;
+        return;
+    }
+
+    float x_fract = Clamp(viewport_mouse.x / viewport.width, 0.0f, 1.0f);
+    float y_fract = Clamp(1.0f - (viewport_mouse.y / viewport.height), 0.0f, 1.0f);
+    int x = (int)(fbo_width * x_fract);
+    int y = (int)(fbo_height * y_fract);
+
+    if (x < 0) x = 0;
+    if (x >= fbo_width) x = fbo_width - 1;
+    if (y < 0) y = 0;
+    if (y >= fbo_height) y = fbo_height - 1;
+
+    *out_x = x;
+    *out_y = y;
+}
+
 bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle viewport) {
     bool updated = false;
 
@@ -406,12 +432,11 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
         RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
     );
 
-    float x_fract = Clamp(viewport_mouse.x / viewport.width, 0.0, 1.0);
-    float y_fract = Clamp(
-        1.0 - (viewport_mouse.y / viewport.height), 0.0, 1.0
+    int x = 0;
+    int y = 0;
+    rgizmo_get_picking_coords(
+        viewport_mouse, viewport, PICKING_FBO_WIDTH, PICKING_FBO_HEIGHT, &x, &y
     );
-    int x = (int)(PICKING_FBO_WIDTH * x_fract);
-    int y = (int)(PICKING_FBO_HEIGHT * y_fract);
     int idx = 4 * (y * PICKING_FBO_WIDTH + x);
     unsigned char picked_id = pixels[idx];
 

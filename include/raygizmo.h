@@ -43,11 +43,18 @@ typedef struct RGizmo {
     RGizmoState state;
 } RGizmo;
 
+#define RGIZMO_PICKING_FBO_WIDTH 512
+#define RGIZMO_PICKING_FBO_HEIGHT 512
+
 // Releases shared shaders and framebuffer resources used by all gizmos.
 void rgizmo_unload(void);
 
 // Creates a gizmo with the default view settings and no active interaction.
 RGizmo rgizmo_create(void);
+
+// Computes clamped picking FBO pixel coordinates within [0, fbo_width - 1] x [0, fbo_height - 1].
+void rgizmo_get_picking_coords(Vector2 viewport_mouse, Rectangle viewport, int fbo_width,
+                               int fbo_height, int* out_x, int* out_y);
 
 // Updates hover/drag state from mouse input within viewport.
 //

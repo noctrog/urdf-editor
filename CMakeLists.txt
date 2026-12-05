@@ -126,9 +126,11 @@ if(BUILD_TESTING)
         tests/test_compute_inertia.cc
         tests/test_transmission.cc
         tests/test_robot_lifecycle.cc
+        tests/test_raygizmo.cc
         src/robot.cc
         src/import_mesh.cc
         src/command.cc
+        src/raygizmo.cc
     )
     target_include_directories(unit_tests PRIVATE include ${raylib_SOURCE_DIR}/src/external)
     target_link_libraries(unit_tests PRIVATE doctest::doctest raylib pugixml loguru fmt assimp)
