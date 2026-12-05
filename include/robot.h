@@ -16,8 +16,9 @@ namespace urdf {
 
 // Extracts URDF fixed-axis roll-pitch-yaw Euler angles from a rotation matrix.
 //
-// The rotation convention is R = Rz(yaw) * Ry(pitch) * Rx(roll). The result
-// is undefined at gimbal lock (pitch of +/-90 degrees).
+// The rotation convention is R = Rz(yaw) * Ry(pitch) * Rx(roll). At gimbal
+// lock (pitch of +/-90 degrees), roll is set to 0 and the coupled rotation is
+// placed in yaw so the reconstructed rotation matrix matches m.
 //
 // Args:
 //   m: Matrix whose rotational components are converted to Euler angles.
@@ -26,10 +27,17 @@ namespace urdf {
 //   Roll, pitch, and yaw in radians.
 inline Vector3 MatrixToXYZ(const Matrix& m) {
     Vector3 xyz{Vector3Zero()};
+    const float cy = std::sqrt(m.m0 * m.m0 + m.m1 * m.m1);
 
-    xyz.x = std::atan2(m.m6, m.m10);
-    xyz.y = std::atan2(-m.m2, std::sqrt(m.m0 * m.m0 + m.m1 * m.m1));
-    xyz.z = std::atan2(m.m1, m.m0);
+    if (cy > 1e-6f) {
+        xyz.x = std::atan2(m.m6, m.m10);
+        xyz.y = std::atan2(-m.m2, cy);
+        xyz.z = std::atan2(m.m1, m.m0);
+    } else {
+        xyz.x = 0.0f;
+        xyz.y = std::atan2(-m.m2, cy);
+        xyz.z = std::atan2(-m.m4, m.m5);
+    }
 
     return xyz;
 }

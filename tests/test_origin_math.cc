@@ -222,3 +222,122 @@ TEST_CASE("Forward kinematics keeps Diablo wheel assemblies on correct sides") {
     CHECK(right_wheel->w_T_l.m13 == doctest::Approx(-0.2412f).epsilon(1e-4));
     CHECK(right_wheel->w_T_l.m14 == doctest::Approx(-0.0375f).epsilon(1e-4));
 }
+
+TEST_CASE("MatrixToXYZ handles gimbal lock at pitch +/-90 degrees") {
+    Vector3 cases[] = {
+        {0.0f, PI / 2.0f, 0.0f},  {0.4f, PI / 2.0f, 0.9f},   {-0.7f, PI / 2.0f, 0.2f},
+        {0.0f, -PI / 2.0f, 0.0f}, {0.5f, -PI / 2.0f, -0.3f}, {-1.1f, -PI / 2.0f, 1.3f},
+    };
+
+    for (const auto& rpy : cases) {
+        urdf::Origin orig({0, 0, 0}, rpy);
+        Matrix m_orig = orig.toMatrix();
+        Vector3 recovered = urdf::MatrixToXYZ(m_orig);
+
+        CHECK(std::isfinite(recovered.x));
+        CHECK(std::isfinite(recovered.y));
+        CHECK(std::isfinite(recovered.z));
+        CHECK(recovered.x == doctest::Approx(0.0f).epsilon(1e-5));
+
+        Matrix m_rebuilt = urdf::Origin({0, 0, 0}, recovered).toMatrix();
+        CHECK(matrixApproxEqual(m_orig, m_rebuilt, 1e-4f));
+    }
+}
+
+TEST_CASE("Default Axis matches URDF spec (1, 0, 0)") {
+    urdf::Axis ax;
+    CHECK(ax.xyz.x == doctest::Approx(1.0f));
+    CHECK(ax.xyz.y == doctest::Approx(0.0f));
+    CHECK(ax.xyz.z == doctest::Approx(0.0f));
+}
+
+TEST_CASE("Forward kinematics uses URDF default (1, 0, 0) axis when omitted") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+
+    // Prismatic joint with omitted axis should translate along +X.
+    auto prism_child = std::make_shared<urdf::LinkNode>(urdf::Link("prism_child"), nullptr);
+    auto prism_joint = std::make_shared<urdf::JointNode>(
+        urdf::Joint("j_prism", "root", "prism_child", "prismatic"), root, prism_child);
+    prism_child->parent = prism_joint;
+    prism_joint->q = 2.5f;
+    root->children.push_back(prism_joint);
+
+    // Revolute joint with omitted axis should rotate around +X (mapping +Y to +Z at +90 deg).
+    auto rev_child = std::make_shared<urdf::LinkNode>(urdf::Link("rev_child"), nullptr);
+    auto rev_joint = std::make_shared<urdf::JointNode>(
+        urdf::Joint("j_rev", "root", "rev_child", "revolute"), root, rev_child);
+    rev_child->parent = rev_joint;
+    rev_joint->q = PI / 2.0f;
+    root->children.push_back(rev_joint);
+
+    urdf::Robot::forwardKinematics(root);
+
+    CHECK(prism_child->w_T_l.m12 == doctest::Approx(2.5f));
+    CHECK(prism_child->w_T_l.m13 == doctest::Approx(0.0f));
+    CHECK(prism_child->w_T_l.m14 == doctest::Approx(0.0f));
+
+    Vector3 y_mapped = Vector3Transform({0.0f, 1.0f, 0.0f}, rev_child->w_T_l);
+    CHECK(y_mapped.x == doctest::Approx(0.0f).epsilon(1e-5));
+    CHECK(y_mapped.y == doctest::Approx(0.0f).epsilon(1e-5));
+    CHECK(y_mapped.z == doctest::Approx(1.0f).epsilon(1e-5));
+}
+
+TEST_CASE("Forward kinematics guards zero-length axis against matrix collapse") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto child = std::make_shared<urdf::LinkNode>(urdf::Link("child"), nullptr);
+    urdf::Joint j("j_zero", "root", "child", "revolute");
+    j.axis = urdf::Axis(Vector3{0.0f, 0.0f, 0.0f});
+    auto joint_node = std::make_shared<urdf::JointNode>(j, root, child);
+    child->parent = joint_node;
+    joint_node->q = PI / 2.0f;
+    root->children.push_back(joint_node);
+
+    urdf::Robot::forwardKinematics(root);
+
+    CHECK(matrixApproxEqual(child->w_T_l, MatrixIdentity()));
+}
+
+TEST_CASE("Forward kinematics drives sibling, chained, and cyclic mimic joints safely") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+
+    auto left = std::make_shared<urdf::LinkNode>(urdf::Link("left"), nullptr);
+    urdf::Joint j_left("j_left", "root", "left", "prismatic");
+    j_left.axis = urdf::Axis(Vector3{1.0f, 0.0f, 0.0f});
+    auto jn_left = std::make_shared<urdf::JointNode>(j_left, root, left);
+    left->parent = jn_left;
+    jn_left->q = 0.5f;
+    root->children.push_back(jn_left);
+
+    // Sibling mimic: q_right = -2.0 * q_left + 0.25 = -0.75
+    auto right = std::make_shared<urdf::LinkNode>(urdf::Link("right"), nullptr);
+    urdf::Joint j_right("j_right", "root", "right", "prismatic");
+    j_right.axis = urdf::Axis(Vector3{0.0f, 1.0f, 0.0f});
+    j_right.mimic = urdf::Mimic{"j_left", -2.0f, 0.25f};
+    auto jn_right = std::make_shared<urdf::JointNode>(j_right, root, right);
+    right->parent = jn_right;
+    root->children.push_back(jn_right);
+
+    // Chained mimic: q_tip = 0.5 * q_right + 1.0 = 0.625
+    auto tip = std::make_shared<urdf::LinkNode>(urdf::Link("tip"), nullptr);
+    urdf::Joint j_tip("j_tip", "right", "tip", "prismatic");
+    j_tip.axis = urdf::Axis(Vector3{0.0f, 0.0f, 1.0f});
+    j_tip.mimic = urdf::Mimic{"j_right", 0.5f, 1.0f};
+    auto jn_tip = std::make_shared<urdf::JointNode>(j_tip, right, tip);
+    tip->parent = jn_tip;
+    right->children.push_back(jn_tip);
+
+    urdf::Robot::forwardKinematics(root);
+
+    CHECK(left->w_T_l.m12 == doctest::Approx(0.5f));
+    CHECK(jn_right->q == doctest::Approx(-0.75f));
+    CHECK(right->w_T_l.m13 == doctest::Approx(-0.75f));
+    CHECK(jn_tip->q == doctest::Approx(0.625f));
+    CHECK(tip->w_T_l.m13 == doctest::Approx(-0.75f));
+    CHECK(tip->w_T_l.m14 == doctest::Approx(0.625f));
+
+    // Cyclic mimic must not recurse infinitely.
+    jn_left->joint.mimic = urdf::Mimic{"j_right", 1.0f, 0.0f};
+    urdf::Robot::forwardKinematics(root);
+    CHECK(std::isfinite(left->w_T_l.m12));
+    CHECK(std::isfinite(right->w_T_l.m13));
+}

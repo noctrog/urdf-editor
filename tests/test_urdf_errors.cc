@@ -391,7 +391,7 @@ TEST_CASE("String-parsing constructors default-initialize safely without abortin
     CHECK(std::isfinite(sph.radius));
 
     urdf::Axis ax("1 2");
-    CHECK(ax.xyz.x == doctest::Approx(0.0f));
+    CHECK(ax.xyz.x == doctest::Approx(1.0f));
     CHECK(ax.xyz.y == doctest::Approx(0.0f));
     CHECK(ax.xyz.z == doctest::Approx(0.0f));
 

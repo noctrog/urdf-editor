@@ -203,12 +203,11 @@ Inertial::Inertial(const char* xyz, const char* rpy, float mass, float ixx, floa
                    float ixy, float ixz, float iyz)
     : origin(xyz, rpy), mass(mass), inertia(ixx, iyy, izz, ixy, ixz, iyz) {}
 
-Axis::Axis() : xyz{} {}
+Axis::Axis() : xyz{1.0F, 0.0F, 0.0F} {}
 
 Axis::Axis(const Vector3& _xyz) : xyz(_xyz) {}
 
-Axis::Axis(const char* s_xyz) {
-    xyz.x = xyz.y = xyz.z = 0.0F;
+Axis::Axis(const char* s_xyz) : xyz{1.0F, 0.0F, 0.0F} {
     if (!s_xyz || !tryParseVec3(s_xyz, xyz)) {
         LOG_F(WARNING, "Invalid axis xyz: '%s'", s_xyz ? s_xyz : "(null)");
     }
@@ -1379,6 +1378,47 @@ void Robot::forwardKinematics() { forwardKinematics(root_); }
 // where p_T_joint is the joint origin and j_T_child is the joint motion.
 // Visual and collision origins are then composed in the child-link frame.
 void Robot::forwardKinematics(LinkNodePtr& link) {
+    if (!link) return;
+
+    // Walk up to the tree root so mimic targets in sibling branches can be resolved.
+    LinkNodePtr tree_root = link;
+    while (tree_root) {
+        auto p_joint = tree_root->parent.lock();
+        if (!p_joint) break;
+        auto p_link = p_joint->parent.lock();
+        if (!p_link) break;
+        tree_root = p_link;
+    }
+
+    std::map<std::string, JointNodePtr> joints_by_name;
+    {
+        std::deque<LinkNodePtr> deq{tree_root};
+        while (!deq.empty()) {
+            auto cur = deq.front();
+            deq.pop_front();
+            for (const auto& jn : cur->children) {
+                if (!jn) continue;
+                joints_by_name[jn->joint.name] = jn;
+                if (jn->child) deq.push_back(jn->child);
+            }
+        }
+    }
+
+    // Resolve effective joint positions, evaluating chained <mimic> relations safely.
+    std::function<float(const JointNodePtr&, std::set<const JointNode*>&)> resolve_q =
+        [&](const JointNodePtr& jn, std::set<const JointNode*>& visiting) -> float {
+        if (!jn->joint.mimic || jn->joint.mimic->joint.empty()) {
+            return jn->q;
+        }
+        auto it = joints_by_name.find(jn->joint.mimic->joint);
+        if (it == joints_by_name.end() || !visiting.insert(jn.get()).second) {
+            return jn->q;
+        }
+        float target_q = resolve_q(it->second, visiting);
+        visiting.erase(jn.get());
+        return jn->joint.mimic->multiplier * target_q + jn->joint.mimic->offset;
+    };
+
     auto update_link_models = [](const LinkNodePtr& node) {
         for (size_t i = 0; i < node->visual_models.size() && i < node->link.visual.size(); ++i) {
             const Matrix l_t_v = originToMatrix(node->link.visual[i].origin);
@@ -1404,13 +1444,25 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
             const Matrix p_t_j = originToMatrix(joint_node->joint.origin);
             Matrix j_t_c = MatrixIdentity();
             if (joint_node->joint.isArticulated()) {
+                std::set<const JointNode*> visiting;
+                float q_eff = resolve_q(joint_node, visiting);
+                if (joint_node->joint.mimic && !joint_node->joint.mimic->joint.empty() &&
+                    joints_by_name.count(joint_node->joint.mimic->joint) > 0) {
+                    joint_node->q = q_eff;
+                }
+
+                // URDF spec default joint axis is (1, 0, 0).
                 Vector3 ax =
-                    joint_node->joint.axis ? joint_node->joint.axis->xyz : Vector3{0, 0, 1};
-                if (joint_node->joint.type == Joint::kPrismatic) {
-                    Vector3 d = Vector3Scale(ax, joint_node->q);
-                    j_t_c = MatrixTranslate(d.x, d.y, d.z);
-                } else {
-                    j_t_c = MatrixRotate(ax, joint_node->q);
+                    joint_node->joint.axis ? joint_node->joint.axis->xyz : Vector3{1, 0, 0};
+                const float ax_len = Vector3Length(ax);
+                if (ax_len > 1e-6f) {
+                    const Vector3 unit_ax = Vector3Scale(ax, 1.0f / ax_len);
+                    if (joint_node->joint.type == Joint::kPrismatic) {
+                        Vector3 d = Vector3Scale(unit_ax, q_eff);
+                        j_t_c = MatrixTranslate(d.x, d.y, d.z);
+                    } else {
+                        j_t_c = MatrixRotate(unit_ax, q_eff);
+                    }
                 }
             }
             const Matrix w_t_c = MatMul(w_t_p, MatMul(p_t_j, j_t_c));
