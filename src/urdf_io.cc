@@ -2,7 +2,9 @@
 #include <raylib.h>
 #include <robot.h>
 
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -55,6 +57,44 @@ bool tryParseVec4(const char* s, Vector4& vec) {
     return true;
 }
 
+static std::string trimAscii(const char* raw) {
+    if (!raw) return "";
+    std::string s(raw);
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return s.substr(start, end - start);
+}
+
+static bool isRequestedPackage(const std::filesystem::path& dir, const std::string& package_name) {
+    if (package_name.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path manifest_path = dir / "package.xml";
+    if (!std::filesystem::is_regular_file(manifest_path, ec)) return false;
+
+    pugi::xml_document manifest;
+    if (!manifest.load_file(manifest_path.c_str())) return false;
+    return trimAscii(manifest.child("package").child("name").text().as_string()) == package_name;
+}
+
+template <typename Fn>
+static void forEachEnvPathEntry(const char* env_var, Fn&& fn) {
+    const char* raw = std::getenv(env_var);
+    if (!raw || raw[0] == '\0') return;
+#ifdef _WIN32
+    constexpr char kPathListSep = ';';
+#else
+    constexpr char kPathListSep = ':';
+#endif
+    std::stringstream ss(raw);
+    std::string entry;
+    while (std::getline(ss, entry, kPathListSep)) {
+        if (entry.empty()) continue;
+        if (fn(std::filesystem::path(entry))) return;
+    }
+}
+
 std::string resolveFilePath(const std::string& mesh_filename, const std::string& urdf_dir) {
     namespace fs = std::filesystem;
 
@@ -62,14 +102,14 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
     if (mesh_filename.rfind(package_prefix, 0) == 0) {
         std::string remainder = mesh_filename.substr(package_prefix.size());
         auto slash_pos = remainder.find('/');
+        std::string package_name = remainder.substr(0, slash_pos);
         std::string relative_path =
             (slash_pos != std::string::npos) ? remainder.substr(slash_pos + 1) : "";
 
-        // The package name is not needed: package.xml identifies the package
-        // root, and the remainder is relative to that root.
+        // 1. Check ancestors of urdf_dir for the requested package (works without ROS env).
         fs::path dir = urdf_dir;
         while (!dir.empty()) {
-            if (fs::exists(dir / "package.xml")) {
+            if (isRequestedPackage(dir, package_name)) {
                 return (dir / relative_path).string();
             }
             fs::path parent = dir.parent_path();
@@ -77,8 +117,47 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
             dir = parent;
         }
 
-        LOG_F(WARNING, "Could not find package.xml for '%s', treating as relative to URDF dir",
-              mesh_filename.c_str());
+        // 2. Search ROS 1 ROS_PACKAGE_PATH (entries may be package roots or parent directories).
+        std::string resolved;
+        forEachEnvPathEntry("ROS_PACKAGE_PATH", [&](const fs::path& root) {
+            if (isRequestedPackage(root, package_name)) {
+                resolved = (root / relative_path).string();
+                return true;
+            }
+            if (isRequestedPackage(root / package_name, package_name)) {
+                resolved = (root / package_name / relative_path).string();
+                return true;
+            }
+            return false;
+        });
+        if (!resolved.empty()) return resolved;
+
+        // 3. Search ROS 2 AMENT_PREFIX_PATH (<prefix>/share/<package_name>).
+        forEachEnvPathEntry("AMENT_PREFIX_PATH", [&](const fs::path& prefix) {
+            fs::path pkg_dir = prefix / "share" / package_name;
+            if (isRequestedPackage(pkg_dir, package_name)) {
+                resolved = (pkg_dir / relative_path).string();
+                return true;
+            }
+            return false;
+        });
+        if (!resolved.empty()) return resolved;
+
+        // 4. Check sibling packages along ancestor directories (unsourced multi-package
+        // workspaces).
+        dir = urdf_dir;
+        while (!dir.empty()) {
+            fs::path sibling = dir / package_name;
+            if (isRequestedPackage(sibling, package_name)) {
+                return (sibling / relative_path).string();
+            }
+            fs::path parent = dir.parent_path();
+            if (parent == dir) break;
+            dir = parent;
+        }
+
+        LOG_F(WARNING, "Could not find package '%s' for '%s', treating as relative to URDF dir",
+              package_name.c_str(), mesh_filename.c_str());
         return (fs::path(urdf_dir) / relative_path).string();
     }
 
@@ -87,6 +166,20 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
     }
 
     return (fs::path(urdf_dir) / mesh_filename).string();
+}
+
+static std::string parseMaterialFields(const pugi::xml_node& mat_node, Material& mat);
+static ParseResult<Link> parseLinkInternal(
+    const pugi::xml_node& xml_node, const std::string& urdf_dir,
+    const std::map<const void*, std::string>* anonymous_material_names);
+
+static std::string makeAnonymousInlineMaterialName(const std::map<std::string, Material>& materials,
+                                                   size_t& counter) {
+    std::string name;
+    do {
+        name = fmt::format("__inline_material_{}", counter++);
+    } while (materials.find(name) != materials.end());
+    return name;
 }
 
 static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
@@ -114,14 +207,28 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     }
 
     // Promote visual-local definitions because the editor stores materials globally.
+    // CAD exporters (e.g. SolidWorks) often emit inline materials with an empty or
+    // omitted name; synthesize stable internal names for those without mutating doc.
+    std::map<const void*, std::string> anonymous_material_names;
+    size_t anonymous_material_count = 0;
     for (const pugi::xml_node& link : robot_el.children("link")) {
         for (const pugi::xml_node& vis : link.children("visual")) {
             const pugi::xml_node& mat_node = vis.child("material");
             if (mat_node && (mat_node.child("color") || mat_node.child("texture"))) {
-                auto mat_res = parseMaterial(mat_node);
-                if (!mat_res) return {std::nullopt, mat_res.error};
-                if (*mat_res.value) {
-                    materials.insert({(*mat_res.value)->name, **mat_res.value});
+                const char* raw_name = mat_node.attribute("name").as_string();
+                if (!raw_name || std::strlen(raw_name) == 0) {
+                    Material mat;
+                    mat.name = makeAnonymousInlineMaterialName(materials, anonymous_material_count);
+                    std::string err = parseMaterialFields(mat_node, mat);
+                    if (!err.empty()) return {std::nullopt, err};
+                    anonymous_material_names[mat_node.internal_object()] = mat.name;
+                    materials.insert({mat.name, std::move(mat)});
+                } else {
+                    auto mat_res = parseMaterial(mat_node);
+                    if (!mat_res) return {std::nullopt, mat_res.error};
+                    if (*mat_res.value) {
+                        materials.insert({(*mat_res.value)->name, **mat_res.value});
+                    }
                 }
             }
         }
@@ -155,7 +262,7 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     // Index links by name so each indexed joint can validate and attach its endpoints.
     std::map<std::string, Link> link_hash;
     for (const pugi::xml_node& link_node : robot_el.children("link")) {
-        auto link_res = parseLink(link_node, urdf_dir);
+        auto link_res = parseLinkInternal(link_node, urdf_dir, &anonymous_material_names);
         if (!link_res) return {std::nullopt, link_res.error};
         Link& l = *link_res.value;
         if (link_hash.find(l.name) != link_hash.end()) {
@@ -298,7 +405,9 @@ pugi::xml_node findRoot(const pugi::xml_document& doc) {
     return root_link;
 }
 
-ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
+static ParseResult<Link> parseLinkInternal(
+    const pugi::xml_node& xml_node, const std::string& urdf_dir,
+    const std::map<const void*, std::string>* anonymous_material_names) {
     pugi::xml_attribute name_attr = xml_node.attribute("name");
     if (!name_attr || std::strlen(name_attr.as_string()) == 0) {
         return {std::nullopt, "Link is missing required 'name' attribute"};
@@ -336,19 +445,28 @@ ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& u
         if (const auto& mat_node = vis_node.child("material")) {
             std::string mat_name = mat_node.attribute("name").as_string();
             if (mat_name.empty()) {
-                return {std::nullopt,
-                        fmt::format(
-                            "Link '{}': visual <material> must have a non-empty 'name' attribute",
-                            link.name)};
-            }
-            if (mat_node.child("color") || mat_node.child("texture")) {
-                auto mat_res = parseMaterial(mat_node);
-                if (!mat_res) {
-                    return {std::nullopt,
-                            fmt::format("Link '{}': visual {}", link.name, mat_res.error)};
+                if (anonymous_material_names) {
+                    auto it = anonymous_material_names->find(mat_node.internal_object());
+                    if (it != anonymous_material_names->end()) {
+                        vis.material_name = it->second;
+                    }
                 }
+                if (!vis.material_name) {
+                    return {std::nullopt,
+                            fmt::format("Link '{}': visual <material> must have a non-empty 'name' "
+                                        "attribute",
+                                        link.name)};
+                }
+            } else {
+                if (mat_node.child("color") || mat_node.child("texture")) {
+                    auto mat_res = parseMaterial(mat_node);
+                    if (!mat_res) {
+                        return {std::nullopt,
+                                fmt::format("Link '{}': visual {}", link.name, mat_res.error)};
+                    }
+                }
+                vis.material_name = mat_name;
             }
-            vis.material_name = mat_name;
         }
 
         link.visual.push_back(vis);
@@ -380,6 +498,10 @@ ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& u
     }
 
     return {link, ""};
+}
+
+ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
+    return parseLinkInternal(xml_node, urdf_dir, nullptr);
 }
 
 ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node) {
@@ -680,6 +802,32 @@ ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::
     return {geom, ""};
 }
 
+static std::string parseMaterialFields(const pugi::xml_node& mat_node, Material& mat) {
+    if (auto color_node = mat_node.child("color")) {
+        pugi::xml_attribute rgba_attr = color_node.attribute("rgba");
+        if (!rgba_attr) {
+            return fmt::format("Material '{}': <color> is missing 'rgba' attribute", mat.name);
+        }
+        Vector4 rgba{};
+        if (!tryParseVec4(rgba_attr.as_string(), rgba)) {
+            return fmt::format("Material '{}': invalid <color> rgba '{}'", mat.name,
+                               rgba_attr.as_string());
+        }
+        mat.rgba = rgba;
+    }
+
+    if (auto texture_node = mat_node.child("texture")) {
+        pugi::xml_attribute fn_attr = texture_node.attribute("filename");
+        if (!fn_attr || std::strlen(fn_attr.as_string()) == 0) {
+            return fmt::format("Material '{}': <texture> is missing non-empty 'filename' attribute",
+                               mat.name);
+        }
+        mat.texture_file = fn_attr.as_string();
+    }
+
+    return "";
+}
+
 ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& mat_node) {
     if (!mat_node) return {std::optional<Material>{std::nullopt}, ""};
 
@@ -689,29 +837,9 @@ ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& mat_nod
         return {std::nullopt, "Material must have a non-empty 'name' attribute"};
     }
 
-    if (auto color_node = mat_node.child("color")) {
-        pugi::xml_attribute rgba_attr = color_node.attribute("rgba");
-        if (!rgba_attr) {
-            return {std::nullopt,
-                    fmt::format("Material '{}': <color> is missing 'rgba' attribute", mat.name)};
-        }
-        Vector4 rgba{};
-        if (!tryParseVec4(rgba_attr.as_string(), rgba)) {
-            return {std::nullopt, fmt::format("Material '{}': invalid <color> rgba '{}'", mat.name,
-                                              rgba_attr.as_string())};
-        }
-        mat.rgba = rgba;
-    }
-
-    if (auto texture_node = mat_node.child("texture")) {
-        pugi::xml_attribute fn_attr = texture_node.attribute("filename");
-        if (!fn_attr || std::strlen(fn_attr.as_string()) == 0) {
-            return {
-                std::nullopt,
-                fmt::format("Material '{}': <texture> is missing non-empty 'filename' attribute",
-                            mat.name)};
-        }
-        mat.texture_file = fn_attr.as_string();
+    std::string err = parseMaterialFields(mat_node, mat);
+    if (!err.empty()) {
+        return {std::nullopt, err};
     }
 
     return {std::optional<Material>{mat}, ""};

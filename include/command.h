@@ -372,15 +372,20 @@ class CloneSubtreeCommand : public Command {
 };
 
 // Replaces a mesh file reference and reloads the render model.
+// Keeps the existing model and metadata intact if the replacement file cannot be loaded.
 class UpdateGeometryMeshCommand : public Command {
    public:
+    using ModelLoader =
+        std::function<Model(const std::string& resolved_path, const Vector3& scale)>;
+
     UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh, const std::string& new_filename,
-                              ModelTarget target, urdf::RobotPtr robot, const Shader& shader);
+                              ModelTarget target, urdf::RobotPtr robot, const Shader& shader,
+                              ModelLoader loader = nullptr);
     void execute() override;
     void undo() override;
 
    private:
-    void applyMesh(const std::string& filename, const std::string& resolved_path);
+    bool replaceMesh(const std::string& filename, const std::string& resolved_path);
 
     std::string new_filename_;
     std::string old_filename_;
@@ -389,4 +394,6 @@ class UpdateGeometryMeshCommand : public Command {
     ModelTarget target_;
     urdf::RobotPtr robot_;
     Shader shader_;
+    ModelLoader loader_;
+    bool applied_ = false;
 };

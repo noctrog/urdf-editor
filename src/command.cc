@@ -675,20 +675,53 @@ void CloneSubtreeCommand::undo() {
 UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh,
                                                      const std::string& new_filename,
                                                      ModelTarget target, urdf::RobotPtr robot,
-                                                     const Shader& shader)
+                                                     const Shader& shader, ModelLoader loader)
     : new_filename_(new_filename),
       old_filename_(mesh->filename),
       old_resolved_path_(mesh->resolved_path),
       mesh_(mesh),
       target_(std::move(target)),
       robot_(std::move(robot)),
-      shader_(shader) {}
+      shader_(shader),
+      loader_(std::move(loader)) {}
 
-void UpdateGeometryMeshCommand::applyMesh(const std::string& filename,
-                                          const std::string& resolved_path) {
+bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
+                                            const std::string& resolved_path) {
     Model* mod = target_.model();
-    if (!mod || !mesh_) return;
+    if (!mod || !mesh_) return false;
 
+    std::error_code ec;
+    if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec)) {
+        LOG_F(WARNING, "Mesh file does not exist: '%s'", resolved_path.c_str());
+        return false;
+    }
+
+    Model replacement{};
+    if (loader_) {
+        replacement = loader_(resolved_path, mesh_->scale);
+    } else {
+        urdf::Mesh candidate(filename.c_str(), resolved_path, mesh_->scale);
+        replacement = candidate.generateGeometry();
+    }
+
+    bool has_geometry = false;
+    if (replacement.meshes != nullptr) {
+        for (int i = 0; i < replacement.meshCount; ++i) {
+            if (replacement.meshes[i].vertexCount > 0) {
+                has_geometry = true;
+                break;
+            }
+        }
+    }
+    const bool has_material = replacement.materialCount > 0 && replacement.materials != nullptr &&
+                              replacement.materials[0].maps != nullptr;
+    if (!has_geometry || !has_material) {
+        LOG_F(WARNING, "Mesh file could not be loaded: '%s'", resolved_path.c_str());
+        UnloadModel(replacement);
+        return false;
+    }
+
+    const Matrix transform = mod->transform;
     const bool has_mat_map =
         mod->materialCount > 0 && mod->materials != nullptr && mod->materials[0].maps != nullptr;
     MaterialMap mat_map{};
@@ -696,32 +729,54 @@ void UpdateGeometryMeshCommand::applyMesh(const std::string& filename,
         mat_map = mod->materials[0].maps[MATERIAL_MAP_DIFFUSE];
     }
 
+    if (target_.is_visual) {
+        replacement.materials[0].shader = shader_;
+        if (has_mat_map) {
+            replacement.materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+        }
+    }
+    replacement.transform = transform;
+
+    UnloadModel(*mod);
+    *mod = replacement;
     mesh_->filename = filename;
     mesh_->resolved_path = resolved_path;
 
-    UnloadModel(*mod);
-    *mod = generateModelSafely(mesh_);
-
-    if (target_.is_visual && mod->materialCount > 0 && mod->materials != nullptr) {
-        mod->materials[0].shader = shader_;
-        if (has_mat_map && mod->materials[0].maps != nullptr) {
-            mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
-        }
-    }
     if (target_.is_visual && robot_) {
         robot_->updateMaterial(target_.link);
     }
     if (robot_) {
         robot_->forwardKinematics();
     }
+    return true;
 }
 
 void UpdateGeometryMeshCommand::execute() {
+    std::string base_dir = robot_ ? robot_->getUrdfDir() : "";
+    if (base_dir.empty() && !old_resolved_path_.empty()) {
+        base_dir = std::filesystem::path(old_resolved_path_).parent_path().string();
+    }
     const std::string resolved =
-        new_filename_.empty()
-            ? std::string{}
-            : urdf::resolveFilePath(new_filename_, robot_ ? robot_->getUrdfDir() : "");
-    applyMesh(new_filename_, resolved);
+        new_filename_.empty() ? std::string{} : urdf::resolveFilePath(new_filename_, base_dir);
+    applied_ = replaceMesh(new_filename_, resolved);
 }
 
-void UpdateGeometryMeshCommand::undo() { applyMesh(old_filename_, old_resolved_path_); }
+void UpdateGeometryMeshCommand::undo() {
+    if (!applied_) return;
+    Model* mod = target_.model();
+    if (!mod || !mesh_) return;
+
+    if (old_filename_.empty()) {
+        UnloadModel(*mod);
+        *mod = Model{};
+        mesh_->filename = old_filename_;
+        mesh_->resolved_path = old_resolved_path_;
+        if (robot_) robot_->forwardKinematics();
+        applied_ = false;
+        return;
+    }
+
+    if (replaceMesh(old_filename_, old_resolved_path_)) {
+        applied_ = false;
+    }
+}

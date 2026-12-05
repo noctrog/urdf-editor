@@ -167,61 +167,84 @@ TEST_CASE("JointChangeParentCommand rejects cycles onto child and grandchild lin
     }
 }
 
-TEST_CASE("UpdateGeometryMeshCommand handles missing, directory, and empty paths safely") {
+TEST_CASE("UpdateGeometryMeshCommand preserves existing model when replacement fails") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
-    auto mesh = std::make_shared<urdf::Mesh>("");
+    auto mesh = std::make_shared<urdf::Mesh>("original.stl", "/existing/original.stl");
     urdf::Visual vis;
     vis.geometry.type = mesh;
     root->link.visual.push_back(vis);
     root->visual_models.push_back(makeCpuOnlyModel());
+    const ::Material* original_materials = root->visual_models[0].materials;
 
     auto robot = std::make_shared<urdf::Robot>(root);
     Shader shader{};
     ModelTarget target{root, true, 0};
 
-    SUBCASE("non-existent mesh path from CPU-only initial model") {
+    SUBCASE("non-existent mesh path leaves existing model and metadata intact") {
         UpdateGeometryMeshCommand cmd(mesh, "/nonexistent/path/does_not_exist.stl", target, robot,
                                       shader);
         cmd.execute();
 
-        CHECK(mesh->filename == "/nonexistent/path/does_not_exist.stl");
-        CHECK(root->visual_models[0].meshCount == 0);
-        CHECK(root->visual_models[0].materialCount == 0);
-        CHECK(root->visual_models[0].materials == nullptr);
+        CHECK(mesh->filename == "original.stl");
+        CHECK(mesh->resolved_path == "/existing/original.stl");
+        CHECK(root->visual_models[0].meshCount == 1);
+        CHECK(root->visual_models[0].materials == original_materials);
 
-        // Undo back to empty resolved_path must also not crash.
+        // Undo on a failed replacement must be a safe no-op.
         cmd.undo();
-        CHECK(mesh->filename.empty());
-        CHECK(root->visual_models[0].meshCount == 0);
-
-        // Re-execute from Model{} must also not crash.
-        cmd.execute();
-        CHECK(root->visual_models[0].meshCount == 0);
+        CHECK(mesh->filename == "original.stl");
+        CHECK(mesh->resolved_path == "/existing/original.stl");
+        CHECK(root->visual_models[0].materials == original_materials);
     }
 
-    SUBCASE("directory path and empty string are ignored safely") {
+    SUBCASE("directory path and empty string leave existing model intact") {
         const std::string dir_path = std::filesystem::temp_directory_path().string();
         UpdateGeometryMeshCommand dir_cmd(mesh, dir_path, target, robot, shader);
         dir_cmd.execute();
-        CHECK(root->visual_models[0].meshCount == 0);
+        CHECK(mesh->filename == "original.stl");
+        CHECK(root->visual_models[0].materials == original_materials);
 
         UpdateGeometryMeshCommand empty_cmd(mesh, "", target, robot, shader);
         empty_cmd.execute();
-        CHECK(mesh->filename.empty());
-        CHECK(mesh->resolved_path.empty());
-        CHECK(root->visual_models[0].meshCount == 0);
+        CHECK(mesh->filename == "original.stl");
+        CHECK(root->visual_models[0].materials == original_materials);
+    }
+
+    SUBCASE("corrupt mesh file leaves existing model intact") {
+        const auto bad_path =
+            std::filesystem::temp_directory_path() / "urdf_editor_corrupt_mesh_test.stl";
+        {
+            std::ofstream out(bad_path);
+            out << "not a valid mesh file";
+        }
+        UpdateGeometryMeshCommand bad_cmd(mesh, bad_path.string(), target, robot, shader);
+        bad_cmd.execute();
+
+        CHECK(mesh->filename == "original.stl");
+        CHECK(mesh->resolved_path == "/existing/original.stl");
+        CHECK(root->visual_models[0].meshCount == 1);
+        CHECK(root->visual_models[0].materials == original_materials);
+
+        bad_cmd.undo();
+        CHECK(root->visual_models[0].materials == original_materials);
+
+        std::error_code ec;
+        std::filesystem::remove(bad_path, ec);
     }
 }
 
-TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths via Robot::urdf_dir") {
+TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and supports undo") {
     namespace fs = std::filesystem;
     const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const fs::path pkg_root = fs::temp_directory_path() / ("urdf_editor_r4_test_" + suffix);
     const fs::path urdf_dir = pkg_root / "urdf";
-    fs::create_directories(urdf_dir);
+    fs::create_directories(urdf_dir / "meshes");
+    fs::create_directories(pkg_root / "meshes");
     {
         std::ofstream pkg_xml(pkg_root / "package.xml");
         pkg_xml << "<package><name>test_pkg</name></package>\n";
+        std::ofstream(urdf_dir / "meshes/part.stl") << "placeholder";
+        std::ofstream(pkg_root / "meshes/arm.dae") << "placeholder";
     }
 
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
@@ -234,15 +257,20 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths via 
     auto robot = std::make_shared<urdf::Robot>(root);
     robot->setUrdfDir(urdf_dir.string());
     Shader shader{};
+    shader.id = 77;
     ModelTarget target{root, true, 0};
 
-    UpdateGeometryMeshCommand rel_cmd(mesh, "meshes/part.stl", target, robot, shader);
+    auto cpu_loader = [](const std::string&, const Vector3&) { return makeCpuOnlyModel(); };
+
+    UpdateGeometryMeshCommand rel_cmd(mesh, "meshes/part.stl", target, robot, shader, cpu_loader);
     rel_cmd.execute();
     CHECK(mesh->filename == "meshes/part.stl");
     CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+    CHECK(root->visual_models[0].meshCount == 1);
+    CHECK(root->visual_models[0].materials[0].shader.id == 77);
 
     UpdateGeometryMeshCommand pkg_cmd(mesh, "package://test_pkg/meshes/arm.dae", target, robot,
-                                      shader);
+                                      shader, cpu_loader);
     pkg_cmd.execute();
     CHECK(mesh->filename == "package://test_pkg/meshes/arm.dae");
     CHECK(mesh->resolved_path == (pkg_root / "meshes/arm.dae").string());
@@ -250,8 +278,16 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths via 
     pkg_cmd.undo();
     CHECK(mesh->filename == "meshes/part.stl");
     CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+    CHECK(root->visual_models[0].meshCount == 1);
 
-    fs::remove_all(pkg_root);
+    // Undoing back to an initially empty mesh restores the empty Model{} cleanly.
+    rel_cmd.undo();
+    CHECK(mesh->filename.empty());
+    CHECK(mesh->resolved_path.empty());
+    CHECK(root->visual_models[0].meshCount == 0);
+
+    std::error_code ec;
+    fs::remove_all(pkg_root, ec);
 }
 
 TEST_CASE("ChangeGeometryCommand handles missing mesh and vector reallocation safely") {

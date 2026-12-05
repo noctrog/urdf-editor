@@ -1,7 +1,9 @@
 #include <doctest/doctest.h>
 #include <robot.h>
 
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <pugixml.hpp>
 
 TEST_CASE("Material round-trip (color)") {
@@ -476,6 +478,63 @@ TEST_CASE("Inline material promotion") {
     CHECK(materials.at("inline_red").rgba->y == doctest::Approx(0.0f));
 }
 
+TEST_CASE("Anonymous inline materials get unique synthesized names and round-trip") {
+    const std::string xml = R"(
+        <robot name="solidworks_bot">
+            <material name="__inline_material_0">
+                <color rgba="0.9 0.9 0.9 1"/>
+            </material>
+            <link name="base_link">
+                <visual>
+                    <geometry><box size="1 1 1"/></geometry>
+                    <material name="">
+                        <color rgba="0.1 0.2 0.3 1"/>
+                    </material>
+                </visual>
+                <visual>
+                    <geometry><sphere radius="0.5"/></geometry>
+                    <material>
+                        <texture filename="textures/metal.png"/>
+                    </material>
+                </visual>
+            </link>
+        </robot>
+    )";
+
+    auto res = urdf::buildRobotFromString(xml, "/robots/sw");
+    REQUIRE(res.ok());
+    urdf::RobotPtr robot = *res.value;
+    REQUIRE(robot->getRoot()->link.visual.size() == 2);
+
+    // Skips pre-existing __inline_material_0 and assigns __inline_material_1 and _2.
+    REQUIRE(robot->getRoot()->link.visual[0].material_name.has_value());
+    REQUIRE(robot->getRoot()->link.visual[1].material_name.has_value());
+    const std::string name0 = *robot->getRoot()->link.visual[0].material_name;
+    const std::string name1 = *robot->getRoot()->link.visual[1].material_name;
+    CHECK(name0 == "__inline_material_1");
+    CHECK(name1 == "__inline_material_2");
+
+    const auto& materials = robot->getMaterials();
+    REQUIRE(materials.count(name0) == 1);
+    REQUIRE(materials.at(name0).rgba.has_value());
+    CHECK(materials.at(name0).rgba->x == doctest::Approx(0.1f));
+    CHECK(materials.at(name0).rgba->y == doctest::Approx(0.2f));
+    CHECK(materials.at(name0).rgba->z == doctest::Approx(0.3f));
+
+    REQUIRE(materials.count(name1) == 1);
+    REQUIRE(materials.at(name1).texture_file.has_value());
+    CHECK(*materials.at(name1).texture_file == "textures/metal.png");
+    CHECK(materials.at(name1).resolved_texture_file == "/robots/sw/textures/metal.png");
+
+    // Round-trip export/import preserves both synthesized materials cleanly.
+    std::string exported = urdf::exportRobotToString(*robot);
+    auto res2 = urdf::buildRobotFromString(exported, "/robots/sw");
+    REQUIRE(res2.ok());
+    CHECK((*res2.value)->getMaterials().size() == 3);
+    CHECK((*res2.value)->getRoot()->link.visual[0].material_name == name0);
+    CHECK((*res2.value)->getRoot()->link.visual[1].material_name == name1);
+}
+
 TEST_CASE("Inertial round-trip") {
     const char* xml = R"(
         <link name="test_link">
@@ -808,16 +867,92 @@ TEST_CASE("Sample URDF files round-trip cleanly via buildRobot and exportRobotTo
 }
 
 TEST_CASE("resolveFilePath resolves package://, relative, and absolute paths") {
-    const std::filesystem::path resources_dir =
-        std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources";
+    namespace fs = std::filesystem;
 
-    // package:// finds resources/package.xml and resolves relative to it.
+    struct ScopedEnvVar {
+        std::string name;
+        bool had_old = false;
+        std::string old_val;
+
+        ScopedEnvVar(std::string var_name, const std::string& new_val) : name(std::move(var_name)) {
+            if (const char* cur = std::getenv(name.c_str())) {
+                had_old = true;
+                old_val = cur;
+            }
+#ifdef _WIN32
+            _putenv_s(name.c_str(), new_val.c_str());
+#else
+            setenv(name.c_str(), new_val.c_str(), 1);
+#endif
+        }
+
+        ~ScopedEnvVar() {
+#ifdef _WIN32
+            _putenv_s(name.c_str(), had_old ? old_val.c_str() : "");
+#else
+            if (had_old)
+                setenv(name.c_str(), old_val.c_str(), 1);
+            else
+                unsetenv(name.c_str());
+#endif
+        }
+    };
+
+    const fs::path resources_dir = fs::path(URDF_EDITOR_SOURCE_DIR) / "resources";
+
+    // package:// matches resources/package.xml (<name>urdf_tutorial</name>).
     std::string pkg_path = urdf::resolveFilePath("package://urdf_tutorial/meshes/l_finger.dae",
                                                  resources_dir.string());
-    CHECK(std::filesystem::exists(pkg_path));
-    CHECK(std::filesystem::path(pkg_path) == resources_dir / "meshes/l_finger.dae");
+    CHECK(fs::exists(pkg_path));
+    CHECK(fs::path(pkg_path) == resources_dir / "meshes/l_finger.dae");
 
-    // package:// without a package.xml falls back to relative to urdf_dir.
+    // Cross-package resolution via ROS_PACKAGE_PATH, AMENT_PREFIX_PATH, and sibling workspace dirs.
+    fs::path tmp_root = fs::temp_directory_path() / "urdf_editor_pkg_resolve_test";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+
+    fs::create_directories(tmp_root / "ws/src/source_pkg/urdf");
+    fs::create_directories(tmp_root / "ws/src/sibling_pkg/meshes");
+    fs::create_directories(tmp_root / "ros1_pkgs/mesh_pkg/meshes");
+    fs::create_directories(tmp_root / "ros2_install/share/ros2_pkg/meshes");
+
+    std::ofstream(tmp_root / "ws/src/source_pkg/package.xml")
+        << "<package><name>source_pkg</name></package>";
+    std::ofstream(tmp_root / "ws/src/sibling_pkg/package.xml")
+        << "<package><name>  sibling_pkg\n</name></package>";
+    std::ofstream(tmp_root / "ros1_pkgs/mesh_pkg/package.xml")
+        << "<package><name>mesh_pkg</name></package>";
+    std::ofstream(tmp_root / "ros2_install/share/ros2_pkg/package.xml")
+        << "<package><name>ros2_pkg</name></package>";
+
+    const std::string urdf_dir = (tmp_root / "ws/src/source_pkg/urdf").string();
+
+    {
+        // Does NOT mistakenly match source_pkg's package.xml when requesting mesh_pkg.
+        ScopedEnvVar ros1_env("ROS_PACKAGE_PATH", (tmp_root / "ros1_pkgs").string());
+        std::string resolved =
+            urdf::resolveFilePath("package://mesh_pkg/meshes/part.dae", urdf_dir);
+        CHECK(fs::path(resolved) == tmp_root / "ros1_pkgs/mesh_pkg/meshes/part.dae");
+    }
+
+    {
+        ScopedEnvVar ros2_env("AMENT_PREFIX_PATH", (tmp_root / "ros2_install").string());
+        std::string resolved = urdf::resolveFilePath("package://ros2_pkg/meshes/arm.stl", urdf_dir);
+        CHECK(fs::path(resolved) == tmp_root / "ros2_install/share/ros2_pkg/meshes/arm.stl");
+    }
+
+    {
+        // Unsourced sibling package in ws/src resolves without env vars.
+        ScopedEnvVar clear_ros1("ROS_PACKAGE_PATH", "");
+        ScopedEnvVar clear_ros2("AMENT_PREFIX_PATH", "");
+        std::string resolved =
+            urdf::resolveFilePath("package://sibling_pkg/meshes/grip.obj", urdf_dir);
+        CHECK(fs::path(resolved) == tmp_root / "ws/src/sibling_pkg/meshes/grip.obj");
+    }
+
+    fs::remove_all(tmp_root, ec);
+
+    // package:// without a matching package falls back to relative to urdf_dir.
     std::string fallback_path =
         urdf::resolveFilePath("package://missing_pkg/meshes/foo.stl", "/tmp/no_pkg_xml_here");
     CHECK(fallback_path == "/tmp/no_pkg_xml_here/meshes/foo.stl");

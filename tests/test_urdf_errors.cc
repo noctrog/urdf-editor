@@ -251,13 +251,25 @@ TEST_CASE(
 }
 
 TEST_CASE("buildRobotFromString rejects unnamed or malformed materials") {
-    SUBCASE("Unnamed inline material") {
+    SUBCASE("Unnamed top-level material") {
+        const char* xml = R"(
+            <robot name="mat_test">
+                <material><color rgba="1 0 0 1"/></material>
+                <link name="base_link"/>
+            </robot>
+        )";
+        auto res = urdf::buildRobotFromString(xml);
+        CHECK_FALSE(res.ok());
+        CHECK(res.error.find("name") != std::string::npos);
+    }
+
+    SUBCASE("Empty-name visual material without color or texture") {
         const char* xml = R"(
             <robot name="mat_test">
                 <link name="base_link">
                     <visual>
                         <geometry><box size="1 1 1"/></geometry>
-                        <material><color rgba="1 0 0 1"/></material>
+                        <material name=""/>
                     </visual>
                 </link>
             </robot>
@@ -267,13 +279,13 @@ TEST_CASE("buildRobotFromString rejects unnamed or malformed materials") {
         CHECK(res.error.find("name") != std::string::npos);
     }
 
-    SUBCASE("Empty-name inline material") {
+    SUBCASE("Anonymous inline material with malformed color") {
         const char* xml = R"(
             <robot name="mat_test">
                 <link name="base_link">
                     <visual>
                         <geometry><box size="1 1 1"/></geometry>
-                        <material name=""><color rgba="1 0 0 1"/></material>
+                        <material name=""><color rgba="1 0 bad 1"/></material>
                     </visual>
                 </link>
             </robot>

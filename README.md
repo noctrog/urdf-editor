@@ -81,15 +81,16 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 
 # Mesh Path Resolution
 
-URDF files often reference mesh geometries (`.dae`, `.stl`) using different path
-styles. The editor resolves them as follows:
+URDF files often reference mesh geometries (`.dae`, `.stl`, `.obj`) using different
+path styles. The editor resolves them as follows:
 
-- **`package://` paths** (common in ROS): The editor strips the `package://`
-  prefix and walks up the directory tree from the URDF file's location until it
-  finds a `package.xml`. The remaining path is then resolved relative to that
-  package root. This means you don't need ROS installed — as long as your URDF
-  sits inside a standard ROS package directory structure, mesh paths will resolve
-  correctly.
+- **`package://` paths** (common in ROS): The editor matches the package name in
+  the URI against `<name>` inside `package.xml`. It searches in order:
+  1. Ancestor directories of the URDF file (same-package paths work without ROS installed).
+  2. `ROS_PACKAGE_PATH` (ROS 1 package roots and parent directories).
+  3. `AMENT_PREFIX_PATH` (ROS 2 `<prefix>/share/<package>` directories).
+  4. Sibling packages along ancestor directories (unsourced multi-package workspaces).
+  If no matching package is found, it falls back to resolving relative to the URDF directory.
 
 - **Relative paths**: Resolved relative to the directory containing the URDF
   file.
@@ -98,13 +99,13 @@ styles. The editor resolves them as follows:
 
 If you're working outside of a ROS workspace, the simplest approach is to place
 your mesh files relative to the URDF file and use relative paths in the
-`<mesh filename="..."/>` attribute. If your URDF uses `package://` paths, make
-sure there is a `package.xml` somewhere in the parent directories above the URDF
-file.
+`<mesh filename="..."/>` attribute. For cross-package `package://` URIs outside
+a shared source tree, source your ROS 1 or ROS 2 workspace before launching the
+editor.
 
 You can also change the mesh file at runtime by clicking the `...` button next
-to the filename in the Geometry section and selecting a new `.dae` or `.stl`
-file.
+to the filename in the Geometry section and selecting a new `.dae`, `.stl`, or
+`.obj` file.
 
 # Acknowledgements
 
