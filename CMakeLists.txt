@@ -125,6 +125,7 @@ if(BUILD_TESTING)
         tests/test_delete_joint.cc
         tests/test_compute_inertia.cc
         tests/test_transmission.cc
+        tests/test_robot_lifecycle.cc
         src/robot.cc
         src/import_mesh.cc
         src/command.cc

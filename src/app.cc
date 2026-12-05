@@ -424,7 +424,9 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     if (!joint->joint.isArticulated()) return;
 
     // Compute world-space joint transform: w_T_j = w_T_p * p_T_j
-    const Matrix& w_t_p = joint->parent->w_T_l;
+    auto parent_link = joint->parent.lock();
+    if (!parent_link) return;
+    const Matrix& w_t_p = parent_link->w_T_l;
     Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
     Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
@@ -515,32 +517,34 @@ void App::drawScene(Rectangle viewport) {
 
     const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
     if (selected_joint and selected_joint->joint.origin) {
-        urdf::Origin& joint_origin = *selected_joint->joint.origin;
+        if (auto parent_link = selected_joint->parent.lock()) {
+            urdf::Origin& joint_origin = *selected_joint->joint.origin;
 
-        // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
-        const Matrix& w_t_p = selected_joint->parent->w_T_l;
-        Matrix p_t_j = joint_origin.toMatrix();
-        Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
+            // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
+            const Matrix& w_t_p = parent_link->w_T_l;
+            Matrix p_t_j = joint_origin.toMatrix();
+            Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
-        const Vector3 position{urdf::PosFromMatrix(w_t_j)};
-        if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
-            // Apply gizmo delta in world space, then recover local joint origin:
-            // p_T_j = w_T_j' * inv(w_T_parent)
-            w_t_j = MatrixMultiply(w_t_j, rgizmo_get_transform(gizmo_, position));
-            p_t_j = MatrixMultiply(w_t_j, MatrixInvert(w_t_p));
+            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
+            if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
+                // Apply gizmo delta in world space, then recover local joint origin:
+                // p_T_j = w_T_j' * inv(w_T_parent)
+                w_t_j = MatrixMultiply(w_t_j, rgizmo_get_transform(gizmo_, position));
+                p_t_j = MatrixMultiply(w_t_j, MatrixInvert(w_t_p));
 
-            // Save new origin {xyz, rpy}
-            joint_origin.xyz.x = p_t_j.m12;
-            joint_origin.xyz.y = p_t_j.m13;
-            joint_origin.xyz.z = p_t_j.m14;
-            joint_origin.rpy = urdf::MatrixToXYZ(p_t_j);
+                // Save new origin {xyz, rpy}
+                joint_origin.xyz.x = p_t_j.m12;
+                joint_origin.xyz.y = p_t_j.m13;
+                joint_origin.xyz.z = p_t_j.m14;
+                joint_origin.rpy = urdf::MatrixToXYZ(p_t_j);
 
-            // Update the robot
-            robot_->forwardKinematics();
+                // Update the robot
+                robot_->forwardKinematics();
+            }
+            // Re-bind scene FBO after rgizmo_update's internal picking pass
+            rlEnableFramebuffer(scene_texture_.id);
+            rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
         }
-        // Re-bind scene FBO after rgizmo_update's internal picking pass
-        rlEnableFramebuffer(scene_texture_.id);
-        rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
     }
 
     bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
@@ -595,12 +599,14 @@ void App::drawScene(Rectangle viewport) {
     }
 
     if (selected_joint and selected_joint->joint.origin) {
-        const Matrix& w_t_p = selected_joint->parent->w_T_l;
-        const Matrix p_t_j = selected_joint->joint.origin->toMatrix();
-        const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
+        if (auto parent_link = selected_joint->parent.lock()) {
+            const Matrix& w_t_p = parent_link->w_T_l;
+            const Matrix p_t_j = selected_joint->joint.origin->toMatrix();
+            const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
-        const Vector3 position{urdf::PosFromMatrix(w_t_j)};
-        rgizmo_draw(gizmo_, camera_, position, viewport);
+            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
+            rgizmo_draw(gizmo_, camera_, position, viewport);
+        }
     }
 
     EndMode3D();
@@ -776,9 +782,9 @@ void App::deleteSelectedJoint() {
         command_buffer_.add(std::make_shared<DeleteJointCommand>(joint_node, robot_, selected_node_,
                                                                  selected_link_origin_));
     } else if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-        if (link_node->parent) {
+        if (auto parent_joint = link_node->parent.lock()) {
             command_buffer_.add(std::make_shared<DeleteJointCommand>(
-                link_node->parent, robot_, selected_node_, selected_link_origin_));
+                parent_joint, robot_, selected_node_, selected_link_origin_));
         }
     }
 }
@@ -826,14 +832,14 @@ void App::drawToolbar() {
                 command_buffer_.add(
                     std::make_shared<CreateJointCommand>("New Joint", link_node, robot_));
             }
-            bool can_duplicate = link_node && link_node->parent;
+            bool can_duplicate = link_node && !link_node->parent.expired();
             if (ImGui::MenuItem("Duplicate", nullptr, false, can_duplicate)) {
                 command_buffer_.add(
                     std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
             }
             // Enable delete when a joint is selected, or a non-root link
             bool is_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_) != nullptr;
-            bool can_delete = is_joint || (link_node && link_node->parent);
+            bool can_delete = is_joint || (link_node && !link_node->parent.expired());
             if (ImGui::MenuItem("Delete", "Del", false, can_delete)) {
                 deleteSelectedJoint();
             }
@@ -1222,7 +1228,7 @@ void App::drawNodeProperties() {
         }
 
         // Non-root links can be deleted or duplicated
-        if (link_node->parent) {
+        if (!link_node->parent.expired()) {
             ImGui::Separator();
             if (ImGui::Button("Delete link")) {
                 deleteSelectedJoint();
@@ -1264,7 +1270,8 @@ void App::drawNodeProperties() {
             sliderFloatUndoable("Position##joint_q", joint_node->q, min_val, max_val, "%.3f", fk);
         }
 
-        ImGui::Text("Parent link: %s", joint_node->parent->link.name.c_str());
+        auto parent_link = joint_node->parent.lock();
+        ImGui::Text("Parent link: %s", parent_link ? parent_link->link.name.c_str() : "(none)");
         ImGui::Text("Child link: %s", joint_node->child->link.name.c_str());
 
         menuOrigin(joint_node->joint.origin);

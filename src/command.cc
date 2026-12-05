@@ -7,6 +7,26 @@
 #include <filesystem>
 #include <utility>
 
+static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root) {
+    if (!subtree_root) return;
+    std::deque<urdf::LinkNodePtr> deq{subtree_root};
+    while (!deq.empty()) {
+        auto link = deq.front();
+        deq.pop_front();
+        for (Model& mod : link->visual_models) {
+            UnloadModel(mod);
+        }
+        link->visual_models.clear();
+        for (Model& mod : link->collision_models) {
+            UnloadModel(mod);
+        }
+        link->collision_models.clear();
+        for (const auto& j : link->children) {
+            if (j && j->child) deq.push_back(j->child);
+        }
+    }
+}
+
 CommandBuffer::CommandBuffer() : current_command_(0) {}
 
 void CommandBuffer::add(CommandPtr command) {
@@ -103,12 +123,13 @@ void LoadRobotCommand::undo() {
 JointChangeParentCommand::JointChangeParentCommand(const urdf::JointNodePtr& node,
                                                    const urdf::LinkNodePtr& new_parent,
                                                    const urdf::RobotPtr& robot)
-    : joint_(node), new_parent_(new_parent), old_parent_(node->parent), robot_(robot) {}
+    : joint_(node), new_parent_(new_parent), old_parent_(node->parent.lock()), robot_(robot) {}
 
 void JointChangeParentCommand::execute() {
-    old_position_ =
-        std::find(joint_->parent->children.begin(), joint_->parent->children.end(), joint_);
-    joint_->parent->children.erase(old_position_);
+    auto cur_parent = joint_->parent.lock();
+    if (!cur_parent) return;
+    old_position_ = std::find(cur_parent->children.begin(), cur_parent->children.end(), joint_);
+    cur_parent->children.erase(old_position_);
     new_parent_->children.push_back(joint_);
 
     joint_->parent = new_parent_;
@@ -117,8 +138,10 @@ void JointChangeParentCommand::execute() {
 }
 
 void JointChangeParentCommand::undo() {
-    joint_->parent->children.erase(
-        std::find(joint_->parent->children.begin(), joint_->parent->children.end(), joint_));
+    auto cur_parent = joint_->parent.lock();
+    if (!cur_parent) return;
+    cur_parent->children.erase(
+        std::find(cur_parent->children.begin(), cur_parent->children.end(), joint_));
     old_parent_->children.insert(old_position_, joint_);
 
     joint_->parent = old_parent_;
@@ -177,17 +200,26 @@ DeleteJointCommand::DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr&
                                        urdf::TreeNodePtr& selected_node,
                                        urdf::OriginRawPtr& selected_origin)
     : joint_(std::move(joint)),
-      parent_(joint_->parent),
+      parent_(joint_ ? joint_->parent.lock() : nullptr),
       robot_(robot),
       selected_node_(selected_node),
       selected_origin_(selected_origin),
       position_(0) {}
 
+DeleteJointCommand::~DeleteJointCommand() {
+    if (deleted_ && joint_) {
+        unloadSubtreeModels(joint_->child);
+    }
+}
+
 void DeleteJointCommand::execute() {
+    if (!parent_ || !joint_) return;
     auto& children = parent_->children;
     auto it = std::find(children.begin(), children.end(), joint_);
+    if (it == children.end()) return;
     position_ = static_cast<int>(std::distance(children.begin(), it));
     children.erase(it);
+    deleted_ = true;
 
     selected_node_ = nullptr;
     selected_origin_ = nullptr;
@@ -196,8 +228,10 @@ void DeleteJointCommand::execute() {
 }
 
 void DeleteJointCommand::undo() {
+    if (!parent_ || !joint_ || !deleted_) return;
     auto& children = parent_->children;
     children.insert(children.begin() + position_, joint_);
+    deleted_ = false;
 
     selected_node_ = joint_;
     selected_origin_ = nullptr;
@@ -346,8 +380,10 @@ AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link) : link_(link) 
 
 void AddCollisionCommand::execute() {
     link_->addCollision();
-    if (link_->parent and link_->parent->parent) {
-        urdf::Robot::forwardKinematics(link_->parent->parent);
+    if (auto p_joint = link_->parent.lock()) {
+        if (auto p_link = p_joint->parent.lock()) {
+            urdf::Robot::forwardKinematics(p_link);
+        }
     }
 }
 
@@ -456,9 +492,17 @@ CloneSubtreeCommand::CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPt
                                          const Shader& shader)
     : source_(std::move(source)), robot_(robot), shader_(shader) {}
 
+CloneSubtreeCommand::~CloneSubtreeCommand() {
+    if (cloned_joint_ && !attached_) {
+        unloadSubtreeModels(cloned_joint_->child);
+    }
+}
+
 void CloneSubtreeCommand::execute() {
-    if (!source_->parent) return;
-    attach_parent_ = source_->parent->parent;
+    auto p_joint = source_->parent.lock();
+    if (!p_joint) return;
+    attach_parent_ = p_joint->parent.lock();
+    if (!attach_parent_) return;
 
     if (cloned_joint_) {
         // Redo reuses the already generated subtree and its GPU resources.
@@ -489,6 +533,7 @@ void CloneSubtreeCommand::execute() {
         }
     }
 
+    attached_ = true;
     robot_->forwardKinematics();
 }
 
@@ -496,6 +541,7 @@ void CloneSubtreeCommand::undo() {
     if (!cloned_joint_ || !attach_parent_) return;
     auto& children = attach_parent_->children;
     children.erase(std::find(children.begin(), children.end(), cloned_joint_));
+    attached_ = false;
     robot_->forwardKinematics();
 }
 
