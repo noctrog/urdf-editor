@@ -62,13 +62,10 @@ add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
 )
 
 target_include_directories(imgui PUBLIC
     ${imgui_SOURCE_DIR}
-    ${imgui_SOURCE_DIR}/backends
     ${raylib_SOURCE_DIR}/src/external/glfw/include
 )
 
@@ -94,7 +91,15 @@ configure_file(
     @ONLY
 )
 
-file(GLOB SRC_FILES "src/*.cc")
+set(SRC_FILES
+    src/app.cc
+    src/command.cc
+    src/import_mesh.cc
+    src/main.cc
+    src/raygizmo.cc
+    src/rlImGui.cc
+    src/robot.cc
+)
 add_executable(${PROJECT_NAME} ${SRC_FILES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -105,7 +110,11 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 target_link_libraries(${PROJECT_NAME} PRIVATE raylib imgui pugixml loguru nfd fmt assimp)
 
-target_compile_options(${PROJECT_NAME} PUBLIC -Wall -Wfloat-conversion -pedantic)
+if(MSVC)
+    target_compile_options(${PROJECT_NAME} PRIVATE /W4)
+else()
+    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wfloat-conversion -pedantic)
+endif()
 
 # Tests
 option(BUILD_TESTING "Build unit tests" ON)
@@ -137,7 +146,14 @@ if(BUILD_TESTING)
         src/raygizmo.cc
     )
     target_include_directories(unit_tests PRIVATE include ${raylib_SOURCE_DIR}/src/external)
+    target_compile_definitions(unit_tests PRIVATE
+        URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
     target_link_libraries(unit_tests PRIVATE doctest::doctest raylib pugixml loguru fmt assimp)
-    target_compile_options(unit_tests PRIVATE -Wall -Wfloat-conversion -pedantic)
+    if(MSVC)
+        target_compile_options(unit_tests PRIVATE /W4)
+    else()
+        target_compile_options(unit_tests PRIVATE -Wall -Wfloat-conversion -pedantic)
+    endif()
     add_test(NAME unit_tests COMMAND unit_tests)
 endif()

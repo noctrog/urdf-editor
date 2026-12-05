@@ -32,7 +32,6 @@
 
 #ifndef RLIGHTS_H
 #define RLIGHTS_H
-#define RLIGHTS_IMPLEMENTATION
 
 //----------------------------------------------------------------------------------
 // Defines and Macros

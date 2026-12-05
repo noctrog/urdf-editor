@@ -75,12 +75,9 @@ void main() { \
 #define PICKING_FBO_WIDTH RGIZMO_PICKING_FBO_WIDTH
 #define PICKING_FBO_HEIGHT RGIZMO_PICKING_FBO_HEIGHT
 
-#define X_AXIS \
-    (Vector3) { 1.0, 0.0, 0.0 }
-#define Y_AXIS \
-    (Vector3) { 0.0, 1.0, 0.0 }
-#define Z_AXIS \
-    (Vector3) { 0.0, 0.0, 1.0 }
+#define X_AXIS Vector3{1.0f, 0.0f, 0.0f}
+#define Y_AXIS Vector3{0.0f, 1.0f, 0.0f}
+#define Z_AXIS Vector3{0.0f, 0.0f, 1.0f}
 
 #define SWAP(x, y) \
     do { \
@@ -147,7 +144,7 @@ static Handles sort_handles(Handle h0, Handle h1, Handle h2) {
     if (h1.distToCamera < h2.distToCamera) SWAP(h1, h2);
     if (h0.distToCamera < h1.distToCamera) SWAP(h0, h1);
 
-    Handles handles = {.arr = {h0, h1, h2}};
+    Handles handles = {{h0, h1, h2}};
     return handles;
 }
 
@@ -176,9 +173,9 @@ static void draw_gizmo(
         float offset = radius * gizmo.view.plane_handle_offset;
         float size = radius * gizmo.view.plane_handle_size;
 
-        Vector3 px = Vector3Add(position, (Vector3){0.0f, offset, offset});
-        Vector3 py = Vector3Add(position, (Vector3){offset, 0.0f, offset});
-        Vector3 pz = Vector3Add(position, (Vector3){offset, offset, 0.0f});
+        Vector3 px = Vector3Add(position, Vector3{0.0f, offset, offset});
+        Vector3 py = Vector3Add(position, Vector3{offset, 0.0f, offset});
+        Vector3 pz = Vector3Add(position, Vector3{offset, offset, 0.0f});
 
         Handle hx = {
             px,
@@ -355,7 +352,7 @@ void rgizmo_unload(void) {
 
 RGizmo rgizmo_create(void) {
     if (!IS_LOADED) rgizmo_load();
-    RGizmo gizmo = {0};
+    RGizmo gizmo{};
     gizmo.view.size = 0.12f;
     gizmo.view.handle_draw_thickness = 5.0f;
     gizmo.view.active_axis_draw_thickness = 2.0f;
@@ -410,15 +407,15 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
     rlDisableColorBlend();
 
     HandleColors colors = {
-        {(Color){ROT_HANDLE_X, 0, 0, 0},
-         (Color){ROT_HANDLE_Y, 0, 0, 0},
-         (Color){ROT_HANDLE_Z, 0, 0, 0}},
-        {(Color){AXIS_HANDLE_X, 0, 0, 0},
-         (Color){AXIS_HANDLE_Y, 0, 0, 0},
-         (Color){AXIS_HANDLE_Z, 0, 0, 0}},
-        {(Color){PLANE_HANDLE_X, 0, 0, 0},
-         (Color){PLANE_HANDLE_Y, 0, 0, 0},
-         (Color){PLANE_HANDLE_Z, 0, 0, 0}}};
+        {Color{ROT_HANDLE_X, 0, 0, 0},
+         Color{ROT_HANDLE_Y, 0, 0, 0},
+         Color{ROT_HANDLE_Z, 0, 0, 0}},
+        {Color{AXIS_HANDLE_X, 0, 0, 0},
+         Color{AXIS_HANDLE_Y, 0, 0, 0},
+         Color{AXIS_HANDLE_Z, 0, 0, 0}},
+        {Color{PLANE_HANDLE_X, 0, 0, 0},
+         Color{PLANE_HANDLE_Y, 0, 0, 0},
+         Color{PLANE_HANDLE_Z, 0, 0, 0}}};
 
     Rectangle picking_viewport = {0, 0, (float)PICKING_FBO_WIDTH, (float)PICKING_FBO_HEIGHT};
     draw_gizmo(*gizmo, camera, position, colors, picking_viewport);

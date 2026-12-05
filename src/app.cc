@@ -9,6 +9,7 @@
 #include <rcamera.h>
 #include <rlImGui.h>
 #include <rlgl.h>
+#define RLIGHTS_IMPLEMENTATION
 #include <rlights.h>
 #include <robot.h>
 
@@ -2234,20 +2235,6 @@ void App::inputFloatUndoable(const char* label, float& value, float step, float 
                              const char* fmt, std::function<void()> post_action) {
     float pre = value;
     ImGui::InputFloat(label, &value, step, step_fast, fmt);
-    if (ImGui::IsItemActivated()) snapshot_float_ = pre;
-    if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(value, *snapshot_float_,
-                                                                           value, post_action));
-        snapshot_float_.reset();
-    }
-}
-
-void App::sliderFloatUndoable(const char* label, float& value, float min_val, float max_val,
-                              const char* fmt, std::function<void()> post_action) {
-    float pre = value;
-    if (ImGui::SliderFloat(label, &value, min_val, max_val, fmt)) {
-        if (post_action) post_action();
-    }
     if (ImGui::IsItemActivated()) snapshot_float_ = pre;
     if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
         command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(value, *snapshot_float_,

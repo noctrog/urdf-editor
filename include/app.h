@@ -1,7 +1,5 @@
 #pragma once
 
-#define RAYGIZMO_IMPLEMENTATION
-
 #include <command.h>
 #include <raygizmo.h>
 #include <raylib.h>
@@ -207,9 +205,6 @@ class App {
     // Draws an undoable numeric input and invokes post_action after each committed edit.
     void inputFloatUndoable(const char* label, float& value, float step = 0, float step_fast = 0,
                             const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
-    // Draws an undoable numeric slider bounded by min_val and max_val.
-    void sliderFloatUndoable(const char* label, float& value, float min_val, float max_val,
-                             const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
     // Draws an undoable three-component floating-point input.
     void inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt = "%.3f",
                              std::function<void()> post_action = nullptr);
