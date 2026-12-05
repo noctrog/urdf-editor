@@ -9,6 +9,7 @@
 #include <memory>
 #include <nfd.hpp>
 #include <optional>
+#include <variant>
 
 // Owns the editor window, UI state, rendering resources, and active robot.
 //
@@ -113,12 +114,6 @@ class App {
                     std::function<std::optional<urdf::Origin>*()> resolver);
     void menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index);
     void menuGeometry(const ModelTarget& target);
-    void menuAxis(std::optional<urdf::Axis>& axis);
-    void menuDynamics(std::optional<urdf::Dynamics>& dynamics);
-    void menuLimit(std::optional<urdf::Limit>& limit);
-    void menuMimic(std::optional<urdf::Mimic>& mimic);
-    void menuCalibration(std::optional<urdf::Calibration>& calibration);
-    void menuSafetyController(std::optional<urdf::SafetyController>& safety_controller);
 
     void menuPropertiesInertial(urdf::LinkNodePtr link_node);
     void menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i);
@@ -196,11 +191,9 @@ class App {
     bool gizmo_drag_active_ = false;
 
     // Captures an ImGui widget's value on activation; only one widget is active at a time.
-    std::optional<float> snapshot_float_;
-    std::optional<Vector3> snapshot_vec3_;
-    std::optional<std::string> snapshot_string_;
-    std::optional<urdf::Origin> snapshot_origin_;
-    std::optional<Vector4> snapshot_vec4_;
+    using WidgetSnapshot =
+        std::variant<std::monostate, float, Vector3, std::string, urdf::Origin, Vector4>;
+    WidgetSnapshot widget_snapshot_;
 
     // Draws an undoable numeric input and invokes post_action after each committed edit.
     void inputFloatUndoable(const char* label, float& value, float step = 0, float step_fast = 0,
@@ -219,8 +212,6 @@ class App {
                                        std::function<std::string*()> resolver,
                                        std::function<void()> post_action = nullptr);
     // Draws an undoable RGBA color editor.
-    void inputColorEdit4Undoable(const char* label, Vector4& color,
-                                 std::function<void()> post_action = nullptr);
     void inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
                                              std::function<Vector4*()> resolver,
                                              std::function<void()> post_action = nullptr);

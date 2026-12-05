@@ -934,17 +934,12 @@ void App::clearSelection() {
     gizmo_drag_active_ = false;
     rename_error_.clear();
     material_rename_error_.clear();
-    snapshot_gizmo_origin_.reset();
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
     gizmo_.state = RGIZMO_STATE_COLD;
     gizmo_.update.angle = 0.0f;
     gizmo_.update.translation = Vector3Zero();
     pending_tab_ = -1;
-    snapshot_float_.reset();
-    snapshot_vec3_.reset();
-    snapshot_string_.reset();
-    snapshot_origin_.reset();
-    snapshot_vec4_.reset();
+    widget_snapshot_ = std::monostate{};
 }
 
 std::function<urdf::Origin*()> App::originResolverForSelection() const {
@@ -1588,6 +1583,50 @@ void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
     menuGeometry(ModelTarget{link_node, false, idx});
 }
 
+namespace {
+
+template <typename T, typename Snapshot, typename DrawFn>
+void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
+                  std::function<T*()> resolver, DrawFn&& draw,
+                  std::function<void()> post_action = nullptr,
+                  std::function<void(T&)> clamp = nullptr) {
+    T pre = value;
+    draw();
+    if (ImGui::IsItemActivated()) snapshot = pre;
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        if (auto* snap = std::get_if<T>(&snapshot)) {
+            if (clamp) clamp(value);
+            cmd_buf.add(std::make_shared<UpdatePropertyCommand<T>>(std::move(resolver), *snap,
+                                                                   value, std::move(post_action)));
+            snapshot = std::monostate{};
+        }
+    }
+}
+
+template <typename T, typename DrawFieldsFn>
+void drawOptionalSection(CommandBuffer& cmd_buf, const char* section_label,
+                         const char* create_label, const char* delete_label, std::optional<T>& opt,
+                         T default_value, DrawFieldsFn&& draw_fields) {
+    if (opt) {
+        if (ImGui::TreeNode(section_label)) {
+            draw_fields(*opt);
+            if (ImGui::Button(delete_label)) {
+                auto old_val = *opt;
+                cmd_buf.add(std::make_shared<UpdatePropertyCommand<std::optional<T>>>(
+                    opt, old_val, std::nullopt));
+            }
+            ImGui::TreePop();
+        }
+    } else {
+        if (ImGui::Button(create_label)) {
+            cmd_buf.add(std::make_shared<UpdatePropertyCommand<std::optional<T>>>(
+                opt, std::nullopt, std::move(default_value)));
+        }
+    }
+}
+
+}  // namespace
+
 void App::drawNodeProperties() {
     if (not selected_node_ or not robot_) return;
 
@@ -1788,12 +1827,43 @@ void App::drawNodeProperties() {
             return &joint_node->joint.origin;
         });
         if (choice != urdf::Joint::kFixed) {
-            menuAxis(joint_node->joint.axis);
-            menuDynamics(joint_node->joint.dynamics);
-            menuLimit(joint_node->joint.limit);
-            menuMimic(joint_node->joint.mimic);
-            menuCalibration(joint_node->joint.calibration);
-            menuSafetyController(joint_node->joint.safety_controller);
+            drawOptionalSection(command_buffer_, "Axis", "Create axis", "Delete axis",
+                                joint_node->joint.axis, urdf::Axis(),
+                                [this](urdf::Axis& a) { inputFloat3Undoable("xyz", a.xyz); });
+            drawOptionalSection(command_buffer_, "Dynamics", "Create dynamics", "Delete dynamics",
+                                joint_node->joint.dynamics, urdf::Dynamics(),
+                                [this](urdf::Dynamics& d) {
+                                    inputFloatUndoable("Damping", d.damping);
+                                    inputFloatUndoable("Friction", d.friction);
+                                });
+            drawOptionalSection(command_buffer_, "Limit", "Create limit", "Delete limit",
+                                joint_node->joint.limit, urdf::Limit(0.0F, 1.0F, 1.0F, 1.0F),
+                                [this](urdf::Limit& l) {
+                                    inputFloatUndoable("Lower", l.lower);
+                                    inputFloatUndoable("Upper", l.upper);
+                                    inputFloatUndoable("Effort", l.effort);
+                                    inputFloatUndoable("Velocity", l.velocity);
+                                });
+            drawOptionalSection(command_buffer_, "Mimic", "Create mimic", "Delete mimic",
+                                joint_node->joint.mimic, urdf::Mimic(), [this](urdf::Mimic& m) {
+                                    inputTextUndoable("Joint##mimic", m.joint);
+                                    inputFloatUndoable("Multiplier", m.multiplier);
+                                    inputFloatUndoable("Offset", m.offset);
+                                });
+            drawOptionalSection(command_buffer_, "Calibration", "Create calibration",
+                                "Delete calibration", joint_node->joint.calibration,
+                                urdf::Calibration(), [this](urdf::Calibration& c) {
+                                    inputFloatUndoable("Rising", c.rising);
+                                    inputFloatUndoable("Falling", c.falling);
+                                });
+            drawOptionalSection(command_buffer_, "Safety Controller", "Create safety controller",
+                                "Delete safety controller", joint_node->joint.safety_controller,
+                                urdf::SafetyController(), [this](urdf::SafetyController& sc) {
+                                    inputFloatUndoable("k_velocity", sc.k_velocity);
+                                    inputFloatUndoable("k_position", sc.k_position);
+                                    inputFloatUndoable("soft_lower_limit", sc.soft_lower_limit);
+                                    inputFloatUndoable("soft_upper_limit", sc.soft_upper_limit);
+                                });
         }
 
         ImGui::Separator();
@@ -1812,11 +1882,13 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
         auto originField = [&](const char* label, Vector3& vec) {
             Vector3 pre = vec;
             ImGui::InputFloat3(label, &vec.x);
-            if (ImGui::IsItemActivated()) snapshot_origin_ = origin;
-            if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_origin_) {
-                command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-                    resolver, *snapshot_origin_, origin, fk));
-                snapshot_origin_.reset();
+            if (ImGui::IsItemActivated()) widget_snapshot_ = origin;
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                if (auto* snap = std::get_if<urdf::Origin>(&widget_snapshot_)) {
+                    command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                        resolver, *snap, origin, fk));
+                    widget_snapshot_ = std::monostate{};
+                }
             }
             if (pre.x != vec.x || pre.y != vec.y || pre.z != vec.z) robot_->forwardKinematics();
         };
@@ -1930,145 +2002,6 @@ void App::menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index) {
     }
 }
 
-void App::menuAxis(std::optional<urdf::Axis>& axis) {
-    if (axis) {
-        if (ImGui::TreeNode("Axis")) {
-            inputFloat3Undoable("xyz", axis->xyz);
-            if (ImGui::Button("Delete axis")) {
-                auto old_axis = *axis;
-                axis = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Axis>>>(
-                        axis, old_axis, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create axis")) {
-            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Axis>>>(
-                axis, std::nullopt, urdf::Axis()));
-        }
-    }
-}
-
-void App::menuDynamics(std::optional<urdf::Dynamics>& dynamics) {
-    if (dynamics) {
-        if (ImGui::TreeNode("Dynamics")) {
-            inputFloatUndoable("Damping", dynamics->damping);
-            inputFloatUndoable("Friction", dynamics->friction);
-            if (ImGui::Button("Delete dynamics")) {
-                auto old_dynamics = *dynamics;
-                dynamics = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Dynamics>>>(
-                        dynamics, old_dynamics, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create dynamics")) {
-            command_buffer_.add(
-                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Dynamics>>>(
-                    dynamics, std::nullopt, urdf::Dynamics()));
-        }
-    }
-}
-
-void App::menuLimit(std::optional<urdf::Limit>& limit) {
-    if (limit) {
-        if (ImGui::TreeNode("Limit")) {
-            inputFloatUndoable("Lower", limit->lower);
-            inputFloatUndoable("Upper", limit->upper);
-            inputFloatUndoable("Effort", limit->effort);
-            inputFloatUndoable("Velocity", limit->velocity);
-            if (ImGui::Button("Delete limit")) {
-                auto old_limit = *limit;
-                limit = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Limit>>>(
-                        limit, old_limit, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create limit")) {
-            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Limit>>>(
-                limit, std::nullopt, urdf::Limit(0.0F, 1.0F, 1.0F, 1.0F)));
-        }
-    }
-}
-
-void App::menuMimic(std::optional<urdf::Mimic>& mimic) {
-    if (mimic) {
-        if (ImGui::TreeNode("Mimic")) {
-            inputTextUndoable("Joint##mimic", mimic->joint);
-            inputFloatUndoable("Multiplier", mimic->multiplier);
-            inputFloatUndoable("Offset", mimic->offset);
-            if (ImGui::Button("Delete mimic")) {
-                auto old_mimic = *mimic;
-                mimic = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Mimic>>>(
-                        mimic, old_mimic, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create mimic")) {
-            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Mimic>>>(
-                mimic, std::nullopt, urdf::Mimic()));
-        }
-    }
-}
-
-void App::menuCalibration(std::optional<urdf::Calibration>& calibration) {
-    if (calibration) {
-        if (ImGui::TreeNode("Calibration")) {
-            inputFloatUndoable("Rising", calibration->rising);
-            inputFloatUndoable("Falling", calibration->falling);
-            if (ImGui::Button("Delete calibration")) {
-                auto old_cal = *calibration;
-                calibration = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Calibration>>>(
-                        calibration, old_cal, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create calibration")) {
-            command_buffer_.add(
-                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Calibration>>>(
-                    calibration, std::nullopt, urdf::Calibration()));
-        }
-    }
-}
-
-void App::menuSafetyController(std::optional<urdf::SafetyController>& safety_controller) {
-    if (safety_controller) {
-        if (ImGui::TreeNode("Safety Controller")) {
-            inputFloatUndoable("k_velocity", safety_controller->k_velocity);
-            inputFloatUndoable("k_position", safety_controller->k_position);
-            inputFloatUndoable("soft_lower_limit", safety_controller->soft_lower_limit);
-            inputFloatUndoable("soft_upper_limit", safety_controller->soft_upper_limit);
-            if (ImGui::Button("Delete safety controller")) {
-                auto old_sc = *safety_controller;
-                safety_controller = std::nullopt;
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::SafetyController>>>(
-                        safety_controller, old_sc, std::nullopt));
-            }
-            ImGui::TreePop();
-        }
-    } else {
-        if (ImGui::Button("Create safety controller")) {
-            command_buffer_.add(
-                std::make_shared<UpdatePropertyCommand<std::optional<urdf::SafetyController>>>(
-                    safety_controller, std::nullopt, urdf::SafetyController()));
-        }
-    }
-}
-
 void App::menuGeometry(const ModelTarget& target) {
     urdf::Geometry* geom_ptr = target.geometry();
     Model* model_ptr = target.model();
@@ -2117,66 +2050,48 @@ void App::menuGeometry(const ModelTarget& target) {
             auto rebuild = [type, target, shader = shader_]() {
                 rebuildPrimitiveModel(target, shader, type);
             };
+            auto clamp_dim = [](float& v) { v = std::max(v, kMinGeometryDim); };
             switch (choice) {
                 case 0:
                     if (auto box = std::dynamic_pointer_cast<urdf::Box>(type)) {
-                        Vector3 pre = box->size;
-                        ImGui::InputFloat3("Size", &box->size.x, "%.3f");
-                        if (ImGui::IsItemActivated()) snapshot_vec3_ = pre;
-                        if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec3_) {
-                            box->size.x = std::max(box->size.x, kMinGeometryDim);
-                            box->size.y = std::max(box->size.y, kMinGeometryDim);
-                            box->size.z = std::max(box->size.z, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
-                                [box]() { return &box->size; }, *snapshot_vec3_, box->size,
-                                rebuild));
-                            snapshot_vec3_.reset();
-                        }
+                        editUndoable<Vector3>(
+                            command_buffer_, widget_snapshot_, box->size,
+                            [box]() { return &box->size; },
+                            [&]() { ImGui::InputFloat3("Size", &box->size.x, "%.3f"); }, rebuild,
+                            [](Vector3& s) {
+                                s.x = std::max(s.x, kMinGeometryDim);
+                                s.y = std::max(s.y, kMinGeometryDim);
+                                s.z = std::max(s.z, kMinGeometryDim);
+                            });
                     }
                     break;
                 case 1:
                     if (auto cylinder = std::dynamic_pointer_cast<urdf::Cylinder>(type)) {
-                        float pre_r = cylinder->radius;
-                        ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F, "%.3f");
-                        if (ImGui::IsItemActivated()) {
-                            snapshot_float_ = pre_r;
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
-                            cylinder->radius = std::max(cylinder->radius, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
-                                [cylinder]() { return &cylinder->radius; }, *snapshot_float_,
-                                cylinder->radius, rebuild));
-                            snapshot_float_.reset();
-                        }
-
-                        float pre_l = cylinder->length;
-                        ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F, "%.3f");
-                        if (ImGui::IsItemActivated()) {
-                            snapshot_float_ = pre_l;
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
-                            cylinder->length = std::max(cylinder->length, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
-                                [cylinder]() { return &cylinder->length; }, *snapshot_float_,
-                                cylinder->length, rebuild));
-                            snapshot_float_.reset();
-                        }
+                        editUndoable<float>(
+                            command_buffer_, widget_snapshot_, cylinder->radius,
+                            [cylinder]() { return &cylinder->radius; },
+                            [&]() {
+                                ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F, "%.3f");
+                            },
+                            rebuild, clamp_dim);
+                        editUndoable<float>(
+                            command_buffer_, widget_snapshot_, cylinder->length,
+                            [cylinder]() { return &cylinder->length; },
+                            [&]() {
+                                ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F, "%.3f");
+                            },
+                            rebuild, clamp_dim);
                     }
                     break;
                 case 2:
                     if (auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(type)) {
-                        float pre_r = sphere->radius;
-                        ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F, "%.3f");
-                        if (ImGui::IsItemActivated()) {
-                            snapshot_float_ = pre_r;
-                        }
-                        if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
-                            sphere->radius = std::max(sphere->radius, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
-                                [sphere]() { return &sphere->radius; }, *snapshot_float_,
-                                sphere->radius, rebuild));
-                            snapshot_float_.reset();
-                        }
+                        editUndoable<float>(
+                            command_buffer_, widget_snapshot_, sphere->radius,
+                            [sphere]() { return &sphere->radius; },
+                            [&]() {
+                                ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F, "%.3f");
+                            },
+                            rebuild, clamp_dim);
                     }
                     break;
                 case 3:
@@ -2204,38 +2119,19 @@ void App::menuGeometry(const ModelTarget& target) {
                             std::string pre = gmesh->filename;
                             ImGui::InputText("Filename", &gmesh->filename,
                                              ImGuiInputTextFlags_EnterReturnsTrue);
-                            if (ImGui::IsItemActivated()) snapshot_string_ = pre;
-                            if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_string_) {
-                                std::string new_name = gmesh->filename;
-                                gmesh->filename = *snapshot_string_;
-                                command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
-                                    gmesh, new_name, target, robot_, shader_));
-                                snapshot_string_.reset();
+                            if (ImGui::IsItemActivated()) widget_snapshot_ = pre;
+                            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                                if (auto* snap = std::get_if<std::string>(&widget_snapshot_)) {
+                                    std::string new_name = gmesh->filename;
+                                    gmesh->filename = *snap;
+                                    command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
+                                        gmesh, new_name, target, robot_, shader_));
+                                    widget_snapshot_ = std::monostate{};
+                                }
                             }
                         }
                         auto regen = [gmesh, target, this]() {
-                            Model* mod = target.model();
-                            if (!mod) return;
-                            const bool has_mat_map = mod->materialCount > 0 &&
-                                                     mod->materials != nullptr &&
-                                                     mod->materials[0].maps != nullptr;
-                            MaterialMap mat_map{};
-                            if (has_mat_map) {
-                                mat_map = mod->materials[0].maps[MATERIAL_MAP_DIFFUSE];
-                            }
-                            UnloadModel(*mod);
-                            *mod = Model{};
-                            if (!gmesh->resolved_path.empty() &&
-                                std::filesystem::is_regular_file(gmesh->resolved_path)) {
-                                *mod = gmesh->generateGeometry();
-                            }
-                            if (target.is_visual && mod->materialCount > 0 &&
-                                mod->materials != nullptr) {
-                                mod->materials[0].shader = shader_;
-                                if (has_mat_map && mod->materials[0].maps != nullptr) {
-                                    mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
-                                }
-                            }
+                            rebuildPrimitiveModel(target, shader_, gmesh);
                             if (target.is_visual && robot_) {
                                 robot_->updateMaterial(target.link);
                             }
@@ -2263,14 +2159,9 @@ void App::menuGeometry(const ModelTarget& target) {
 
 void App::inputFloatUndoable(const char* label, float& value, float step, float step_fast,
                              const char* fmt, std::function<void()> post_action) {
-    float pre = value;
-    ImGui::InputFloat(label, &value, step, step_fast, fmt);
-    if (ImGui::IsItemActivated()) snapshot_float_ = pre;
-    if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(value, *snapshot_float_,
-                                                                           value, post_action));
-        snapshot_float_.reset();
-    }
+    editUndoable<float>(
+        command_buffer_, widget_snapshot_, value, [&value]() { return &value; },
+        [&]() { ImGui::InputFloat(label, &value, step, step_fast, fmt); }, std::move(post_action));
 }
 
 void App::inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt,
@@ -2282,14 +2173,9 @@ void App::inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt,
 void App::inputFloat3UndoableWithResolver(const char* label, Vector3& vec,
                                           std::function<Vector3*()> resolver, const char* fmt,
                                           std::function<void()> post_action) {
-    Vector3 pre = vec;
-    ImGui::InputFloat3(label, &vec.x, fmt);
-    if (ImGui::IsItemActivated()) snapshot_vec3_ = pre;
-    if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec3_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
-            std::move(resolver), *snapshot_vec3_, vec, std::move(post_action)));
-        snapshot_vec3_.reset();
-    }
+    editUndoable<Vector3>(
+        command_buffer_, widget_snapshot_, vec, std::move(resolver),
+        [&]() { ImGui::InputFloat3(label, &vec.x, fmt); }, std::move(post_action));
 }
 
 void App::inputTextUndoable(const char* label, std::string& str,
@@ -2300,37 +2186,24 @@ void App::inputTextUndoable(const char* label, std::string& str,
 void App::inputTextUndoableWithResolver(const char* label, std::string& str,
                                         std::function<std::string*()> resolver,
                                         std::function<void()> post_action) {
-    std::string pre = str;
-    ImGui::InputText(label, &str);
-    if (ImGui::IsItemActivated()) snapshot_string_ = pre;
-    if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_string_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::string>>(
-            std::move(resolver), *snapshot_string_, str, std::move(post_action)));
-        snapshot_string_.reset();
-    }
-}
-
-void App::inputColorEdit4Undoable(const char* label, Vector4& color,
-                                  std::function<void()> post_action) {
-    inputColorEdit4UndoableWithResolver(
-        label, color, [&color]() { return &color; }, std::move(post_action));
+    editUndoable<std::string>(
+        command_buffer_, widget_snapshot_, str, std::move(resolver),
+        [&]() { ImGui::InputText(label, &str); }, std::move(post_action));
 }
 
 void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
                                               std::function<Vector4*()> resolver,
                                               std::function<void()> post_action) {
-    const Vector4 pre = color;
-    float c[4] = {color.x, color.y, color.z, color.w};
-    if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
-        color = Vector4{c[0], c[1], c[2], c[3]};
-        if (post_action) post_action();
-    }
-    if (ImGui::IsItemActivated()) snapshot_vec4_ = pre;
-    if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec4_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector4>>(
-            std::move(resolver), *snapshot_vec4_, color, std::move(post_action)));
-        snapshot_vec4_.reset();
-    }
+    editUndoable<Vector4>(
+        command_buffer_, widget_snapshot_, color, std::move(resolver),
+        [&]() {
+            float c[4] = {color.x, color.y, color.z, color.w};
+            if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
+                color = Vector4{c[0], c[1], c[2], c[3]};
+                if (post_action) post_action();
+            }
+        },
+        post_action);
 }
 
 void App::updateLinksUsingMaterial(const std::string& material_name) {
