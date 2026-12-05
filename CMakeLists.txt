@@ -127,6 +127,7 @@ if(BUILD_TESTING)
         tests/test_transmission.cc
         tests/test_robot_lifecycle.cc
         tests/test_raygizmo.cc
+        tests/test_commands.cc
         src/robot.cc
         src/import_mesh.cc
         src/command.cc

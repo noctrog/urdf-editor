@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <filesystem>
 #include <functional>
 #include <loguru.hpp>
 #include <nfd.hpp>
@@ -551,22 +552,29 @@ void App::drawScene(Rectangle viewport) {
     bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
 
     if (!was_active && is_active) {
-        // Drag just started — snapshot the origin
+        // Drag just started — snapshot the origin and a container-safe resolver
         if (selected_link && selected_link_origin_) {
             gizmo_drag_origin_ = selected_link_origin_;
+            gizmo_drag_resolver_ = originResolverForSelection();
             snapshot_gizmo_origin_ = *selected_link_origin_;
         } else if (selected_joint && selected_joint->joint.origin) {
             gizmo_drag_origin_ = &(*selected_joint->joint.origin);
+            gizmo_drag_resolver_ = originResolverForSelection();
             snapshot_gizmo_origin_ = *selected_joint->joint.origin;
         }
     }
 
     if (was_active && !is_active && gizmo_drag_origin_ && snapshot_gizmo_origin_) {
         // Drag just ended — create undo command
-        auto fk = [this]() { robot_->forwardKinematics(); };
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-            *gizmo_drag_origin_, *snapshot_gizmo_origin_, *gizmo_drag_origin_, fk));
+        auto fk = [this]() {
+            if (robot_) robot_->forwardKinematics();
+        };
+        if (gizmo_drag_resolver_) {
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                gizmo_drag_resolver_, *snapshot_gizmo_origin_, *gizmo_drag_origin_, fk));
+        }
         gizmo_drag_origin_ = nullptr;
+        gizmo_drag_resolver_ = nullptr;
         snapshot_gizmo_origin_.reset();
     }
 
@@ -703,12 +711,74 @@ void App::guardUnsavedChanges(std::function<void()> action) {
     }
 }
 
+void App::clearSelection() {
+    selected_node_.reset();
+    hovered_node_.reset();
+    selected_link_origin_ = nullptr;
+    gizmo_drag_origin_ = nullptr;
+    gizmo_drag_resolver_ = nullptr;
+    snapshot_gizmo_origin_.reset();
+    prev_gizmo_state_ = RGIZMO_STATE_COLD;
+    gizmo_.state = RGIZMO_STATE_COLD;
+    gizmo_.update.angle = 0.0f;
+    gizmo_.update.translation = Vector3Zero();
+    pending_tab_ = -1;
+    snapshot_float_.reset();
+    snapshot_vec3_.reset();
+    snapshot_string_.reset();
+    snapshot_origin_.reset();
+    snapshot_vec4_.reset();
+}
+
+std::function<urdf::Origin*()> App::originResolverForSelection() const {
+    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+        if (!selected_link_origin_) return nullptr;
+        if (link->link.inertial && &link->link.inertial->origin == selected_link_origin_) {
+            return [link]() -> urdf::Origin* {
+                return link->link.inertial ? &link->link.inertial->origin : nullptr;
+            };
+        }
+        for (size_t i = 0; i < link->link.visual.size(); ++i) {
+            if (link->link.visual[i].origin &&
+                &*link->link.visual[i].origin == selected_link_origin_) {
+                return [link, i]() -> urdf::Origin* {
+                    return (i < link->link.visual.size() && link->link.visual[i].origin)
+                               ? &*link->link.visual[i].origin
+                               : nullptr;
+                };
+            }
+        }
+        for (size_t i = 0; i < link->link.collision.size(); ++i) {
+            if (link->link.collision[i].origin &&
+                &*link->link.collision[i].origin == selected_link_origin_) {
+                return [link, i]() -> urdf::Origin* {
+                    return (i < link->link.collision.size() && link->link.collision[i].origin)
+                               ? &*link->link.collision[i].origin
+                               : nullptr;
+                };
+            }
+        }
+        return nullptr;
+    }
+    if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+        if (joint->joint.origin) {
+            return [joint]() -> urdf::Origin* {
+                return joint->joint.origin ? &*joint->joint.origin : nullptr;
+            };
+        }
+    }
+    return nullptr;
+}
+
 void App::openFile() {
     NFD::UniquePath out_path;
     nfdfilteritem_t filter_item[2] = {{"URDF file", "urdf,xml"}};
     nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
     if (result == NFD_OKAY) {
-        command_buffer_.add(std::make_shared<LoadRobotCommand>(out_path.get(), robot_, shader_));
+        clearSelection();
+        auto cmd = std::make_shared<LoadRobotCommand>(out_path.get(), robot_, shader_);
+        cmd->setOnRobotChanged([this]() { clearSelection(); });
+        command_buffer_.add(cmd);
     } else if (result == NFD_CANCEL) {
         LOG_F(INFO, "User pressed cancel.");
     } else {
@@ -761,8 +831,11 @@ void App::handleShortcuts() {
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_N)) {
         guardUnsavedChanges([this]() {
+            clearSelection();
             command_buffer_.reset();
-            command_buffer_.add(std::make_shared<CreateRobotCommand>(robot_, shader_));
+            auto cmd = std::make_shared<CreateRobotCommand>(robot_, shader_);
+            cmd->setOnRobotChanged([this]() { clearSelection(); });
+            command_buffer_.add(cmd);
         });
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_J)) {
@@ -822,8 +895,11 @@ void App::drawToolbar() {
             ImGui::Separator();
             if (ImGui::MenuItem("New Robot", fmt::format("{}+N", kModName).c_str())) {
                 guardUnsavedChanges([this]() {
+                    clearSelection();
                     command_buffer_.reset();
-                    command_buffer_.add(std::make_shared<CreateRobotCommand>(robot_, shader_));
+                    auto cmd = std::make_shared<CreateRobotCommand>(robot_, shader_);
+                    cmd->setOnRobotChanged([this]() { clearSelection(); });
+                    command_buffer_.add(cmd);
                 });
             }
             auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
@@ -973,12 +1049,21 @@ void App::drawRobotTree() {
                 // Drop target for joint node
                 if (ImGui::BeginDragDropTarget()) {
                     if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("JOINT_NODE")) {
-                        urdf::JointNodePtr dropped_joint_node =
-                            *static_cast<urdf::JointNodePtr*>(payload->Data);
-                        LOG_F(INFO, "Dropped joint %s onto link %s",
-                              dropped_joint_node->joint.name.c_str(), link->link.name.c_str());
-                        command_buffer_.add(std::make_shared<JointChangeParentCommand>(
-                            dropped_joint_node, link, robot_));
+                        if (payload->DataSize == sizeof(urdf::JointNode*)) {
+                            urdf::JointNode* raw_joint =
+                                *static_cast<urdf::JointNode* const*>(payload->Data);
+                            urdf::JointNodePtr dropped_joint_node;
+                            robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                                if (j.get() == raw_joint) dropped_joint_node = j;
+                            });
+                            if (dropped_joint_node && dropped_joint_node->parent.lock() != link) {
+                                LOG_F(INFO, "Dropped joint %s onto link %s",
+                                      dropped_joint_node->joint.name.c_str(),
+                                      link->link.name.c_str());
+                                command_buffer_.add(std::make_shared<JointChangeParentCommand>(
+                                    dropped_joint_node, link, robot_));
+                            }
+                        }
                     }
                     ImGui::EndDragDropTarget();
                 }
@@ -1008,12 +1093,13 @@ void App::drawRobotTree() {
 
                         if (ImGui::IsItemClicked()) {
                             selected_node_ = joint;
+                            selected_link_origin_ = nullptr;
                         }
 
                         // Drag source for joint node
                         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
-                            ImGui::SetDragDropPayload("JOINT_NODE", &joint,
-                                                      sizeof(urdf::JointNodePtr*));
+                            urdf::JointNode* joint_ptr = joint.get();
+                            ImGui::SetDragDropPayload("JOINT_NODE", &joint_ptr, sizeof(joint_ptr));
                             ImGui::Text("Moving %s", joint->joint.name.c_str());
                             ImGui::EndDragDropSource();
                         }
@@ -1105,7 +1191,9 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
             ImGui::TextDisabled("(mesh geometry)");
         }
 
-        originGui(inertial->origin);
+        originGui(inertial->origin, [link_node]() -> urdf::Origin* {
+            return link_node->link.inertial ? &link_node->link.inertial->origin : nullptr;
+        });
 
         if (ImGui::TreeNode("Inertia")) {
             inputFloatUndoable("ixx", inertial->inertia.ixx);
@@ -1127,12 +1215,22 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
 
 void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
     urdf::Collision& col = link_node->link.collision[i];
+    const size_t idx = static_cast<size_t>(i);
 
     selected_link_origin_ = col.origin.has_value() ? &col.origin.value() : nullptr;
 
-    menuName(col.name);
-    menuOrigin(col.origin);
-    menuGeometry(col.geometry, link_node->collision_models[i]);
+    auto name_resolver = [link_node, idx]() -> std::optional<std::string>* {
+        return idx < link_node->link.collision.size() ? &link_node->link.collision[idx].name
+                                                      : nullptr;
+    };
+    auto origin_resolver = [link_node, idx]() -> std::optional<urdf::Origin>* {
+        return idx < link_node->link.collision.size() ? &link_node->link.collision[idx].origin
+                                                      : nullptr;
+    };
+
+    menuName(col.name, name_resolver);
+    menuOrigin(col.origin, origin_resolver);
+    menuGeometry(ModelTarget{link_node, false, idx});
 }
 
 void App::drawNodeProperties() {
@@ -1190,19 +1288,28 @@ void App::drawNodeProperties() {
                     (pending_tab_ == i) ? ImGuiTabItemFlags_SetSelected : 0;
                 if (ImGui::BeginTabItem(name_buffer, &open, vis_flags)) {
                     urdf::Visual& vis = link_node->link.visual[i];
-                    if (vis.origin.has_value()) {
-                        selected_link_origin_ = &*vis.origin;
-                    }
-                    menuName(vis.name);
-                    menuOrigin(vis.origin);
-                    menuGeometry(vis.geometry, link_node->visual_models[i]);
-                    menuMaterial(vis.material_name, link_node);
+                    const size_t idx = static_cast<size_t>(i);
+                    selected_link_origin_ = vis.origin.has_value() ? &*vis.origin : nullptr;
+                    auto name_resolver = [link_node, idx]() -> std::optional<std::string>* {
+                        return idx < link_node->link.visual.size()
+                                   ? &link_node->link.visual[idx].name
+                                   : nullptr;
+                    };
+                    auto origin_resolver = [link_node, idx]() -> std::optional<urdf::Origin>* {
+                        return idx < link_node->link.visual.size()
+                                   ? &link_node->link.visual[idx].origin
+                                   : nullptr;
+                    };
+                    menuName(vis.name, name_resolver);
+                    menuOrigin(vis.origin, origin_resolver);
+                    menuGeometry(ModelTarget{link_node, true, idx});
+                    menuMaterial(link_node, idx);
                     ImGui::EndTabItem();
                 }
 
                 if (not open) {
-                    command_buffer_.add(
-                        std::make_shared<DeleteVisualCommand>(link_node, i, robot_));
+                    command_buffer_.add(std::make_shared<DeleteVisualCommand>(
+                        link_node, i, robot_, selected_link_origin_));
                 }
             }
 
@@ -1219,7 +1326,8 @@ void App::drawNodeProperties() {
                 }
 
                 if (not open) {
-                    command_buffer_.add(std::make_shared<DeleteCollisionCommand>(link_node, i));
+                    command_buffer_.add(std::make_shared<DeleteCollisionCommand>(
+                        link_node, i, selected_link_origin_));
                 }
             }
 
@@ -1274,7 +1382,9 @@ void App::drawNodeProperties() {
         ImGui::Text("Parent link: %s", parent_link ? parent_link->link.name.c_str() : "(none)");
         ImGui::Text("Child link: %s", joint_node->child->link.name.c_str());
 
-        menuOrigin(joint_node->joint.origin);
+        menuOrigin(joint_node->joint.origin, [joint_node]() -> std::optional<urdf::Origin>* {
+            return &joint_node->joint.origin;
+        });
         if (choice != urdf::Joint::kFixed) {
             menuAxis(joint_node->joint.axis);
             menuDynamics(joint_node->joint.dynamics);
@@ -1291,9 +1401,11 @@ void App::drawNodeProperties() {
     }
 }
 
-void App::originGui(urdf::Origin& origin) {
+void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolver) {
     if (ImGui::TreeNode("Origin")) {
-        auto fk = [this]() { robot_->forwardKinematics(); };
+        auto fk = [this]() {
+            if (robot_) robot_->forwardKinematics();
+        };
 
         auto originField = [&](const char* label, Vector3& vec) {
             Vector3 pre = vec;
@@ -1301,7 +1413,7 @@ void App::originGui(urdf::Origin& origin) {
             if (ImGui::IsItemActivated()) snapshot_origin_ = origin;
             if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_origin_) {
                 command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-                    origin, *snapshot_origin_, origin, fk));
+                    resolver, *snapshot_origin_, origin, fk));
                 snapshot_origin_.reset();
             }
             if (pre.x != vec.x || pre.y != vec.y || pre.z != vec.z) robot_->forwardKinematics();
@@ -1310,7 +1422,7 @@ void App::originGui(urdf::Origin& origin) {
         originField("Position", origin.xyz);
         originField("Orientation", origin.rpy);
 
-        if (ImGui::IsItemClicked() and selected_node_) {
+        if (ImGui::IsItemClicked() && std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
             selected_link_origin_ = &origin;
         }
 
@@ -1318,30 +1430,41 @@ void App::originGui(urdf::Origin& origin) {
     }
 }
 
-void App::menuName(std::optional<std::string>& name) {
+void App::menuName(std::optional<std::string>& name,
+                   std::function<std::optional<std::string>*()> resolver) {
     if (name) {
-        inputTextUndoable("Name", *name);
+        auto str_resolver = [resolver]() -> std::string* {
+            auto* opt = resolver ? resolver() : nullptr;
+            return (opt && opt->has_value()) ? &(**opt) : nullptr;
+        };
+        inputTextUndoableWithResolver("Name", *name, str_resolver);
     } else {
         if (ImGui::Button("Create name")) {
-            command_buffer_.add(std::make_shared<CreateNameCommand>(name));
+            command_buffer_.add(std::make_shared<CreateNameCommand>(resolver));
         }
     }
 }
 
-void App::menuOrigin(std::optional<urdf::Origin>& origin) {
+void App::menuOrigin(std::optional<urdf::Origin>& origin,
+                     std::function<std::optional<urdf::Origin>*()> resolver) {
     if (origin) {
-        originGui(*origin);
+        auto origin_resolver = [resolver]() -> urdf::Origin* {
+            auto* opt = resolver ? resolver() : nullptr;
+            return (opt && opt->has_value()) ? &(**opt) : nullptr;
+        };
+        originGui(*origin, origin_resolver);
     } else {
         if (ImGui::Button("Create origin")) {
             command_buffer_.add(
-                std::make_shared<CreateOriginCommand>(origin, selected_link_origin_));
+                std::make_shared<CreateOriginCommand>(resolver, selected_link_origin_));
         }
     }
 }
 
-void App::menuMaterial(std::optional<std::string>& material_name, const urdf::LinkNodePtr& link) {
-    if (!robot_) return;
+void App::menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index) {
+    if (!robot_ || !link || visual_index >= link->link.visual.size()) return;
 
+    std::optional<std::string>& material_name = link->link.visual[visual_index].material_name;
     const auto& materials = robot_->getMaterials();
 
     // Build list: index 0 = "(None)", then one entry per material
@@ -1360,7 +1483,14 @@ void App::menuMaterial(std::optional<std::string>& material_name, const urdf::Li
         }
     }
 
-    auto post = [this, link]() { robot_->updateMaterial(link); };
+    auto post = [this, link]() {
+        if (robot_) robot_->updateMaterial(link);
+    };
+    auto resolver = [link, visual_index]() -> std::optional<std::string>* {
+        return visual_index < link->link.visual.size()
+                   ? &link->link.visual[visual_index].material_name
+                   : nullptr;
+    };
 
     if (ImGui::Combo(
             "Material", &current,
@@ -1376,7 +1506,7 @@ void App::menuMaterial(std::optional<std::string>& material_name, const urdf::Li
         }
         robot_->updateMaterial(link);
         command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-            material_name, old_val, material_name, post));
+            resolver, old_val, material_name, post));
     }
 }
 
@@ -1510,7 +1640,14 @@ void App::menuSafetyController(std::optional<urdf::SafetyController>& safety_con
     }
 }
 
-void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
+void App::menuGeometry(const ModelTarget& target) {
+    urdf::Geometry* geom_ptr = target.geometry();
+    Model* model_ptr = target.model();
+    if (!geom_ptr || !model_ptr) return;
+
+    urdf::Geometry& geometry = *geom_ptr;
+    Model& model = *model_ptr;
+
     if (ImGui::TreeNode("Geometry")) {
         if (urdf::GeometryTypePtr& type = geometry.type) {
             static const char* geom_types[] = {"Box", "Cylinder", "Sphere", "Mesh"};
@@ -1530,19 +1667,19 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                 switch (choice) {
                     case 0:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Box>(), geometry, model, robot_));
+                            type, std::make_shared<urdf::Box>(), target, robot_, shader_));
                         break;
                     case 1:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Cylinder>(), geometry, model, robot_));
+                            type, std::make_shared<urdf::Cylinder>(), target, robot_, shader_));
                         break;
                     case 2:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Sphere>(), geometry, model, robot_));
+                            type, std::make_shared<urdf::Sphere>(), target, robot_, shader_));
                         break;
                     case 3:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Mesh>(""), geometry, model, robot_));
+                            type, std::make_shared<urdf::Mesh>(""), target, robot_, shader_));
                         break;
                     default:
                         LOG_F(ERROR, "Invalid geometry type");
@@ -1557,7 +1694,7 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                         if (ImGui::IsItemActivated()) snapshot_vec3_ = pre;
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec3_) {
                             command_buffer_.add(std::make_shared<UpdateGeometryBoxCommand>(
-                                box, *snapshot_vec3_, model, shader_));
+                                box, *snapshot_vec3_, target, shader_));
                             snapshot_vec3_.reset();
                         }
                     }
@@ -1571,7 +1708,7 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
-                                cylinder, *snapshot_float_, cylinder->length, model, shader_));
+                                cylinder, *snapshot_float_, cylinder->length, target, shader_));
                             snapshot_float_.reset();
                         }
 
@@ -1582,7 +1719,7 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
-                                cylinder, cylinder->radius, *snapshot_float_, model, shader_));
+                                cylinder, cylinder->radius, *snapshot_float_, target, shader_));
                             snapshot_float_.reset();
                         }
                     }
@@ -1596,7 +1733,7 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             command_buffer_.add(std::make_shared<UpdateGeometrySphereCommand>(
-                                sphere, *snapshot_float_, model, shader_));
+                                sphere, *snapshot_float_, target, shader_));
                             snapshot_float_.reset();
                         }
                     }
@@ -1615,7 +1752,7 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                             nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
                             if (result == NFD_OKAY) {
                                 command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
-                                    gmesh, out_path.get(), model, shader_));
+                                    gmesh, out_path.get(), target, robot_, shader_));
                             } else if (result == NFD_CANCEL) {
                                 LOG_F(INFO, "User pressed cancel.");
                             } else {
@@ -1630,22 +1767,43 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
                             if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_string_) {
                                 std::string new_name = gmesh->filename;
                                 gmesh->filename = *snapshot_string_;
-                                gmesh->resolved_path = *snapshot_string_;
                                 command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
-                                    gmesh, new_name, model, shader_));
+                                    gmesh, new_name, target, robot_, shader_));
                                 snapshot_string_.reset();
                             }
                         }
-                        auto regen = [&model, &gmesh, this]() {
-                            MaterialMap mat_map = model.materials[0].maps[MATERIAL_MAP_DIFFUSE];
-                            const Matrix t = model.transform;
-                            UnloadModel(model);
-                            model = gmesh->generateGeometry();
-                            model.materials[0].shader = shader_;
-                            model.transform = t;
-                            model.materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+                        auto regen = [gmesh, target, this]() {
+                            Model* mod = target.model();
+                            if (!mod) return;
+                            const bool has_mat_map = mod->materialCount > 0 &&
+                                                     mod->materials != nullptr &&
+                                                     mod->materials[0].maps != nullptr;
+                            MaterialMap mat_map{};
+                            if (has_mat_map) {
+                                mat_map = mod->materials[0].maps[MATERIAL_MAP_DIFFUSE];
+                            }
+                            UnloadModel(*mod);
+                            *mod = Model{};
+                            if (!gmesh->resolved_path.empty() &&
+                                std::filesystem::is_regular_file(gmesh->resolved_path)) {
+                                *mod = gmesh->generateGeometry();
+                            }
+                            if (mod->materialCount > 0 && mod->materials != nullptr) {
+                                mod->materials[0].shader = shader_;
+                                if (has_mat_map && mod->materials[0].maps != nullptr) {
+                                    mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+                                }
+                            }
+                            if (target.is_visual && robot_) {
+                                robot_->updateMaterial(target.link);
+                            }
+                            if (robot_) {
+                                robot_->forwardKinematics();
+                            }
                         };
-                        inputFloat3Undoable("Scale", gmesh->scale, "%.3f", regen);
+                        inputFloat3UndoableWithResolver(
+                            "Scale", gmesh->scale, [gmesh]() { return &gmesh->scale; }, "%.3f",
+                            regen);
                     }
                     break;
                 default:
@@ -1655,6 +1813,15 @@ void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
             if (ImGui::Button("Create geometry")) {
                 geometry.type = std::make_shared<urdf::Box>();
                 model = geometry.type->generateGeometry();
+                if (target.is_visual && robot_) {
+                    if (model.materialCount > 0 && model.materials != nullptr) {
+                        model.materials[0].shader = shader_;
+                    }
+                    robot_->updateMaterial(target.link);
+                }
+                if (robot_) {
+                    robot_->forwardKinematics();
+                }
             }
         }
         ImGui::TreePop();
@@ -1689,30 +1856,50 @@ void App::sliderFloatUndoable(const char* label, float& value, float min_val, fl
 
 void App::inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt,
                               std::function<void()> post_action) {
+    inputFloat3UndoableWithResolver(
+        label, vec, [&vec]() { return &vec; }, fmt, std::move(post_action));
+}
+
+void App::inputFloat3UndoableWithResolver(const char* label, Vector3& vec,
+                                          std::function<Vector3*()> resolver, const char* fmt,
+                                          std::function<void()> post_action) {
     Vector3 pre = vec;
     ImGui::InputFloat3(label, &vec.x, fmt);
     if (ImGui::IsItemActivated()) snapshot_vec3_ = pre;
     if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec3_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector3>>(vec, *snapshot_vec3_,
-                                                                             vec, post_action));
+        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+            std::move(resolver), *snapshot_vec3_, vec, std::move(post_action)));
         snapshot_vec3_.reset();
     }
 }
 
 void App::inputTextUndoable(const char* label, std::string& str,
                             std::function<void()> post_action) {
+    inputTextUndoableWithResolver(label, str, [&str]() { return &str; }, std::move(post_action));
+}
+
+void App::inputTextUndoableWithResolver(const char* label, std::string& str,
+                                        std::function<std::string*()> resolver,
+                                        std::function<void()> post_action) {
     std::string pre = str;
     ImGui::InputText(label, &str);
     if (ImGui::IsItemActivated()) snapshot_string_ = pre;
     if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_string_) {
         command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::string>>(
-            str, *snapshot_string_, str, post_action));
+            std::move(resolver), *snapshot_string_, str, std::move(post_action)));
         snapshot_string_.reset();
     }
 }
 
 void App::inputColorEdit4Undoable(const char* label, Vector4& color,
                                   std::function<void()> post_action) {
+    inputColorEdit4UndoableWithResolver(
+        label, color, [&color]() { return &color; }, std::move(post_action));
+}
+
+void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
+                                              std::function<Vector4*()> resolver,
+                                              std::function<void()> post_action) {
     float c[4] = {color.x, color.y, color.z, color.w};
     if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
         color = Vector4{c[0], c[1], c[2], c[3]};
@@ -1720,8 +1907,8 @@ void App::inputColorEdit4Undoable(const char* label, Vector4& color,
     }
     if (ImGui::IsItemActivated()) snapshot_vec4_ = color;
     if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_vec4_) {
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector4>>(color, *snapshot_vec4_,
-                                                                             color, post_action));
+        command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector4>>(
+            std::move(resolver), *snapshot_vec4_, color, std::move(post_action)));
         snapshot_vec4_.reset();
     }
 }
@@ -1819,22 +2006,36 @@ void App::drawMaterialEditor() {
 
             // --- Color
             auto update_action = materialUpdateAction(key);
+            auto rgba_val_resolver = [robot = robot_, key]() -> Vector4* {
+                if (!robot) return nullptr;
+                auto& mats = robot->getMutableMaterials();
+                auto mat_it = mats.find(key);
+                if (mat_it == mats.end() || !mat_it->second.rgba) return nullptr;
+                return &*mat_it->second.rgba;
+            };
+            auto rgba_opt_resolver = [robot = robot_, key]() -> std::optional<Vector4>* {
+                if (!robot) return nullptr;
+                auto& mats = robot->getMutableMaterials();
+                auto mat_it = mats.find(key);
+                return mat_it != mats.end() ? &mat_it->second.rgba : nullptr;
+            };
             if (mat.rgba) {
-                inputColorEdit4Undoable("Color", *mat.rgba, update_action);
+                inputColorEdit4UndoableWithResolver("Color", *mat.rgba, rgba_val_resolver,
+                                                    update_action);
 
                 if (ImGui::Button("Remove Color")) {
                     auto old_rgba = mat.rgba;
                     mat.rgba = std::nullopt;
                     command_buffer_.add(
                         std::make_shared<UpdatePropertyCommand<std::optional<Vector4>>>(
-                            mat.rgba, old_rgba, std::nullopt, update_action));
+                            rgba_opt_resolver, old_rgba, std::nullopt, update_action));
                 }
             } else {
                 if (ImGui::Button("Add Color")) {
                     mat.rgba = Vector4{0.5f, 0.5f, 0.5f, 1.0f};
                     command_buffer_.add(
                         std::make_shared<UpdatePropertyCommand<std::optional<Vector4>>>(
-                            mat.rgba, std::nullopt, mat.rgba, update_action));
+                            rgba_opt_resolver, std::nullopt, mat.rgba, update_action));
                 }
             }
 
@@ -1848,8 +2049,15 @@ void App::drawMaterialEditor() {
             };
 
             auto tex_action = [this, key]() {
+                if (!robot_) return;
                 robot_->reloadTexture(key);
                 updateLinksUsingMaterial(key);
+            };
+            auto tex_opt_resolver = [robot = robot_, key]() -> std::optional<std::string>* {
+                if (!robot) return nullptr;
+                auto& mats = robot->getMutableMaterials();
+                auto mat_it = mats.find(key);
+                return mat_it != mats.end() ? &mat_it->second.texture_file : nullptr;
             };
 
             if (mat.texture_file) {
@@ -1862,7 +2070,7 @@ void App::drawMaterialEditor() {
                         tex_action();
                         command_buffer_.add(
                             std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                                mat.texture_file, old_tex, mat.texture_file, tex_action));
+                                tex_opt_resolver, old_tex, mat.texture_file, tex_action));
                     }
                 }
                 ImGui::SameLine();
@@ -1872,7 +2080,7 @@ void App::drawMaterialEditor() {
                     tex_action();
                     command_buffer_.add(
                         std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                            mat.texture_file, old_tex, std::nullopt, tex_action));
+                            tex_opt_resolver, old_tex, std::nullopt, tex_action));
                 }
             } else {
                 if (ImGui::Button("Add Texture")) {
@@ -1881,7 +2089,7 @@ void App::drawMaterialEditor() {
                         tex_action();
                         command_buffer_.add(
                             std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                                mat.texture_file, std::nullopt, mat.texture_file, tex_action));
+                                tex_opt_resolver, std::nullopt, mat.texture_file, tex_action));
                     }
                 }
             }

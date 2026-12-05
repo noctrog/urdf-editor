@@ -82,17 +82,23 @@ class App {
     void saveFile();
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
+    // Clears selection, hover, origin, gizmo, and active widget snapshot state.
+    void clearSelection();
+    // Returns a container-safe resolver for the currently selected origin, if any.
+    std::function<urdf::Origin*()> originResolverForSelection() const;
     // Runs an action immediately or after confirmation when the document is dirty.
     void guardUnsavedChanges(std::function<void()> action);
 
     // Draws position and Euler-angle controls for an origin.
-    void originGui(urdf::Origin& origin);
+    void originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolver);
 
     // Draws controls for optional URDF properties and creates/removes them on demand.
-    void menuName(std::optional<std::string>& name);
-    void menuOrigin(std::optional<urdf::Origin>& origin);
-    void menuMaterial(std::optional<std::string>& material_name, const urdf::LinkNodePtr& link);
-    void menuGeometry(urdf::Geometry& geometry, Model& model);
+    void menuName(std::optional<std::string>& name,
+                  std::function<std::optional<std::string>*()> resolver);
+    void menuOrigin(std::optional<urdf::Origin>& origin,
+                    std::function<std::optional<urdf::Origin>*()> resolver);
+    void menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index);
+    void menuGeometry(const ModelTarget& target);
     void menuAxis(std::optional<urdf::Axis>& axis);
     void menuDynamics(std::optional<urdf::Dynamics>& dynamics);
     void menuLimit(std::optional<urdf::Limit>& limit);
@@ -151,6 +157,7 @@ class App {
     // Captures the origin once per gizmo drag so the complete drag is undoable.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
     urdf::Origin* gizmo_drag_origin_ = nullptr;
+    std::function<urdf::Origin*()> gizmo_drag_resolver_;
     std::optional<urdf::Origin> snapshot_gizmo_origin_;
 
     // Captures an ImGui widget's value on activation; only one widget is active at a time.
@@ -169,10 +176,20 @@ class App {
     // Draws an undoable three-component floating-point input.
     void inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt = "%.3f",
                              std::function<void()> post_action = nullptr);
+    void inputFloat3UndoableWithResolver(const char* label, Vector3& vec,
+                                         std::function<Vector3*()> resolver,
+                                         const char* fmt = "%.3f",
+                                         std::function<void()> post_action = nullptr);
     // Draws an undoable text input.
     void inputTextUndoable(const char* label, std::string& str,
                            std::function<void()> post_action = nullptr);
+    void inputTextUndoableWithResolver(const char* label, std::string& str,
+                                       std::function<std::string*()> resolver,
+                                       std::function<void()> post_action = nullptr);
     // Draws an undoable RGBA color editor.
     void inputColorEdit4Undoable(const char* label, Vector4& color,
                                  std::function<void()> post_action = nullptr);
+    void inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
+                                             std::function<Vector4*()> resolver,
+                                             std::function<void()> post_action = nullptr);
 };

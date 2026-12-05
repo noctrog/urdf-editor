@@ -456,6 +456,7 @@ RobotPtr buildRobot(const char* urdf_file) {
 
     RobotPtr robot = std::make_shared<Robot>(tree_root, materials);
     robot->setTransmissions(std::move(transmissions));
+    robot->setUrdfDir(urdf_dir);
 
     LOG_F(INFO, "URDF Tree built successfully!");
 
@@ -1030,6 +1031,11 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
 
     for (size_t i = 0; i < link->link.visual.size(); ++i) {
         if (i >= link->visual_models.size()) break;
+        if (link->visual_models[i].materialCount == 0 ||
+            link->visual_models[i].materials == nullptr ||
+            link->visual_models[i].materials[0].maps == nullptr) {
+            continue;
+        }
 
         Vector4 color = default_grey;
         Texture2D texture = default_texture;
@@ -1231,6 +1237,10 @@ const std::vector<std::string>& Robot::getTransmissions() const { return transmi
 void Robot::setTransmissions(std::vector<std::string> transmissions) {
     transmissions_ = std::move(transmissions);
 }
+
+const std::string& Robot::getUrdfDir() const { return urdf_dir_; }
+
+void Robot::setUrdfDir(std::string urdf_dir) { urdf_dir_ = std::move(urdf_dir); }
 
 void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};
