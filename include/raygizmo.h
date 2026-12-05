@@ -52,7 +52,7 @@ RGizmo rgizmo_create(void);
 // Updates hover/drag state from mouse input within viewport.
 //
 // Returns true while the gizmo is actively being dragged.
-bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle viewport);
+bool rgizmo_update(RGizmo* gizmo, Camera3D camera, Vector3 position, Rectangle viewport);
 // Draws the visible transform handles at position.
 void rgizmo_draw(RGizmo gizmo, Camera3D camera, Vector3 position, Rectangle viewport);
 // Returns the world-space transform represented by the current drag output.

@@ -66,13 +66,13 @@ const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
 
 // Platform-aware modifier label for menu shortcuts
 #ifdef __APPLE__
-constexpr const char *kModName = "Cmd";
+constexpr const char* kModName = "Cmd";
 #else
-constexpr const char *kModName = "Ctrl";
+constexpr const char* kModName = "Ctrl";
 #endif
 
 // Render a single validation message with appropriate color (red for errors, yellow for warnings).
-static void drawValidationMessage(const urdf::ValidationMessage &msg) {
+static void drawValidationMessage(const urdf::ValidationMessage& msg) {
     if (msg.level == urdf::ValidationMessage::kError) {
         ImGui::TextColored(ImVec4(1, 0.2f, 0.2f, 1), "Error: %s", msg.message.c_str());
     } else {
@@ -111,7 +111,7 @@ void drawGridZUp(int slices, float spacing) {
 }
 
 // Pan the camera right and up by the given amounts, keeping the target in sync.
-static void cameraPan(Camera3D *camera, float dx, float dy) {
+static void cameraPan(Camera3D* camera, float dx, float dy) {
     CameraMoveRight(camera, dx, true);
     Vector3 right = GetCameraRight(camera);
     Vector3 up = Vector3CrossProduct(Vector3Subtract(camera->position, camera->target), right);
@@ -121,13 +121,13 @@ static void cameraPan(Camera3D *camera, float dx, float dy) {
 }
 
 // Orbit the camera around its target by yaw and pitch deltas.
-static void cameraOrbit(Camera3D *camera, float dx, float dy) {
+static void cameraOrbit(Camera3D* camera, float dx, float dy) {
     CameraYaw(camera, dx, true);
     CameraPitch(camera, dy, true, true, false);
 }
 
 // Compute the center of the combined bounding box of all meshes in a model.
-static Vector3 getModelBoundingBoxCenter(const Model &model) {
+static Vector3 getModelBoundingBoxCenter(const Model& model) {
     BoundingBox bbox = GetMeshBoundingBox(model.meshes[0]);
     for (int i = 1; i < model.meshCount; i++) {
         BoundingBox mb = GetMeshBoundingBox(model.meshes[i]);
@@ -142,7 +142,7 @@ static Vector3 getModelBoundingBoxCenter(const Model &model) {
             (bbox.min.z + bbox.max.z) * 0.5F};
 }
 
-static void updateCamera(Camera3D *camera) {
+static void updateCamera(Camera3D* camera) {
     bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
     bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT);
 
@@ -169,7 +169,7 @@ static void updateCamera(Camera3D *camera) {
     }
 }
 
-App::App(int argc, char *argv[]) : bShowGrid_(true), selected_link_origin_{nullptr} {
+App::App(int argc, char* argv[]) : bShowGrid_(true), selected_link_origin_{nullptr} {
     loguru::init(argc, argv);
 }
 
@@ -255,13 +255,13 @@ void App::update() {
             } else if (hit->type == urdf::HitResult::kVisual) {
                 selected_node_ = hit->link;
                 pending_tab_ = hit->index;
-                auto &origin = hit->link->link.visual[hit->index].origin;
+                auto& origin = hit->link->link.visual[hit->index].origin;
                 selected_link_origin_ = origin ? &*origin : nullptr;
             } else {
                 selected_node_ = hit->link;
                 int num_visuals = static_cast<int>(hit->link->link.visual.size());
                 pending_tab_ = num_visuals + hit->index;
-                auto &origin = hit->link->link.collision[hit->index].origin;
+                auto& origin = hit->link->link.collision[hit->index].origin;
                 selected_link_origin_ = origin ? &*origin : nullptr;
             }
         }
@@ -311,7 +311,7 @@ void App::drawMenu() {
     }
     if (ImGui::BeginPopupModal("Validation", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         bool has_errors = false;
-        for (const auto &msg : validation_results_) {
+        for (const auto& msg : validation_results_) {
             if (msg.level == urdf::ValidationMessage::kError) has_errors = true;
             drawValidationMessage(msg);
         }
@@ -360,7 +360,7 @@ void App::drawMenu() {
     rlImGuiEnd();
 }
 
-void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode> &link, Rectangle viewport) {
+void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rectangle viewport) {
     if (link->visual_models.empty()) return;
 
     rlDrawRenderBatchActive();
@@ -375,7 +375,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode> &link, Rect
     glDepthMask(GL_FALSE);
 
     rlDrawRenderBatchActive();
-    for (const Model &vm : link->visual_models) {
+    for (const Model& vm : link->visual_models) {
         DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
     }
     rlDrawRenderBatchActive();
@@ -385,7 +385,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode> &link, Rect
     glStencilMask(0x00);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-    for (Model &vm : link->visual_models) {
+    for (Model& vm : link->visual_models) {
         if (vm.meshCount <= 0) continue;
 
         // Set outline shader uniforms (locations cached at load time)
@@ -420,11 +420,11 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode> &link, Rect
     rlDrawRenderBatchActive();
 }
 
-void App::drawJointAxis(const urdf::JointNodePtr &joint) {
+void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     if (!joint->joint.isArticulated()) return;
 
     // Compute world-space joint transform: w_T_j = w_T_p * p_T_j
-    const Matrix &w_t_p = joint->parent->w_T_l;
+    const Matrix& w_t_p = joint->parent->w_T_l;
     Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
     Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
@@ -488,7 +488,7 @@ void App::drawScene(Rectangle viewport) {
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
     if (selected_link and selected_link_origin_) {
         // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
-        const Matrix &w_t_l = selected_link->w_T_l;
+        const Matrix& w_t_l = selected_link->w_T_l;
         Matrix l_t_o = selected_link_origin_->toMatrix();
         Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
 
@@ -515,10 +515,10 @@ void App::drawScene(Rectangle viewport) {
 
     const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
     if (selected_joint and selected_joint->joint.origin) {
-        urdf::Origin &joint_origin = *selected_joint->joint.origin;
+        urdf::Origin& joint_origin = *selected_joint->joint.origin;
 
         // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
-        const Matrix &w_t_p = selected_joint->parent->w_T_l;
+        const Matrix& w_t_p = selected_joint->parent->w_T_l;
         Matrix p_t_j = joint_origin.toMatrix();
         Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
@@ -586,7 +586,7 @@ void App::drawScene(Rectangle viewport) {
     }
 
     if (selected_link and selected_link_origin_) {
-        const Matrix &w_t_l = selected_link->w_T_l;
+        const Matrix& w_t_l = selected_link->w_T_l;
         Matrix l_t_o = selected_link_origin_->toMatrix();
         Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
 
@@ -595,7 +595,7 @@ void App::drawScene(Rectangle viewport) {
     }
 
     if (selected_joint and selected_joint->joint.origin) {
-        const Matrix &w_t_p = selected_joint->parent->w_T_l;
+        const Matrix& w_t_p = selected_joint->parent->w_T_l;
         const Matrix p_t_j = selected_joint->joint.origin->toMatrix();
         const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
@@ -732,7 +732,7 @@ void App::saveFile() {
 }
 
 void App::handleShortcuts() {
-    ImGuiIO &io = ImGui::GetIO();
+    ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Z)) {
@@ -846,7 +846,7 @@ void App::drawToolbar() {
             ImGui::MenuItem("Show Collisions", nullptr, &bShowCollisions_);
             ImGui::Separator();
             if (ImGui::MenuItem("Reset All Joints", nullptr, false, robot_ != nullptr)) {
-                robot_->forEveryJoint([](const urdf::JointNodePtr &j) { j->q = 0.0f; });
+                robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0f; });
                 robot_->forwardKinematics();
             }
             ImGui::Separator();
@@ -869,7 +869,7 @@ void App::drawRobotTree() {
 
     // Build visibility set when filtering
     bool filtering = tree_filter_[0] != '\0';
-    std::set<void *> visible;
+    std::set<void*> visible;
     if (filtering && robot_) {
         auto toLower = [](std::string s) -> std::string {
             std::transform(s.begin(), s.end(), s.begin(),
@@ -879,11 +879,11 @@ void App::drawRobotTree() {
 
         std::string filter_lower = toLower(tree_filter_);
 
-        std::function<bool(const urdf::LinkNodePtr &)> mark =
-            [&](const urdf::LinkNodePtr &link) -> bool {
+        std::function<bool(const urdf::LinkNodePtr&)> mark =
+            [&](const urdf::LinkNodePtr& link) -> bool {
             bool self_match = toLower(link->link.name).find(filter_lower) != std::string::npos;
             bool child_match = false;
-            for (const auto &joint : link->children) {
+            for (const auto& joint : link->children) {
                 bool joint_match =
                     toLower(joint->joint.name).find(filter_lower) != std::string::npos;
                 bool subtree_match = mark(joint->child);
@@ -929,12 +929,12 @@ void App::drawRobotTree() {
 
             urdf::LinkNodePtr current_link = robot_->getRoot();
 
-            std::function<void(const urdf::LinkNodePtr &)> recursion = [&](auto link) {
+            std::function<void(const urdf::LinkNodePtr&)> recursion = [&](auto link) {
                 if (not link) return;
                 if (filtering && visible.find(link.get()) == visible.end()) return;
 
                 // Unique ID for drag and drop
-                void *node_id = static_cast<void *>(link.get());
+                void* node_id = static_cast<void*>(link.get());
 
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -959,16 +959,16 @@ void App::drawRobotTree() {
 
                 // Drag source for link node
                 if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
-                    ImGui::SetDragDropPayload("LINK_NODE", &node_id, sizeof(void *));
+                    ImGui::SetDragDropPayload("LINK_NODE", &node_id, sizeof(void*));
                     ImGui::Text("Moving %s", link->link.name.c_str());
                     ImGui::EndDragDropSource();
                 }
 
                 // Drop target for joint node
                 if (ImGui::BeginDragDropTarget()) {
-                    if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("JOINT_NODE")) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("JOINT_NODE")) {
                         urdf::JointNodePtr dropped_joint_node =
-                            *static_cast<urdf::JointNodePtr *>(payload->Data);
+                            *static_cast<urdf::JointNodePtr*>(payload->Data);
                         LOG_F(INFO, "Dropped joint %s onto link %s",
                               dropped_joint_node->joint.name.c_str(), link->link.name.c_str());
                         command_buffer_.add(std::make_shared<JointChangeParentCommand>(
@@ -981,7 +981,7 @@ void App::drawRobotTree() {
                 ImGui::Text("Link");
 
                 if (open) {
-                    for (urdf::JointNodePtr &joint : link->children) {
+                    for (urdf::JointNodePtr& joint : link->children) {
                         if (filtering && visible.find(joint.get()) == visible.end()) continue;
 
                         ImGui::TableNextRow();
@@ -1007,14 +1007,14 @@ void App::drawRobotTree() {
                         // Drag source for joint node
                         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
                             ImGui::SetDragDropPayload("JOINT_NODE", &joint,
-                                                      sizeof(urdf::JointNodePtr *));
+                                                      sizeof(urdf::JointNodePtr*));
                             ImGui::Text("Moving %s", joint->joint.name.c_str());
                             ImGui::EndDragDropSource();
                         }
 
                         // Drop target for link node
                         if (ImGui::BeginDragDropTarget()) {
-                            if (const ImGuiPayload *payload =
+                            if (const ImGuiPayload* payload =
                                     ImGui::AcceptDragDropPayload("LINK_NODE")) {
                                 // void* dropped_link_node_id =
                                 // *static_cast<void**>(payload->Data); Handle the drop for
@@ -1072,7 +1072,7 @@ void App::drawSideMenu() {
 }
 
 void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
-    if (auto &inertial = link_node->link.inertial) {
+    if (auto& inertial = link_node->link.inertial) {
         selected_link_origin_ = &inertial->origin;
 
         inputFloatUndoable("Mass", inertial->mass);
@@ -1120,7 +1120,7 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
 }
 
 void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
-    urdf::Collision &col = link_node->link.collision[i];
+    urdf::Collision& col = link_node->link.collision[i];
 
     selected_link_origin_ = col.origin.has_value() ? &col.origin.value() : nullptr;
 
@@ -1142,7 +1142,7 @@ void App::drawNodeProperties() {
             std::string new_name(link_name_buf);
             if (!new_name.empty() && new_name != link_node->link.name) {
                 bool duplicate = false;
-                robot_->forEveryLink([&](const urdf::LinkNodePtr &l) {
+                robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
                     if (l != link_node && l->link.name == new_name) duplicate = true;
                 });
                 if (!duplicate) {
@@ -1183,7 +1183,7 @@ void App::drawNodeProperties() {
                 ImGuiTabItemFlags vis_flags =
                     (pending_tab_ == i) ? ImGuiTabItemFlags_SetSelected : 0;
                 if (ImGui::BeginTabItem(name_buffer, &open, vis_flags)) {
-                    urdf::Visual &vis = link_node->link.visual[i];
+                    urdf::Visual& vis = link_node->link.visual[i];
                     if (vis.origin.has_value()) {
                         selected_link_origin_ = &*vis.origin;
                     }
@@ -1236,7 +1236,7 @@ void App::drawNodeProperties() {
     } else if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
         inputTextUndoable("Name##joint", joint_node->joint.name);
 
-        static const char *joint_types[] = {"revolute", "continuous", "prismatic",
+        static const char* joint_types[] = {"revolute", "continuous", "prismatic",
                                             "fixed",    "floating",   "planar"};
         int choice = joint_node->joint.type;
         urdf::Joint::Type old_type = joint_node->joint.type;
@@ -1284,11 +1284,11 @@ void App::drawNodeProperties() {
     }
 }
 
-void App::originGui(urdf::Origin &origin) {
+void App::originGui(urdf::Origin& origin) {
     if (ImGui::TreeNode("Origin")) {
         auto fk = [this]() { robot_->forwardKinematics(); };
 
-        auto originField = [&](const char *label, Vector3 &vec) {
+        auto originField = [&](const char* label, Vector3& vec) {
             Vector3 pre = vec;
             ImGui::InputFloat3(label, &vec.x);
             if (ImGui::IsItemActivated()) snapshot_origin_ = origin;
@@ -1311,7 +1311,7 @@ void App::originGui(urdf::Origin &origin) {
     }
 }
 
-void App::menuName(std::optional<std::string> &name) {
+void App::menuName(std::optional<std::string>& name) {
     if (name) {
         inputTextUndoable("Name", *name);
     } else {
@@ -1321,7 +1321,7 @@ void App::menuName(std::optional<std::string> &name) {
     }
 }
 
-void App::menuOrigin(std::optional<urdf::Origin> &origin) {
+void App::menuOrigin(std::optional<urdf::Origin>& origin) {
     if (origin) {
         originGui(*origin);
     } else {
@@ -1332,16 +1332,16 @@ void App::menuOrigin(std::optional<urdf::Origin> &origin) {
     }
 }
 
-void App::menuMaterial(std::optional<std::string> &material_name, const urdf::LinkNodePtr &link) {
+void App::menuMaterial(std::optional<std::string>& material_name, const urdf::LinkNodePtr& link) {
     if (!robot_) return;
 
-    const auto &materials = robot_->getMaterials();
+    const auto& materials = robot_->getMaterials();
 
     // Build list: index 0 = "(None)", then one entry per material
     std::vector<std::string> names;
     names.reserve(materials.size() + 1);
     names.emplace_back("(None)");
-    for (const auto &[k, _] : materials) names.push_back(k);
+    for (const auto& [k, _] : materials) names.push_back(k);
 
     int current = 0;
     if (material_name) {
@@ -1357,8 +1357,8 @@ void App::menuMaterial(std::optional<std::string> &material_name, const urdf::Li
 
     if (ImGui::Combo(
             "Material", &current,
-            [](void *data, int idx) -> const char * {
-                return (*static_cast<std::vector<std::string> *>(data))[idx].c_str();
+            [](void* data, int idx) -> const char* {
+                return (*static_cast<std::vector<std::string>*>(data))[idx].c_str();
             },
             &names, static_cast<int>(names.size()))) {
         auto old_val = material_name;
@@ -1373,7 +1373,7 @@ void App::menuMaterial(std::optional<std::string> &material_name, const urdf::Li
     }
 }
 
-void App::menuAxis(std::optional<urdf::Axis> &axis) {
+void App::menuAxis(std::optional<urdf::Axis>& axis) {
     if (axis) {
         if (ImGui::TreeNode("Axis")) {
             inputFloat3Undoable("xyz", axis->xyz);
@@ -1393,7 +1393,7 @@ void App::menuAxis(std::optional<urdf::Axis> &axis) {
     }
 }
 
-void App::menuDynamics(std::optional<urdf::Dynamics> &dynamics) {
+void App::menuDynamics(std::optional<urdf::Dynamics>& dynamics) {
     if (dynamics) {
         if (ImGui::TreeNode("Dynamics")) {
             inputFloatUndoable("Damping", dynamics->damping);
@@ -1414,7 +1414,7 @@ void App::menuDynamics(std::optional<urdf::Dynamics> &dynamics) {
     }
 }
 
-void App::menuLimit(std::optional<urdf::Limit> &limit) {
+void App::menuLimit(std::optional<urdf::Limit>& limit) {
     if (limit) {
         if (ImGui::TreeNode("Limit")) {
             inputFloatUndoable("Lower", limit->lower);
@@ -1437,7 +1437,7 @@ void App::menuLimit(std::optional<urdf::Limit> &limit) {
     }
 }
 
-void App::menuMimic(std::optional<urdf::Mimic> &mimic) {
+void App::menuMimic(std::optional<urdf::Mimic>& mimic) {
     if (mimic) {
         if (ImGui::TreeNode("Mimic")) {
             inputTextUndoable("Joint##mimic", mimic->joint);
@@ -1459,7 +1459,7 @@ void App::menuMimic(std::optional<urdf::Mimic> &mimic) {
     }
 }
 
-void App::menuCalibration(std::optional<urdf::Calibration> &calibration) {
+void App::menuCalibration(std::optional<urdf::Calibration>& calibration) {
     if (calibration) {
         if (ImGui::TreeNode("Calibration")) {
             inputFloatUndoable("Rising", calibration->rising);
@@ -1480,7 +1480,7 @@ void App::menuCalibration(std::optional<urdf::Calibration> &calibration) {
     }
 }
 
-void App::menuSafetyController(std::optional<urdf::SafetyController> &safety_controller) {
+void App::menuSafetyController(std::optional<urdf::SafetyController>& safety_controller) {
     if (safety_controller) {
         if (ImGui::TreeNode("Safety Controller")) {
             inputFloatUndoable("k_velocity", safety_controller->k_velocity);
@@ -1503,10 +1503,10 @@ void App::menuSafetyController(std::optional<urdf::SafetyController> &safety_con
     }
 }
 
-void App::menuGeometry(urdf::Geometry &geometry, Model &model) {
+void App::menuGeometry(urdf::Geometry& geometry, Model& model) {
     if (ImGui::TreeNode("Geometry")) {
-        if (urdf::GeometryTypePtr &type = geometry.type) {
-            static const char *geom_types[] = {"Box", "Cylinder", "Sphere", "Mesh"};
+        if (urdf::GeometryTypePtr& type = geometry.type) {
+            static const char* geom_types[] = {"Box", "Cylinder", "Sphere", "Mesh"};
 
             int choice = 0;
             if (std::dynamic_pointer_cast<urdf::Box>(type)) {
@@ -1654,8 +1654,8 @@ void App::menuGeometry(urdf::Geometry &geometry, Model &model) {
     }
 }
 
-void App::inputFloatUndoable(const char *label, float &value, float step, float step_fast,
-                             const char *fmt, std::function<void()> post_action) {
+void App::inputFloatUndoable(const char* label, float& value, float step, float step_fast,
+                             const char* fmt, std::function<void()> post_action) {
     float pre = value;
     ImGui::InputFloat(label, &value, step, step_fast, fmt);
     if (ImGui::IsItemActivated()) snapshot_float_ = pre;
@@ -1666,8 +1666,8 @@ void App::inputFloatUndoable(const char *label, float &value, float step, float 
     }
 }
 
-void App::sliderFloatUndoable(const char *label, float &value, float min_val, float max_val,
-                              const char *fmt, std::function<void()> post_action) {
+void App::sliderFloatUndoable(const char* label, float& value, float min_val, float max_val,
+                              const char* fmt, std::function<void()> post_action) {
     float pre = value;
     if (ImGui::SliderFloat(label, &value, min_val, max_val, fmt)) {
         if (post_action) post_action();
@@ -1680,7 +1680,7 @@ void App::sliderFloatUndoable(const char *label, float &value, float min_val, fl
     }
 }
 
-void App::inputFloat3Undoable(const char *label, Vector3 &vec, const char *fmt,
+void App::inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt,
                               std::function<void()> post_action) {
     Vector3 pre = vec;
     ImGui::InputFloat3(label, &vec.x, fmt);
@@ -1692,7 +1692,7 @@ void App::inputFloat3Undoable(const char *label, Vector3 &vec, const char *fmt,
     }
 }
 
-void App::inputTextUndoable(const char *label, std::string &str,
+void App::inputTextUndoable(const char* label, std::string& str,
                             std::function<void()> post_action) {
     std::string pre = str;
     ImGui::InputText(label, &str);
@@ -1704,7 +1704,7 @@ void App::inputTextUndoable(const char *label, std::string &str,
     }
 }
 
-void App::inputColorEdit4Undoable(const char *label, Vector4 &color,
+void App::inputColorEdit4Undoable(const char* label, Vector4& color,
                                   std::function<void()> post_action) {
     float c[4] = {color.x, color.y, color.z, color.w};
     if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
@@ -1719,9 +1719,9 @@ void App::inputColorEdit4Undoable(const char *label, Vector4 &color,
     }
 }
 
-void App::updateLinksUsingMaterial(const std::string &material_name) {
-    robot_->forEveryLink([&](const urdf::LinkNodePtr &link) {
-        for (const auto &vis : link->link.visual) {
+void App::updateLinksUsingMaterial(const std::string& material_name) {
+    robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
+        for (const auto& vis : link->link.visual) {
             if (vis.material_name && *vis.material_name == material_name) {
                 robot_->updateMaterial(link);
                 break;
@@ -1730,7 +1730,7 @@ void App::updateLinksUsingMaterial(const std::string &material_name) {
     });
 }
 
-std::function<void()> App::materialUpdateAction(const std::string &material_name) {
+std::function<void()> App::materialUpdateAction(const std::string& material_name) {
     return [this, material_name]() { updateLinksUsingMaterial(material_name); };
 }
 
@@ -1744,7 +1744,7 @@ void App::drawValidationPanel() {
         if (validation_results_.empty()) {
             ImGui::TextColored(ImVec4(0.2f, 1.0f, 0.2f, 1.0f), "No issues found.");
         } else {
-            for (const auto &msg : validation_results_) {
+            for (const auto& msg : validation_results_) {
                 drawValidationMessage(msg);
             }
         }
@@ -1757,7 +1757,7 @@ void App::drawMaterialEditor() {
 
     if (!ImGui::CollapsingHeader("Materials", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
-    auto &materials = robot_->getMutableMaterials();
+    auto& materials = robot_->getMutableMaterials();
 
     if (ImGui::Button("+ New Material")) {
         int idx = 0;
@@ -1776,12 +1776,12 @@ void App::drawMaterialEditor() {
     // Snapshot keys to iterate safely (commands may modify the map)
     std::vector<std::string> keys;
     keys.reserve(materials.size());
-    for (const auto &[k, _] : materials) keys.push_back(k);
+    for (const auto& [k, _] : materials) keys.push_back(k);
 
-    for (const auto &key : keys) {
+    for (const auto& key : keys) {
         auto it = materials.find(key);
         if (it == materials.end()) continue;
-        urdf::Material &mat = it->second;
+        urdf::Material& mat = it->second;
 
         ImGui::PushID(key.c_str());
 
@@ -1881,8 +1881,8 @@ void App::drawMaterialEditor() {
 
             // --- Used by
             std::vector<std::string> used_by;
-            robot_->forEveryLink([&](const urdf::LinkNodePtr &link) {
-                for (const auto &vis : link->link.visual) {
+            robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
+                for (const auto& vis : link->link.visual) {
                     if (vis.material_name && *vis.material_name == key) {
                         used_by.push_back(link->link.name);
                         break;
