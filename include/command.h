@@ -474,6 +474,23 @@ class RenameLinkCommand : public Command {
     std::string new_name_;
 };
 
+// Renames a joint and cascades the update to any <mimic> references.
+class RenameJointCommand : public Command {
+   public:
+    RenameJointCommand(urdf::RobotPtr& robot, urdf::JointNodePtr joint, const std::string& old_name,
+                       const std::string& new_name);
+    void execute() override;
+    void undo() override;
+
+   private:
+    void renameJoint(const std::string& from, const std::string& to);
+
+    urdf::RobotPtr& robot_;
+    urdf::JointNodePtr joint_;
+    std::string old_name_;
+    std::string new_name_;
+};
+
 // Renames a global material and updates visual references to it.
 class RenameMaterialCommand : public Command {
    public:

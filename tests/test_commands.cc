@@ -673,3 +673,22 @@ TEST_CASE("RenameMaterialCommand updates material key, visual references, and un
     REQUIRE(robot->getMaterials().count("old_mat") == 1);
     CHECK(*root->link.visual[0].material_name == "old_mat");
 }
+
+TEST_CASE("RenameJointCommand renames joint and cascades to mimic references on execute and undo") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+    joint_b->joint.mimic = urdf::Mimic{"joint_a", 1.5f, 0.2f};
+    joint_c->joint.mimic = urdf::Mimic{"other_joint", 1.0f, 0.0f};
+
+    RenameJointCommand cmd(robot, joint_a, "joint_a", "shoulder_joint");
+    cmd.execute();
+    CHECK(joint_a->joint.name == "shoulder_joint");
+    REQUIRE(joint_b->joint.mimic.has_value());
+    CHECK(joint_b->joint.mimic->joint == "shoulder_joint");
+    CHECK(joint_c->joint.mimic->joint == "other_joint");
+
+    cmd.undo();
+    CHECK(joint_a->joint.name == "joint_a");
+    CHECK(joint_b->joint.mimic->joint == "joint_a");
+    CHECK(joint_c->joint.mimic->joint == "other_joint");
+}

@@ -658,6 +658,24 @@ void RenameLinkCommand::execute() { renameLink(old_name_, new_name_); }
 
 void RenameLinkCommand::undo() { renameLink(new_name_, old_name_); }
 
+RenameJointCommand::RenameJointCommand(urdf::RobotPtr& robot, urdf::JointNodePtr joint,
+                                       const std::string& old_name, const std::string& new_name)
+    : robot_(robot), joint_(std::move(joint)), old_name_(old_name), new_name_(new_name) {}
+
+void RenameJointCommand::renameJoint(const std::string& from, const std::string& to) {
+    if (!joint_ || !robot_) return;
+    joint_->joint.name = to;
+    robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (j->joint.mimic && j->joint.mimic->joint == from) {
+            j->joint.mimic->joint = to;
+        }
+    });
+}
+
+void RenameJointCommand::execute() { renameJoint(old_name_, new_name_); }
+
+void RenameJointCommand::undo() { renameJoint(new_name_, old_name_); }
+
 RenameMaterialCommand::RenameMaterialCommand(urdf::RobotPtr& robot, const std::string& old_name,
                                              const std::string& new_name)
     : robot_(robot), old_name_(old_name), new_name_(new_name) {}

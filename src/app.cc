@@ -47,7 +47,9 @@ constexpr float kGridAxisColor = 0.5F;
 constexpr float kGridLineColor = 0.75F;
 
 // UI
-constexpr float kSidePanelWidth = 350.0F;
+constexpr float kMinSidePanelWidth = 220.0F;
+constexpr float kMinViewportWidth = 100.0F;
+constexpr float kSplitterWidth = 5.0F;
 constexpr float kRobotTableHeight = 300.0F;
 constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
@@ -243,6 +245,16 @@ void App::setup() {
     updateWindowTitle();
 }
 
+Rectangle App::getViewportRect() const {
+    const float max_panel =
+        std::max(kMinSidePanelWidth, static_cast<float>(GetScreenWidth()) - kMinViewportWidth);
+    const float panel_w = std::clamp(side_panel_width_, kMinSidePanelWidth, max_panel);
+    const float vp_w = std::max(1.0F, static_cast<float>(GetScreenWidth()) - panel_w);
+    const float vp_h =
+        std::max(1.0F, static_cast<float>(GetScreenHeight()) - static_cast<float>(menubar_height_));
+    return {panel_w, static_cast<float>(menubar_height_), vp_w, vp_h};
+}
+
 void App::update() {
     command_buffer_.execute();
     updateWindowTitle();
@@ -254,12 +266,11 @@ void App::update() {
 
     // Viewport hover & click-to-select
     if (viewport_hovered_ && gizmo_.state < RGIZMO_STATE_HOT && robot_) {
+        const Rectangle vp = getViewportRect();
         Vector2 mouse = GetMousePosition();
-        int vp_w = GetScreenWidth() - static_cast<int>(kSidePanelWidth);
-        int vp_h = GetScreenHeight() - menubar_height_;
-        Vector2 viewport_mouse = {mouse.x - kSidePanelWidth,
-                                  mouse.y - static_cast<float>(menubar_height_)};
-        Ray ray = GetScreenToWorldRayEx(viewport_mouse, camera_, vp_w, vp_h);
+        Vector2 viewport_mouse = {mouse.x - vp.x, mouse.y - vp.y};
+        Ray ray = GetScreenToWorldRayEx(viewport_mouse, camera_, static_cast<int>(vp.width),
+                                        static_cast<int>(vp.height));
 
         auto hit = robot_->getLink(ray, bShowCollisions_);
 
@@ -289,22 +300,18 @@ void App::update() {
 }
 
 void App::drawViewport() {
+    const Rectangle vp = getViewportRect();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::SetNextWindowPos(ImVec2(kSidePanelWidth, static_cast<float>(menubar_height_)),
-                            ImGuiCond_Always);
-    ImGui::SetNextWindowSize(
-        ImVec2(static_cast<float>(GetScreenWidth()) - kSidePanelWidth,
-               static_cast<float>(GetScreenHeight()) - static_cast<float>(menubar_height_)),
-        ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(vp.x, vp.y), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(vp.width, vp.height), ImGuiCond_Always);
 
     ImGui::Begin("##Viewport", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    int vp_w = GetScreenWidth() - static_cast<int>(kSidePanelWidth);
-    int vp_h = GetScreenHeight() - menubar_height_;
-    rlImGuiImageRect(&scene_texture_.texture, vp_w, vp_h,
+    rlImGuiImageRect(&scene_texture_.texture, static_cast<int>(vp.width),
+                     static_cast<int>(vp.height),
                      {0, 0, static_cast<float>(scene_texture_.texture.width),
                       -static_cast<float>(scene_texture_.texture.height)});
     viewport_hovered_ = ImGui::IsWindowHovered();
@@ -412,6 +419,26 @@ void App::drawMenu() {
         ImGui::PopTextWrapPos();
         ImGui::Separator();
         if (ImGui::Button("OK")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // About modal (triggered by Help -> About)
+    if (pending_about_) {
+        ImGui::OpenPopup("About URDF Editor");
+        pending_about_ = false;
+    }
+    if (ImGui::BeginPopupModal("About URDF Editor", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("URDF Editor");
+        ImGui::TextDisabled("Platform-agnostic WYSIWYG editor for ROS URDF robot descriptions.");
+        ImGui::Separator();
+        ImGui::Text("Built with: raylib, Dear ImGui, raygizmo, pugixml, Assimp, NFD.");
+        ImGui::Spacing();
+        ImGui::Text(
+            "Camera: MMB or two-finger scroll to orbit, Shift to pan, Ctrl+scroll to zoom.");
+        ImGui::Separator();
+        if (ImGui::Button("Close")) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -747,10 +774,9 @@ void App::recreateSceneTexture(int width, int height) {
 
 void App::draw() {
     // Compute viewport rect (right of side panel, below menu bar)
-    int vp_w = GetScreenWidth() - static_cast<int>(kSidePanelWidth);
-    int vp_h = GetScreenHeight() - menubar_height_;
-    if (vp_w < 1) vp_w = 1;
-    if (vp_h < 1) vp_h = 1;
+    const Rectangle viewport = getViewportRect();
+    const int vp_w = static_cast<int>(viewport.width);
+    const int vp_h = static_cast<int>(viewport.height);
 
     // Render at 2x resolution when supersampling is enabled
     int scale = bSupersampling_ ? kSupersamplingScale : 1;
@@ -761,10 +787,6 @@ void App::draw() {
     if (tex_w != scene_texture_.texture.width || tex_h != scene_texture_.texture.height) {
         recreateSceneTexture(tex_w, tex_h);
     }
-
-    // Viewport in window coordinates (for gizmo mouse mapping)
-    Rectangle viewport = {kSidePanelWidth, static_cast<float>(menubar_height_),
-                          static_cast<float>(vp_w), static_cast<float>(vp_h)};
 
     // 1. Render 3D scene into texture
     BeginTextureMode(scene_texture_);
@@ -793,6 +815,8 @@ void App::clearSelection() {
     selected_link_origin_ = nullptr;
     gizmo_drag_origin_ = nullptr;
     gizmo_drag_resolver_ = nullptr;
+    rename_error_.clear();
+    material_rename_error_.clear();
     snapshot_gizmo_origin_.reset();
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
     gizmo_.state = RGIZMO_STATE_COLD;
@@ -944,6 +968,7 @@ void App::updateWindowTitle() {
 void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Z)) {
         command_buffer_.undo();
@@ -970,6 +995,12 @@ void App::handleShortcuts() {
         if (link_node) {
             command_buffer_.add(
                 std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
+        }
+    }
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_D)) {
+        auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
+        if (link_node && !link_node->parent.expired()) {
+            command_buffer_.add(std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
         }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
@@ -1035,7 +1066,8 @@ void App::drawToolbar() {
                     std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
             }
             bool can_duplicate = link_node && !link_node->parent.expired();
-            if (ImGui::MenuItem("Duplicate", nullptr, false, can_duplicate)) {
+            if (ImGui::MenuItem("Duplicate", fmt::format("{}+D", kModName).c_str(), false,
+                                can_duplicate)) {
                 command_buffer_.add(
                     std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
             }
@@ -1063,7 +1095,9 @@ void App::drawToolbar() {
         }
 
         if (ImGui::BeginMenu("Help")) {
-            ImGui::MenuItem("About");
+            if (ImGui::MenuItem("About")) {
+                pending_about_ = true;
+            }
             ImGui::EndMenu();
         }
     }
@@ -1146,9 +1180,6 @@ void App::drawRobotTree() {
                 if (not link) return;
                 if (filtering && visible.find(link.get()) == visible.end()) return;
 
-                // Unique ID for drag and drop
-                void* node_id = static_cast<void*>(link.get());
-
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
 
@@ -1159,7 +1190,8 @@ void App::drawRobotTree() {
                     ImGui::SetNextItemOpen(true);
                 }
 
-                bool open = ImGui::TreeNodeEx(link->link.name.c_str(), link_flags);
+                bool open =
+                    ImGui::TreeNodeEx(link.get(), link_flags, "%s", link->link.name.c_str());
 
                 if (ImGui::IsItemHovered()) {
                     hovered_node_ = link;
@@ -1168,13 +1200,7 @@ void App::drawRobotTree() {
                 if (ImGui::IsItemClicked() and selected_node_ != link) {
                     selected_node_ = link;
                     selected_link_origin_ = nullptr;
-                }
-
-                // Drag source for link node
-                if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
-                    ImGui::SetDragDropPayload("LINK_NODE", &node_id, sizeof(void*));
-                    ImGui::Text("Moving %s", link->link.name.c_str());
-                    ImGui::EndDragDropSource();
+                    rename_error_.clear();
                 }
 
                 // Drop target for joint node
@@ -1216,7 +1242,8 @@ void App::drawRobotTree() {
                             ImGui::SetNextItemOpen(true);
                         }
 
-                        bool open = ImGui::TreeNodeEx(joint->joint.name.c_str(), joint_flags);
+                        bool open = ImGui::TreeNodeEx(joint.get(), joint_flags, "%s",
+                                                      joint->joint.name.c_str());
 
                         if (ImGui::IsItemHovered()) {
                             hovered_node_ = nullptr;
@@ -1225,6 +1252,7 @@ void App::drawRobotTree() {
                         if (ImGui::IsItemClicked()) {
                             selected_node_ = joint;
                             selected_link_origin_ = nullptr;
+                            rename_error_.clear();
                         }
 
                         // Drag source for joint node
@@ -1233,17 +1261,6 @@ void App::drawRobotTree() {
                             ImGui::SetDragDropPayload("JOINT_NODE", &joint_ptr, sizeof(joint_ptr));
                             ImGui::Text("Moving %s", joint->joint.name.c_str());
                             ImGui::EndDragDropSource();
-                        }
-
-                        // Drop target for link node
-                        if (ImGui::BeginDragDropTarget()) {
-                            if (const ImGuiPayload* payload =
-                                    ImGui::AcceptDragDropPayload("LINK_NODE")) {
-                                // void* dropped_link_node_id =
-                                // *static_cast<void**>(payload->Data); Handle the drop for
-                                // a link node (update parent/child relationships)
-                            }
-                            ImGui::EndDragDropTarget();
                         }
 
                         ImGui::TableNextColumn();
@@ -1268,10 +1285,12 @@ void App::drawRobotTree() {
 }
 
 void App::drawSideMenu() {
-    ImGui::SetNextWindowPos(ImVec2(0, ImGui::GetFrameHeight()), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(
-        ImVec2(kSidePanelWidth, static_cast<float>(GetScreenHeight()) - ImGui::GetFrameHeight()),
-        ImGuiCond_Always);
+    const Rectangle vp = getViewportRect();
+    const float panel_w = vp.x;
+    const float panel_h = vp.height;
+
+    ImGui::SetNextWindowPos(ImVec2(0, static_cast<float>(menubar_height_)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panel_w, panel_h), ImGuiCond_Always);
 
     ImGui::Begin("Robot Tree", nullptr,
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar);
@@ -1292,6 +1311,27 @@ void App::drawSideMenu() {
     drawMaterialEditor();
 
     ImGui::End();
+
+    // Draggable vertical splitter along the right edge of the side panel.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+    ImGui::SetNextWindowPos(ImVec2(panel_w - kSplitterWidth * 0.5F, vp.y), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(kSplitterWidth, panel_h), ImGuiCond_Always);
+    ImGui::Begin("##SidePanelSplitterWin", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+    ImGui::InvisibleButton("##SidePanelSplitter", ImVec2(kSplitterWidth, panel_h));
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    }
+    if (ImGui::IsItemActive()) {
+        const float max_panel =
+            std::max(kMinSidePanelWidth, static_cast<float>(GetScreenWidth()) - kMinViewportWidth);
+        side_panel_width_ = std::clamp(side_panel_width_ + ImGui::GetIO().MouseDelta.x,
+                                       kMinSidePanelWidth, max_panel);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
 }
 
 void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
@@ -1335,6 +1375,16 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
             inputFloatUndoable("iyz", inertial->inertia.iyz);
             ImGui::TreePop();
         }
+        if (ImGui::Button("Delete inertial")) {
+            auto old_inertial = inertial;
+            auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
+                return &link_node->link.inertial;
+            };
+            auto post = [this]() { selected_link_origin_ = nullptr; };
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
+                    resolver, old_inertial, std::nullopt, post));
+        }
     } else {
         selected_link_origin_ = nullptr;
         if (ImGui::Button("Create inertial component")) {
@@ -1375,16 +1425,26 @@ void App::drawNodeProperties() {
         if (ImGui::InputText("Name##link", link_name_buf, sizeof(link_name_buf),
                              ImGuiInputTextFlags_EnterReturnsTrue)) {
             std::string new_name(link_name_buf);
-            if (!new_name.empty() && new_name != link_node->link.name) {
+            if (new_name.empty()) {
+                rename_error_ = "Link name cannot be empty.";
+            } else if (new_name != link_node->link.name) {
                 bool duplicate = false;
                 robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
                     if (l != link_node && l->link.name == new_name) duplicate = true;
                 });
-                if (!duplicate) {
+                if (duplicate) {
+                    rename_error_ = fmt::format("Link '{}' already exists.", new_name);
+                } else {
+                    rename_error_.clear();
                     command_buffer_.add(std::make_shared<RenameLinkCommand>(
                         robot_, link_node, link_node->link.name, new_name));
                 }
+            } else {
+                rename_error_.clear();
             }
+        }
+        if (!rename_error_.empty()) {
+            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", rename_error_.c_str());
         }
 
         if (ImGui::BeginTabBar("PropertiesBar",
@@ -1480,13 +1540,39 @@ void App::drawNodeProperties() {
             }
         }
     } else if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-        inputTextUndoable("Name##joint", joint_node->joint.name);
+        static char joint_name_buf[256];
+        strncpy(joint_name_buf, joint_node->joint.name.c_str(), sizeof(joint_name_buf) - 1);
+        joint_name_buf[sizeof(joint_name_buf) - 1] = '\0';
+        if (ImGui::InputText("Name##joint", joint_name_buf, sizeof(joint_name_buf),
+                             ImGuiInputTextFlags_EnterReturnsTrue)) {
+            std::string new_name(joint_name_buf);
+            if (new_name.empty()) {
+                rename_error_ = "Joint name cannot be empty.";
+            } else if (new_name != joint_node->joint.name) {
+                bool duplicate = false;
+                robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                    if (j != joint_node && j->joint.name == new_name) duplicate = true;
+                });
+                if (duplicate) {
+                    rename_error_ = fmt::format("Joint '{}' already exists.", new_name);
+                } else {
+                    rename_error_.clear();
+                    command_buffer_.add(std::make_shared<RenameJointCommand>(
+                        robot_, joint_node, joint_node->joint.name, new_name));
+                }
+            } else {
+                rename_error_.clear();
+            }
+        }
+        if (!rename_error_.empty()) {
+            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", rename_error_.c_str());
+        }
 
         static const char* joint_types[] = {"revolute", "continuous", "prismatic",
                                             "fixed",    "floating",   "planar"};
         int choice = joint_node->joint.type;
         urdf::Joint::Type old_type = joint_node->joint.type;
-        if (ImGui::Combo("dropdown", &choice, joint_types, IM_ARRAYSIZE(joint_types),
+        if (ImGui::Combo("Type", &choice, joint_types, IM_ARRAYSIZE(joint_types),
                          urdf::Joint::kNumJointTypes)) {
             joint_node->joint.type = static_cast<urdf::Joint::Type>(choice);
             command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Joint::Type>>(
@@ -1570,6 +1656,11 @@ void App::menuName(std::optional<std::string>& name,
             return (opt && opt->has_value()) ? &(**opt) : nullptr;
         };
         inputTextUndoableWithResolver("Name", *name, str_resolver);
+        if (ImGui::Button("Delete name")) {
+            auto old_name = name;
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
+                resolver, old_name, std::nullopt));
+        }
     } else {
         if (ImGui::Button("Create name")) {
             command_buffer_.add(std::make_shared<CreateNameCommand>(resolver));
@@ -1585,6 +1676,16 @@ void App::menuOrigin(std::optional<urdf::Origin>& origin,
             return (opt && opt->has_value()) ? &(**opt) : nullptr;
         };
         originGui(*origin, origin_resolver);
+        if (ImGui::Button("Delete origin")) {
+            auto old_origin = origin;
+            auto post = [this]() {
+                selected_link_origin_ = nullptr;
+                if (robot_) robot_->forwardKinematics();
+            };
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                    resolver, old_origin, std::nullopt, post));
+        }
     } else {
         if (ImGui::Button("Create origin")) {
             command_buffer_.add(
@@ -1778,7 +1879,6 @@ void App::menuGeometry(const ModelTarget& target) {
     if (!geom_ptr || !model_ptr) return;
 
     urdf::Geometry& geometry = *geom_ptr;
-    Model& model = *model_ptr;
 
     if (ImGui::TreeNode("Geometry")) {
         if (urdf::GeometryTypePtr& type = geometry.type) {
@@ -1795,7 +1895,7 @@ void App::menuGeometry(const ModelTarget& target) {
                 choice = 3;
             }
 
-            if (ImGui::Combo("dropdown", &choice, geom_types, IM_ARRAYSIZE(geom_types), 4)) {
+            if (ImGui::Combo("Shape", &choice, geom_types, IM_ARRAYSIZE(geom_types), 4)) {
                 switch (choice) {
                     case 0:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
@@ -1944,17 +2044,8 @@ void App::menuGeometry(const ModelTarget& target) {
             }
         } else {
             if (ImGui::Button("Create geometry")) {
-                geometry.type = std::make_shared<urdf::Box>();
-                model = geometry.type->generateGeometry();
-                if (target.is_visual && robot_) {
-                    if (model.materialCount > 0 && model.materials != nullptr) {
-                        model.materials[0].shader = shader_;
-                    }
-                    robot_->updateMaterial(target.link);
-                }
-                if (robot_) {
-                    robot_->forwardKinematics();
-                }
+                command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
+                    nullptr, std::make_shared<urdf::Box>(), target, robot_, shader_));
             }
         }
         ImGui::TreePop();
@@ -2065,14 +2156,14 @@ std::function<void()> App::materialUpdateAction(const std::string& material_name
 void App::drawValidationPanel() {
     if (!bShowValidation_ || !robot_) return;
 
-    validation_results_ = robot_->validate();
+    const auto panel_results = robot_->validate();
 
     ImGui::SetNextWindowSize(ImVec2(400, 200), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Validation", &bShowValidation_)) {
-        if (validation_results_.empty()) {
+        if (panel_results.empty()) {
             ImGui::TextColored(ImVec4(0.2f, 1.0f, 0.2f, 1.0f), "No issues found.");
         } else {
-            for (const auto& msg : validation_results_) {
+            for (const auto& msg : panel_results) {
                 drawValidationMessage(msg);
             }
         }
@@ -2098,8 +2189,16 @@ void App::drawMaterialEditor() {
         mat.rgba = Vector4{0.5f, 0.5f, 0.5f, 1.0f};
         command_buffer_.add(std::make_shared<AddMaterialCommand>(robot_, mat));
     }
+    if (!material_rename_error_.empty()) {
+        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", material_rename_error_.c_str());
+    }
 
     ImGui::Separator();
+
+    if (!ImGui::BeginChild("MaterialsList", ImVec2(0, 0), false)) {
+        ImGui::EndChild();
+        return;
+    }
 
     // Snapshot keys to iterate safely (commands may modify the map)
     std::vector<std::string> keys;
@@ -2119,7 +2218,11 @@ void App::drawMaterialEditor() {
         ImGui::SameLine();
         ImGui::Text("%s", key.c_str());
 
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 40);
+        const float del_w =
+            ImGui::CalcTextSize("Delete").x + ImGui::GetStyle().FramePadding.x * 2.0F;
+        const float target_x =
+            std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - del_w);
+        ImGui::SameLine(target_x);
         if (ImGui::SmallButton("Delete")) {
             want_delete = true;
         }
@@ -2132,9 +2235,19 @@ void App::drawMaterialEditor() {
             if (ImGui::InputText("Name", name_buf, sizeof(name_buf),
                                  ImGuiInputTextFlags_EnterReturnsTrue)) {
                 std::string new_name(name_buf);
-                if (!new_name.empty() && new_name != mat.name && materials.count(new_name) == 0) {
-                    command_buffer_.add(
-                        std::make_shared<RenameMaterialCommand>(robot_, mat.name, new_name));
+                if (new_name.empty()) {
+                    material_rename_error_ = "Material name cannot be empty.";
+                } else if (new_name != mat.name) {
+                    if (materials.count(new_name) > 0) {
+                        material_rename_error_ =
+                            fmt::format("Material '{}' already exists.", new_name);
+                    } else {
+                        material_rename_error_.clear();
+                        command_buffer_.add(
+                            std::make_shared<RenameMaterialCommand>(robot_, mat.name, new_name));
+                    }
+                } else {
+                    material_rename_error_.clear();
                 }
             }
 
@@ -2254,6 +2367,7 @@ void App::drawMaterialEditor() {
 
         ImGui::PopID();
     }
+    ImGui::EndChild();
 }
 
 void App::cleanup() {

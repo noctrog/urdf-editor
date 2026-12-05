@@ -92,6 +92,8 @@ class App {
     void updateWindowTitle();
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
+    // Computes the clamped viewport rectangle to the right of the sidebar and below the menu bar.
+    Rectangle getViewportRect() const;
     // Clears selection, hover, origin, gizmo, and active widget snapshot state.
     void clearSelection();
     // Returns a container-safe resolver for the currently selected origin, if any.
@@ -142,6 +144,10 @@ class App {
     bool bShowValidation_{false};
     bool bWindowShouldClose_;
     int menubar_height_{0};
+    float side_panel_width_{350.0F};
+    bool pending_about_{false};
+    std::string rename_error_;
+    std::string material_rename_error_;
 
     char tree_filter_[128] = {};
 
