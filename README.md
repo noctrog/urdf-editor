@@ -15,7 +15,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Edit joint properties: type, axis, dynamics, limits
 - Edit link properties: inertial (mass, inertia tensor), visual, collision
 - Multiple collision geometries per link
-- Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`)
+- Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`)
 - Full undo/redo for all operations
 - Save to URDF
 
@@ -56,23 +56,28 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 
 ## Camera Controls
 
-| Input                        | Action          |
-|------------------------------|-----------------|
-| Middle mouse button + drag   | Orbit           |
-| Shift + middle mouse + drag  | Pan             |
-| Scroll wheel                 | Zoom            |
+| Input                                          | Action          |
+|------------------------------------------------|-----------------|
+| Middle mouse drag / two-finger scroll          | Orbit           |
+| Shift + middle mouse drag / Shift + scroll     | Pan             |
+| Ctrl + scroll                                  | Zoom            |
+| F                                              | Focus selected  |
+| Home                                           | Reset camera    |
 
 ## Keyboard Shortcuts
 
-| Shortcut             | Action              |
-|----------------------|----------------------|
-| Ctrl/Cmd + O         | Open URDF file       |
-| Ctrl/Cmd + S         | Save URDF file       |
-| Ctrl/Cmd + N         | New robot            |
-| Ctrl/Cmd + J         | Create joint (when a link is selected) |
-| Ctrl/Cmd + Z         | Undo                 |
-| Ctrl/Cmd + Y         | Redo                 |
-| Ctrl/Cmd + Shift + Z | Redo                 |
+| Shortcut             | Action                                |
+|----------------------|---------------------------------------|
+| Ctrl/Cmd + N         | New robot                             |
+| Ctrl/Cmd + O         | Open URDF file                        |
+| Ctrl/Cmd + S         | Save URDF file                        |
+| Ctrl/Cmd + Shift + S | Save URDF file as...                  |
+| Ctrl/Cmd + J         | Create joint (when a link is selected)|
+| Ctrl/Cmd + D         | Duplicate selected link subtree       |
+| Delete / Backspace   | Delete selected joint or link         |
+| Ctrl/Cmd + Z         | Undo                                  |
+| Ctrl/Cmd + Y         | Redo                                  |
+| Ctrl/Cmd + Shift + Z | Redo                                  |
 
 # Mesh Path Resolution
 

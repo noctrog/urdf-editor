@@ -74,6 +74,10 @@ class App {
     //   A post-edit callback suitable for an undoable property widget.
     std::function<void()> materialUpdateAction(const std::string& material_name);
 
+    // Resets the camera to its default isometric position and target.
+    void resetCamera();
+    // Centers the camera target on the currently selected link or joint.
+    void focusSelected();
     // Handles application-wide keyboard shortcuts.
     void handleShortcuts();
     // Creates a new empty robot document with a clean undo history.
@@ -154,6 +158,7 @@ class App {
     urdf::TreeNodePtr hovered_node_;
     urdf::TreeNodePtr selected_node_;
     urdf::OriginRawPtr selected_link_origin_;
+    std::function<std::optional<urdf::Origin>*()> selected_optional_origin_resolver_;
 
     // Encodes a requested properties tab: -1 is none, 0..N-1 are visuals,
     // and subsequent values are collision indices offset by the visual count.
@@ -187,7 +192,10 @@ class App {
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
     urdf::Origin* gizmo_drag_origin_ = nullptr;
     std::function<urdf::Origin*()> gizmo_drag_resolver_;
+    std::function<std::optional<urdf::Origin>*()> gizmo_drag_opt_resolver_;
     std::optional<urdf::Origin> snapshot_gizmo_origin_;
+    std::optional<urdf::Origin> snapshot_gizmo_opt_origin_;
+    bool gizmo_drag_active_ = false;
 
     // Captures an ImGui widget's value on activation; only one widget is active at a time.
     std::optional<float> snapshot_float_;

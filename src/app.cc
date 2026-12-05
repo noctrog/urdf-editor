@@ -45,6 +45,7 @@ constexpr int kGridSlices = 10;
 constexpr float kGridSpacing = 1.0F;
 constexpr float kGridAxisColor = 0.5F;
 constexpr float kGridLineColor = 0.75F;
+constexpr float kWorldAxesLength = 0.5F;
 
 // UI
 constexpr float kMinSidePanelWidth = 220.0F;
@@ -113,6 +114,12 @@ void drawGridZUp(int slices, float spacing) {
     rlEnd();
 }
 
+static void drawWorldAxes(float length) {
+    DrawLine3D(Vector3Zero(), {length, 0.0F, 0.0F}, RED);
+    DrawLine3D(Vector3Zero(), {0.0F, length, 0.0F}, GREEN);
+    DrawLine3D(Vector3Zero(), {0.0F, 0.0F, length}, BLUE);
+}
+
 // Pan the camera right and up by the given amounts, keeping the target in sync.
 static void cameraPan(Camera3D* camera, float dx, float dy) {
     CameraMoveRight(camera, dx, true);
@@ -147,28 +154,33 @@ static Vector3 getModelBoundingBoxCenter(const Model& model) {
 
 static void updateCamera(Camera3D* camera) {
     bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
-    bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT);
+    bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
 
     // MMB controls (mouse users)
     if (is_mmb_down) {
         Vector2 mouse_delta = GetMouseDelta();
-        if (is_shift_down) {
-            cameraPan(camera, -kCameraMoveSpeed * mouse_delta.x, -kCameraMoveSpeed * mouse_delta.y);
-        } else {
-            cameraOrbit(camera, -kCameraRotSpeed * mouse_delta.x, -kCameraRotSpeed * mouse_delta.y);
+        if (mouse_delta.x != 0.0F || mouse_delta.y != 0.0F) {
+            if (is_shift_down) {
+                cameraPan(camera, -kCameraMoveSpeed * mouse_delta.x,
+                          -kCameraMoveSpeed * mouse_delta.y);
+            } else {
+                cameraOrbit(camera, -kCameraRotSpeed * mouse_delta.x,
+                            -kCameraRotSpeed * mouse_delta.y);
+            }
         }
     }
 
     // Scroll-based controls (trackpad + mouse wheel)
     Vector2 wheel = Vector2Scale(GetMouseWheelMoveV(), 3.0F);
-    bool is_ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-
-    if (is_ctrl_down) {
-        CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
-    } else if (is_shift_down) {
-        cameraPan(camera, -wheel.x * kCameraMoveSpeed, wheel.y * kCameraMoveSpeed);
-    } else {
-        cameraOrbit(camera, -wheel.x * kCameraRotSpeed, -wheel.y * kCameraRotSpeed);
+    if (wheel.x != 0.0F || wheel.y != 0.0F) {
+        bool is_ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+        if (is_ctrl_down) {
+            CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
+        } else if (is_shift_down) {
+            cameraPan(camera, -wheel.x * kCameraMoveSpeed, wheel.y * kCameraMoveSpeed);
+        } else {
+            cameraOrbit(camera, -wheel.x * kCameraRotSpeed, -wheel.y * kCameraRotSpeed);
+        }
     }
 }
 
@@ -280,18 +292,34 @@ void App::update() {
             if (!hit) {
                 selected_node_ = nullptr;
                 selected_link_origin_ = nullptr;
+                selected_optional_origin_resolver_ = nullptr;
                 pending_tab_ = -1;
             } else if (hit->type == urdf::HitResult::kVisual) {
                 selected_node_ = hit->link;
                 pending_tab_ = hit->index;
-                auto& origin = hit->link->link.visual[hit->index].origin;
+                auto link_node = hit->link;
+                const size_t idx = static_cast<size_t>(hit->index);
+                auto& origin = link_node->link.visual[idx].origin;
                 selected_link_origin_ = origin ? &*origin : nullptr;
+                selected_optional_origin_resolver_ = [link_node,
+                                                      idx]() -> std::optional<urdf::Origin>* {
+                    return idx < link_node->link.visual.size() ? &link_node->link.visual[idx].origin
+                                                               : nullptr;
+                };
             } else {
                 selected_node_ = hit->link;
                 int num_visuals = static_cast<int>(hit->link->link.visual.size());
                 pending_tab_ = num_visuals + hit->index;
-                auto& origin = hit->link->link.collision[hit->index].origin;
+                auto link_node = hit->link;
+                const size_t idx = static_cast<size_t>(hit->index);
+                auto& origin = link_node->link.collision[idx].origin;
                 selected_link_origin_ = origin ? &*origin : nullptr;
+                selected_optional_origin_resolver_ = [link_node,
+                                                      idx]() -> std::optional<urdf::Origin>* {
+                    return idx < link_node->link.collision.size()
+                               ? &link_node->link.collision[idx].origin
+                               : nullptr;
+                };
             }
         }
     }
@@ -545,6 +573,39 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
 
             DrawLine3D(origin, line_end, YELLOW);
             DrawCylinderEx(line_end, tip_end, kAxisTipRadius, 0.0F, 8, YELLOW);
+
+            // For revolute joints with finite limits, draw an angular limit arc and current q tick.
+            if (joint->joint.type == urdf::Joint::kRevolute && joint->joint.limit &&
+                joint->joint.limit->upper > joint->joint.limit->lower) {
+                const float lower = joint->joint.limit->lower;
+                const float upper = joint->joint.limit->upper;
+                const float span = std::min(upper - lower, 2.0F * PI);
+                const float arc_r = kAxisLength * 0.6F;
+
+                Vector3 ref = (std::fabs(Vector3DotProduct(world_axis, {1.0F, 0.0F, 0.0F})) < 0.9F)
+                                  ? Vector3{1.0F, 0.0F, 0.0F}
+                                  : Vector3{0.0F, 1.0F, 0.0F};
+                Vector3 u = Vector3Normalize(Vector3CrossProduct(world_axis, ref));
+                Vector3 v = Vector3CrossProduct(world_axis, u);
+
+                auto arcPoint = [&](float angle) -> Vector3 {
+                    return Vector3Add(origin, Vector3Add(Vector3Scale(u, std::cos(angle) * arc_r),
+                                                         Vector3Scale(v, std::sin(angle) * arc_r)));
+                };
+
+                constexpr int kArcSegments = 24;
+                Vector3 prev = arcPoint(lower);
+                DrawLine3D(origin, prev, ORANGE);
+                for (int s = 1; s <= kArcSegments; ++s) {
+                    float a =
+                        lower + span * (static_cast<float>(s) / static_cast<float>(kArcSegments));
+                    Vector3 cur = arcPoint(a);
+                    DrawLine3D(prev, cur, ORANGE);
+                    prev = cur;
+                }
+                DrawLine3D(origin, prev, ORANGE);
+                DrawLine3D(origin, arcPoint(joint->q), LIME);
+            }
             break;
         }
         case urdf::Joint::kPrismatic: {
@@ -586,15 +647,24 @@ void App::drawScene(Rectangle viewport) {
         gizmo_.state = RGIZMO_STATE_COLD;
     }
 
-    // TODO(ramon): links can't be selected. Select instead visual, collision,
-    // inertial and modify it's origin, if it exists. const auto selected_link =
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
+    std::optional<urdf::Origin>* link_opt_origin =
+        (selected_link && selected_optional_origin_resolver_) ? selected_optional_origin_resolver_()
+                                                              : nullptr;
+    const bool has_link_gizmo =
+        selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr);
+
     std::optional<urdf::Origin> pre_gizmo_origin;
-    if (allow_gizmo_update and selected_link and selected_link_origin_) {
-        pre_gizmo_origin = *selected_link_origin_;
+    bool pre_gizmo_had_origin = false;
+    if (allow_gizmo_update && has_link_gizmo) {
+        pre_gizmo_had_origin =
+            link_opt_origin ? link_opt_origin->has_value() : (selected_link_origin_ != nullptr);
+        pre_gizmo_origin =
+            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
+
         // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
         const Matrix& w_t_l = selected_link->w_T_l;
-        Matrix l_t_o = selected_link_origin_->toMatrix();
+        Matrix l_t_o = pre_gizmo_origin->toMatrix();
         Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
 
         const Vector3 position{urdf::PosFromMatrix(w_t_o)};
@@ -604,11 +674,13 @@ void App::drawScene(Rectangle viewport) {
             w_t_o = MatrixMultiply(w_t_o, rgizmo_get_transform(gizmo_, position));
             l_t_o = MatrixMultiply(w_t_o, MatrixInvert(w_t_l));
 
-            // Save new origin
-            selected_link_origin_->xyz.x = l_t_o.m12;
-            selected_link_origin_->xyz.y = l_t_o.m13;
-            selected_link_origin_->xyz.z = l_t_o.m14;
-            selected_link_origin_->rpy = urdf::MatrixToXYZ(l_t_o);
+            urdf::Origin updated({l_t_o.m12, l_t_o.m13, l_t_o.m14}, urdf::MatrixToXYZ(l_t_o));
+            if (link_opt_origin) {
+                *link_opt_origin = updated;
+                selected_link_origin_ = &**link_opt_origin;
+            } else {
+                *selected_link_origin_ = updated;
+            }
 
             // Update the robot
             robot_->forwardKinematics();
@@ -619,14 +691,14 @@ void App::drawScene(Rectangle viewport) {
     }
 
     const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
-    if (allow_gizmo_update and selected_joint and selected_joint->joint.origin) {
+    if (allow_gizmo_update && selected_joint) {
         if (auto parent_link = selected_joint->parent.lock()) {
-            urdf::Origin& joint_origin = *selected_joint->joint.origin;
-            pre_gizmo_origin = joint_origin;
+            pre_gizmo_had_origin = selected_joint->joint.origin.has_value();
+            pre_gizmo_origin = selected_joint->joint.origin.value_or(urdf::Origin{});
 
             // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
             const Matrix& w_t_p = parent_link->w_T_l;
-            Matrix p_t_j = joint_origin.toMatrix();
+            Matrix p_t_j = pre_gizmo_origin->toMatrix();
             Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
             const Vector3 position{urdf::PosFromMatrix(w_t_j)};
@@ -636,11 +708,9 @@ void App::drawScene(Rectangle viewport) {
                 w_t_j = MatrixMultiply(w_t_j, rgizmo_get_transform(gizmo_, position));
                 p_t_j = MatrixMultiply(w_t_j, MatrixInvert(w_t_p));
 
-                // Save new origin {xyz, rpy}
-                joint_origin.xyz.x = p_t_j.m12;
-                joint_origin.xyz.y = p_t_j.m13;
-                joint_origin.xyz.z = p_t_j.m14;
-                joint_origin.rpy = urdf::MatrixToXYZ(p_t_j);
+                // Lazily create joint <origin> if it was previously omitted.
+                selected_joint->joint.origin =
+                    urdf::Origin({p_t_j.m12, p_t_j.m13, p_t_j.m14}, urdf::MatrixToXYZ(p_t_j));
 
                 // Update the robot
                 robot_->forwardKinematics();
@@ -656,36 +726,72 @@ void App::drawScene(Rectangle viewport) {
 
     if (!was_active && is_active) {
         // Drag just started — snapshot the pre-update origin and a container-safe resolver
-        if (selected_link && selected_link_origin_) {
-            gizmo_drag_origin_ = selected_link_origin_;
-            gizmo_drag_resolver_ = originResolverForSelection();
-            snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_link_origin_);
-        } else if (selected_joint && selected_joint->joint.origin) {
-            gizmo_drag_origin_ = &(*selected_joint->joint.origin);
-            gizmo_drag_resolver_ = originResolverForSelection();
-            snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_joint->joint.origin);
+        if (has_link_gizmo) {
+            if (link_opt_origin) {
+                gizmo_drag_opt_resolver_ = selected_optional_origin_resolver_;
+                gizmo_drag_resolver_ = nullptr;
+                snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+                gizmo_drag_active_ = true;
+            } else if (selected_link_origin_) {
+                gizmo_drag_origin_ = selected_link_origin_;
+                gizmo_drag_resolver_ = originResolverForSelection();
+                gizmo_drag_opt_resolver_ = nullptr;
+                snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_link_origin_);
+                gizmo_drag_active_ = true;
+            }
+        } else if (selected_joint) {
+            auto joint = selected_joint;
+            gizmo_drag_opt_resolver_ = [joint]() -> std::optional<urdf::Origin>* {
+                return &joint->joint.origin;
+            };
+            gizmo_drag_resolver_ = nullptr;
+            snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+            gizmo_drag_active_ = true;
         }
     }
 
-    if (was_active && !is_active && gizmo_drag_origin_ && snapshot_gizmo_origin_) {
+    if (was_active && !is_active && gizmo_drag_active_) {
         // Drag just ended — create undo command
         auto fk = [this]() {
             if (robot_) robot_->forwardKinematics();
         };
-        if (gizmo_drag_resolver_) {
-            command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-                gizmo_drag_resolver_, *snapshot_gizmo_origin_, *gizmo_drag_origin_, fk));
+        if (gizmo_drag_opt_resolver_) {
+            if (auto* cur_opt = gizmo_drag_opt_resolver_(); cur_opt && cur_opt->has_value()) {
+                auto opt_resolver = gizmo_drag_opt_resolver_;
+                auto post = [this, opt_resolver]() {
+                    if (auto* cur = opt_resolver ? opt_resolver() : nullptr) {
+                        if (std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+                            selected_link_origin_ = cur->has_value() ? &**cur : nullptr;
+                        }
+                    }
+                    if (robot_) robot_->forwardKinematics();
+                };
+                command_buffer_.add(
+                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                        opt_resolver, snapshot_gizmo_opt_origin_, *cur_opt, post));
+            }
+        } else if (gizmo_drag_resolver_ && snapshot_gizmo_origin_) {
+            if (auto* cur = gizmo_drag_resolver_()) {
+                command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                    gizmo_drag_resolver_, *snapshot_gizmo_origin_, *cur, fk));
+            }
         }
         gizmo_drag_origin_ = nullptr;
         gizmo_drag_resolver_ = nullptr;
+        gizmo_drag_opt_resolver_ = nullptr;
         snapshot_gizmo_origin_.reset();
+        snapshot_gizmo_opt_origin_.reset();
+        gizmo_drag_active_ = false;
     }
 
     prev_gizmo_state_ = gizmo_.state;
 
     BeginMode3D(camera_);
 
-    if (bShowGrid_) drawGridZUp(kGridSlices, kGridSpacing);
+    if (bShowGrid_) {
+        drawGridZUp(kGridSlices, kGridSpacing);
+        drawWorldAxes(kWorldAxesLength);
+    }
 
     if (robot_) {
         const auto hovered_node = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
@@ -700,19 +806,23 @@ void App::drawScene(Rectangle viewport) {
         drawJointAxis(selected_joint);
     }
 
-    if (selected_link and selected_link_origin_) {
+    if (has_link_gizmo) {
         const Matrix& w_t_l = selected_link->w_T_l;
-        Matrix l_t_o = selected_link_origin_->toMatrix();
+        const urdf::Origin cur_origin =
+            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
+        Matrix l_t_o = cur_origin.toMatrix();
         Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
 
         const Vector3 position{urdf::PosFromMatrix(w_t_o)};
         rgizmo_draw(gizmo_, camera_, position, viewport);
     }
 
-    if (selected_joint and selected_joint->joint.origin) {
+    if (selected_joint) {
         if (auto parent_link = selected_joint->parent.lock()) {
             const Matrix& w_t_p = parent_link->w_T_l;
-            const Matrix p_t_j = selected_joint->joint.origin->toMatrix();
+            const Matrix p_t_j = selected_joint->joint.origin
+                                     ? selected_joint->joint.origin->toMatrix()
+                                     : MatrixIdentity();
             const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
             const Vector3 position{urdf::PosFromMatrix(w_t_j)};
@@ -813,8 +923,13 @@ void App::clearSelection() {
     selected_node_.reset();
     hovered_node_.reset();
     selected_link_origin_ = nullptr;
+    selected_optional_origin_resolver_ = nullptr;
     gizmo_drag_origin_ = nullptr;
     gizmo_drag_resolver_ = nullptr;
+    gizmo_drag_opt_resolver_ = nullptr;
+    snapshot_gizmo_origin_.reset();
+    snapshot_gizmo_opt_origin_.reset();
+    gizmo_drag_active_ = false;
     rename_error_.clear();
     material_rename_error_.clear();
     snapshot_gizmo_origin_.reset();
@@ -965,6 +1080,36 @@ void App::updateWindowTitle() {
     }
 }
 
+void App::resetCamera() {
+    camera_.position = kDefaultCameraPosition;
+    camera_.target = kDefaultCameraTarget;
+    camera_.up = kDefaultCameraUp;
+}
+
+void App::focusSelected() {
+    if (!selected_node_) return;
+    Vector3 target = Vector3Zero();
+    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+        if (selected_link_origin_) {
+            Matrix w_t_o = MatrixMultiply(selected_link_origin_->toMatrix(), link->w_T_l);
+            target = urdf::PosFromMatrix(w_t_o);
+        } else {
+            target = urdf::PosFromMatrix(link->w_T_l);
+        }
+    } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+        if (auto parent_link = joint->parent.lock()) {
+            Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
+            target = urdf::PosFromMatrix(MatrixMultiply(p_t_j, parent_link->w_T_l));
+        }
+    }
+    Vector3 offset = Vector3Subtract(camera_.position, camera_.target);
+    if (Vector3Length(offset) < 0.1F) {
+        offset = Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget);
+    }
+    camera_.target = target;
+    camera_.position = Vector3Add(target, offset);
+}
+
 void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
@@ -1005,6 +1150,12 @@ void App::handleShortcuts() {
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
         deleteSelectedJoint();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
+        focusSelected();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Home)) {
+        resetCamera();
     }
 }
 
@@ -1085,6 +1236,12 @@ void App::drawToolbar() {
             ImGui::MenuItem("Supersampling AA", nullptr, &bSupersampling_);
             ImGui::MenuItem("Show Collisions", nullptr, &bShowCollisions_);
             ImGui::Separator();
+            if (ImGui::MenuItem("Focus Selected", "F", false, selected_node_ != nullptr)) {
+                focusSelected();
+            }
+            if (ImGui::MenuItem("Reset Camera", "Home")) {
+                resetCamera();
+            }
             if (ImGui::MenuItem("Reset All Joints", nullptr, false, robot_ != nullptr)) {
                 robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0f; });
                 robot_->forwardKinematics();
@@ -1200,6 +1357,7 @@ void App::drawRobotTree() {
                 if (ImGui::IsItemClicked() and selected_node_ != link) {
                     selected_node_ = link;
                     selected_link_origin_ = nullptr;
+                    selected_optional_origin_resolver_ = nullptr;
                     rename_error_.clear();
                 }
 
@@ -1252,6 +1410,7 @@ void App::drawRobotTree() {
                         if (ImGui::IsItemClicked()) {
                             selected_node_ = joint;
                             selected_link_origin_ = nullptr;
+                            selected_optional_origin_resolver_ = nullptr;
                             rename_error_.clear();
                         }
 
@@ -1335,6 +1494,7 @@ void App::drawSideMenu() {
 }
 
 void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
+    selected_optional_origin_resolver_ = nullptr;
     if (auto& inertial = link_node->link.inertial) {
         selected_link_origin_ = &inertial->origin;
 
@@ -1408,6 +1568,7 @@ void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
         return idx < link_node->link.collision.size() ? &link_node->link.collision[idx].origin
                                                       : nullptr;
     };
+    selected_optional_origin_resolver_ = origin_resolver;
 
     menuName(col.name, name_resolver);
     menuOrigin(col.origin, origin_resolver);
@@ -1492,6 +1653,7 @@ void App::drawNodeProperties() {
                                    ? &link_node->link.visual[idx].origin
                                    : nullptr;
                     };
+                    selected_optional_origin_resolver_ = origin_resolver;
                     menuName(vis.name, name_resolver);
                     menuOrigin(vis.origin, origin_resolver);
                     menuGeometry(ModelTarget{link_node, true, idx});
@@ -1580,7 +1742,6 @@ void App::drawNodeProperties() {
         }
 
         if (joint_node->joint.isArticulated()) {
-            auto fk = [this]() { robot_->forwardKinematics(); };
             float min_val, max_val;
             if (joint_node->joint.type == urdf::Joint::kPrismatic) {
                 min_val = -kPrismaticDefaultRange;
@@ -1593,7 +1754,17 @@ void App::drawNodeProperties() {
                 min_val = joint_node->joint.limit->lower;
                 max_val = joint_node->joint.limit->upper;
             }
-            sliderFloatUndoable("Position##joint_q", joint_node->q, min_val, max_val, "%.3f", fk);
+            bool is_mimic = joint_node->joint.mimic && !joint_node->joint.mimic->joint.empty();
+            if (is_mimic) ImGui::BeginDisabled();
+            // Preview-only pose slider (not serialized to URDF, so it does not mark dirty).
+            if (ImGui::SliderFloat("Position##joint_q", &joint_node->q, min_val, max_val, "%.3f")) {
+                robot_->forwardKinematics();
+            }
+            if (is_mimic) {
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("(driven by mimic '%s')",
+                                    joint_node->joint.mimic->joint.c_str());
+            }
         }
 
         auto parent_link = joint_node->parent.lock();
