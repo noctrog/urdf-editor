@@ -208,7 +208,7 @@ Joint::Joint(const char* _name, const char* _parent, const char* _child, const c
 LinkNode::LinkNode() : link("New link"), w_T_l(MatrixIdentity()) {}
 
 LinkNode::LinkNode(Link link, JointNodePtr parent_joint)
-    : link(std::move(link)), parent(std::move(parent_joint)), w_T_l(MatrixIdentity()) {}
+    : link(std::move(link)), parent(parent_joint), w_T_l(MatrixIdentity()) {}
 
 void LinkNode::addVisual() {
     link.visual.emplace_back();
@@ -235,7 +235,7 @@ void LinkNode::deleteCollision(int i) {
 }
 
 JointNode::JointNode(Joint joint, LinkNodePtr parent, LinkNodePtr child)
-    : joint(std::move(joint)), parent(std::move(parent)), child(std::move(child)) {}
+    : joint(std::move(joint)), parent(parent), child(std::move(child)) {}
 
 Inertia computeInertia(float mass, const GeometryTypePtr& geometry) {
     if (auto box = std::dynamic_pointer_cast<Box>(geometry)) {
@@ -275,6 +275,9 @@ GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) {
     }
     if (auto mesh = std::dynamic_pointer_cast<Mesh>(src)) {
         return std::make_shared<Mesh>(mesh->filename.c_str(), mesh->resolved_path, mesh->scale);
+    }
+    if (src) {
+        return src->clone();
     }
     return nullptr;
 }
@@ -352,8 +355,9 @@ JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_p
     };
 
     // A root link has no incoming joint, so only non-root subtrees are cloneable.
-    if (!source->parent) return nullptr;
-    return recurse(source->parent, attach_parent);
+    auto parent_joint = source->parent.lock();
+    if (!parent_joint) return nullptr;
+    return recurse(parent_joint, attach_parent);
 }
 
 RobotPtr buildRobot(const char* urdf_file) {

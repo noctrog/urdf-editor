@@ -56,7 +56,9 @@ using OriginRawPtr = Origin*;
 
 // Defines the common interface for renderable URDF geometry primitives.
 struct GeometryType {
+    virtual ~GeometryType() = default;
     virtual Model generateGeometry() = 0;
+    virtual std::shared_ptr<GeometryType> clone() const { return nullptr; }
 };
 
 // Represents a URDF box with dimensions along the local X, Y, and Z axes.
@@ -260,6 +262,8 @@ struct JointNode;
 using TreeNodePtr = std::shared_ptr<TreeNode>;
 using LinkNodePtr = std::shared_ptr<LinkNode>;
 using JointNodePtr = std::shared_ptr<JointNode>;
+using LinkNodeWeakPtr = std::weak_ptr<LinkNode>;
+using JointNodeWeakPtr = std::weak_ptr<JointNode>;
 
 // Identifies the visual or collision element hit by a scene ray.
 struct HitResult {
@@ -284,7 +288,7 @@ struct LinkNode : TreeNode {
     void deleteCollision(int i);
 
     Link link;
-    JointNodePtr parent;
+    JointNodeWeakPtr parent;
     std::vector<JointNodePtr> children;
 
     std::vector<Model> visual_models;
@@ -300,7 +304,7 @@ struct JointNode : TreeNode {
     JointNode(Joint joint, LinkNodePtr parent, LinkNodePtr child);
 
     Joint joint;
-    LinkNodePtr parent;
+    LinkNodeWeakPtr parent;
     LinkNodePtr child;
     // Angle for revolute/continuous joints or displacement for prismatic joints.
     float q{0.0f};

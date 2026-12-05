@@ -150,6 +150,7 @@ class DeleteJointCommand : public Command {
    public:
     DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
                        urdf::TreeNodePtr& selected_node, urdf::OriginRawPtr& selected_origin);
+    ~DeleteJointCommand() override;
     void execute() override;
     void undo() override;
 
@@ -161,6 +162,7 @@ class DeleteJointCommand : public Command {
     urdf::OriginRawPtr& selected_origin_;
     // Index used to restore the joint to its original sibling order on undo.
     int position_;
+    bool deleted_ = false;
 };
 
 // Creates an empty optional name property.
@@ -446,6 +448,7 @@ class RenameMaterialCommand : public Command {
 class CloneSubtreeCommand : public Command {
    public:
     CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader);
+    ~CloneSubtreeCommand() override;
     void execute() override;
     void undo() override;
 
@@ -455,6 +458,7 @@ class CloneSubtreeCommand : public Command {
     Shader shader_;
     urdf::JointNodePtr cloned_joint_;
     urdf::LinkNodePtr attach_parent_;
+    bool attached_ = false;
 };
 
 // Replaces a mesh file reference and reloads the render model.
