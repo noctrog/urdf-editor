@@ -146,6 +146,10 @@ class App {
     bool pending_discard_ = false;
     std::function<void()> discard_action_;
 
+    // Tracks a URDF load failure to display in the Load Error modal.
+    bool pending_load_error_ = false;
+    std::string load_error_message_;
+
     RGizmo gizmo_;
 
     // Captures the origin once per gizmo drag so the complete drag is undoable.

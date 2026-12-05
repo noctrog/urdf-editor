@@ -9,6 +9,7 @@
 #include <optional>
 #include <ostream>
 #include <pugixml.hpp>
+#include <string>
 #include <vector>
 
 namespace urdf {
@@ -416,14 +417,38 @@ JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_p
 // Resolves an absolute, relative, or package:// mesh path from a URDF directory.
 std::string resolveFilePath(const std::string& filename, const std::string& urdf_dir);
 
+// Holds either a parsed value or a descriptive error message.
+template <typename T>
+struct ParseResult {
+    std::optional<T> value;
+    std::string error;
+
+    bool ok() const { return value.has_value(); }
+    explicit operator bool() const { return ok(); }
+};
+
 // Parses a URDF file into an editable robot tree and shared materials.
-RobotPtr buildRobot(const char* urdf_file);
+ParseResult<RobotPtr> buildRobot(const char* urdf_file);
+// Parses URDF XML from memory into an editable robot tree and shared materials.
+ParseResult<RobotPtr> buildRobotFromString(const std::string& xml,
+                                           const std::string& urdf_dir = "");
 
 // Serializes a robot to a URDF file.
 void exportRobot(const Robot& robot, std::string out_filename);
 
 // Returns the document's <robot> root node, including namespace-tolerant matches.
 pugi::xml_node findRoot(const pugi::xml_document& doc);
+
+// Parses XML nodes into editor data structures, returning descriptive errors on failure.
+//
+// File-relative geometry references are resolved against urdf_dir.
+ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
+ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node);
+ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_node);
+ParseResult<std::optional<Origin>> parseOrigin(const pugi::xml_node& xml_node);
+ParseResult<Geometry> parseGeometry(const pugi::xml_node& xml_node,
+                                    const std::string& urdf_dir = "");
+ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& xml_node);
 
 // Converts XML nodes to editor data structures.
 //

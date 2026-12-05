@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <loguru.hpp>
 #include <utility>
 
 static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root) {
@@ -102,22 +103,40 @@ LoadRobotCommand::LoadRobotCommand(std::string filename, std::shared_ptr<urdf::R
                                    Shader& shader)
     : filename_(std::move(filename)), robot_(robot), shader_(shader) {}
 
+void LoadRobotCommand::setOnError(std::function<void(const std::string&)> on_error) {
+    on_error_ = std::move(on_error);
+}
+
+const std::string& LoadRobotCommand::error() const { return error_; }
+
 void LoadRobotCommand::execute() {
+    error_.clear();
     if (future_robot_) {
         old_robot_ = robot_;
         robot_ = future_robot_;
+        loaded_ = true;
     } else {
+        auto res = urdf::buildRobot(filename_.c_str());
+        if (!res) {
+            error_ = res.error;
+            LOG_F(ERROR, "Failed to load URDF '%s': %s", filename_.c_str(), error_.c_str());
+            if (on_error_) on_error_(error_);
+            return;
+        }
         old_robot_ = robot_;
-        robot_ = urdf::buildRobot(filename_.c_str());
+        robot_ = *res.value;
         robot_->buildGeometry();
         robot_->forwardKinematics();
         robot_->setShader(shader_);
+        loaded_ = true;
     }
 }
 
 void LoadRobotCommand::undo() {
+    if (!loaded_) return;
     future_robot_ = robot_;
     robot_ = old_robot_;
+    loaded_ = false;
 }
 
 JointChangeParentCommand::JointChangeParentCommand(const urdf::JointNodePtr& node,

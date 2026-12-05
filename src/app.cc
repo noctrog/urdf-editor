@@ -357,6 +357,24 @@ void App::drawMenu() {
         ImGui::EndPopup();
     }
 
+    // Load error modal (triggered when opening an invalid URDF fails)
+    if (pending_load_error_) {
+        ImGui::OpenPopup("Load Error");
+        pending_load_error_ = false;
+    }
+    if (ImGui::BeginPopupModal("Load Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to load URDF file:");
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
+        ImGui::TextWrapped("%s", load_error_message_.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+        if (ImGui::Button("OK")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     rlImGuiEnd();
 }
 
@@ -708,7 +726,19 @@ void App::openFile() {
     nfdfilteritem_t filter_item[2] = {{"URDF file", "urdf,xml"}};
     nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
     if (result == NFD_OKAY) {
-        command_buffer_.add(std::make_shared<LoadRobotCommand>(out_path.get(), robot_, shader_));
+        auto res = urdf::buildRobot(out_path.get());
+        if (!res) {
+            load_error_message_ = res.error;
+            pending_load_error_ = true;
+            return;
+        }
+        command_buffer_.reset();
+        auto cmd = std::make_shared<LoadRobotCommand>(out_path.get(), robot_, shader_);
+        cmd->setOnError([this](const std::string& err) {
+            load_error_message_ = err;
+            pending_load_error_ = true;
+        });
+        command_buffer_.add(std::move(cmd));
     } else if (result == NFD_CANCEL) {
         LOG_F(INFO, "User pressed cancel.");
     } else {
@@ -751,10 +781,7 @@ void App::handleShortcuts() {
         command_buffer_.redo();
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_O)) {
-        guardUnsavedChanges([this]() {
-            command_buffer_.reset();
-            openFile();
-        });
+        guardUnsavedChanges([this]() { openFile(); });
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_S)) {
         if (robot_) saveFile();
@@ -793,10 +820,7 @@ void App::drawToolbar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open", fmt::format("{}+O", kModName).c_str())) {
-                guardUnsavedChanges([this]() {
-                    command_buffer_.reset();
-                    openFile();
-                });
+                guardUnsavedChanges([this]() { openFile(); });
             }
 
             if (ImGui::MenuItem("Save", fmt::format("{}+S", kModName).c_str(), false,
