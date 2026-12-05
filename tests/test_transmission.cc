@@ -2,7 +2,8 @@
 #include <robot.h>
 
 #include <pugixml.hpp>
-#include <sstream>
+#include <string>
+#include <vector>
 
 // Helper: build a minimal Robot with one root link and set transmissions.
 static urdf::RobotPtr buildRobotWithTransmissions(const std::vector<std::string>& transmissions) {
@@ -10,18 +11,6 @@ static urdf::RobotPtr buildRobotWithTransmissions(const std::vector<std::string>
     auto robot = std::make_shared<urdf::Robot>(root);
     robot->setTransmissions(transmissions);
     return robot;
-}
-
-// Helper: append stored transmission XML strings as child elements of the given robot node.
-static void appendTransmissions(pugi::xml_node& robot_root,
-                                const std::vector<std::string>& transmissions) {
-    for (const auto& tx : transmissions) {
-        pugi::xml_document tx_doc;
-        tx_doc.load_string(tx.c_str());
-        if (tx_doc.first_child()) {
-            robot_root.append_copy(tx_doc.first_child());
-        }
-    }
 }
 
 TEST_CASE("Transmission storage: set and get") {
@@ -52,21 +41,11 @@ TEST_CASE("Transmission export round-trip: single transmission") {
         "</transmission>\n";
 
     auto robot = buildRobotWithTransmissions({tx_xml});
+    std::string exported = urdf::exportRobotToString(*robot);
 
-    // Export the robot to XML
-    // We test the export logic by reproducing what exportRobot does
     pugi::xml_document out_doc;
-    pugi::xml_node robot_root = out_doc.append_child("robot");
-
-    // Export links
-    pugi::xml_node link_node = robot_root.append_child("link");
-    urdf::linkToXmlNode(link_node, robot->getRoot()->link);
-
-    // Export transmissions
-    appendTransmissions(robot_root, robot->getTransmissions());
-
-    // Verify the transmission element exists in the output
-    pugi::xml_node tx_node = robot_root.child("transmission");
+    REQUIRE(out_doc.load_string(exported.c_str()));
+    pugi::xml_node tx_node = out_doc.child("robot").child("transmission");
     REQUIRE_FALSE(tx_node.empty());
     CHECK(std::string(tx_node.attribute("name").as_string()) == "trans1");
     CHECK_FALSE(tx_node.child("type").empty());
@@ -83,15 +62,12 @@ TEST_CASE("Transmission export round-trip: multiple transmissions") {
     };
 
     auto robot = buildRobotWithTransmissions(txs);
+    std::string exported = urdf::exportRobotToString(*robot);
 
     pugi::xml_document out_doc;
-    pugi::xml_node robot_root = out_doc.append_child("robot");
-    pugi::xml_node link_node = robot_root.append_child("link");
-    urdf::linkToXmlNode(link_node, robot->getRoot()->link);
+    REQUIRE(out_doc.load_string(exported.c_str()));
+    pugi::xml_node robot_root = out_doc.child("robot");
 
-    appendTransmissions(robot_root, robot->getTransmissions());
-
-    // Count transmission children
     int count = 0;
     for (auto child = robot_root.child("transmission"); child;
          child = child.next_sibling("transmission")) {
@@ -99,7 +75,6 @@ TEST_CASE("Transmission export round-trip: multiple transmissions") {
     }
     CHECK(count == 2);
 
-    // Check names
     pugi::xml_node first = robot_root.child("transmission");
     CHECK(std::string(first.attribute("name").as_string()) == "t1");
     pugi::xml_node second = first.next_sibling("transmission");
@@ -108,19 +83,15 @@ TEST_CASE("Transmission export round-trip: multiple transmissions") {
 
 TEST_CASE("Transmission export: no transmissions produces no elements") {
     auto robot = buildRobotWithTransmissions({});
+    std::string exported = urdf::exportRobotToString(*robot);
 
     pugi::xml_document out_doc;
-    pugi::xml_node robot_root = out_doc.append_child("robot");
-    pugi::xml_node link_node = robot_root.append_child("link");
-    urdf::linkToXmlNode(link_node, robot->getRoot()->link);
-
-    appendTransmissions(robot_root, robot->getTransmissions());
-
-    CHECK(robot_root.child("transmission").empty());
+    REQUIRE(out_doc.load_string(exported.c_str()));
+    CHECK(out_doc.child("robot").child("transmission").empty());
 }
 
-TEST_CASE("Transmission parse: extract from URDF XML") {
-    const char* xml = R"(
+TEST_CASE("Transmission parse: extract from URDF XML via buildRobotFromString") {
+    const std::string xml = R"(
         <robot name="test_robot">
             <link name="base_link"/>
             <transmission name="trans1">
@@ -144,52 +115,34 @@ TEST_CASE("Transmission parse: extract from URDF XML") {
         </robot>
     )";
 
-    pugi::xml_document doc;
-    doc.load_string(xml);
-
-    // Simulate the parsing logic from buildRobot
-    std::vector<std::string> transmissions;
-    for (const pugi::xml_node& tx : doc.child("robot").children("transmission")) {
-        std::ostringstream oss;
-        tx.print(oss);
-        transmissions.push_back(oss.str());
-    }
-
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    const auto& transmissions = (*res.value)->getTransmissions();
     REQUIRE(transmissions.size() == 2);
 
-    // Verify first transmission can be re-parsed
     pugi::xml_document tx1_doc;
-    tx1_doc.load_string(transmissions[0].c_str());
+    REQUIRE(tx1_doc.load_string(transmissions[0].c_str()));
     CHECK(std::string(tx1_doc.first_child().attribute("name").as_string()) == "trans1");
 
-    // Verify second transmission
     pugi::xml_document tx2_doc;
-    tx2_doc.load_string(transmissions[1].c_str());
+    REQUIRE(tx2_doc.load_string(transmissions[1].c_str()));
     CHECK(std::string(tx2_doc.first_child().attribute("name").as_string()) == "trans2");
 }
 
 TEST_CASE("Transmission parse: no transmissions in URDF") {
-    const char* xml = R"(
+    const std::string xml = R"(
         <robot name="test_robot">
             <link name="base_link"/>
         </robot>
     )";
 
-    pugi::xml_document doc;
-    doc.load_string(xml);
-
-    std::vector<std::string> transmissions;
-    for (const pugi::xml_node& tx : doc.child("robot").children("transmission")) {
-        std::ostringstream oss;
-        tx.print(oss);
-        transmissions.push_back(oss.str());
-    }
-
-    CHECK(transmissions.empty());
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    CHECK((*res.value)->getTransmissions().empty());
 }
 
-TEST_CASE("Transmission full round-trip: parse then export preserves content") {
-    const char* xml = R"(
+TEST_CASE("Transmission full round-trip: buildRobotFromString then exportRobotToString") {
+    const std::string xml = R"(
         <robot name="test_robot">
             <link name="base_link"/>
             <transmission name="trans1">
@@ -204,33 +157,15 @@ TEST_CASE("Transmission full round-trip: parse then export preserves content") {
         </robot>
     )";
 
-    // Parse
-    pugi::xml_document doc;
-    doc.load_string(xml);
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    REQUIRE((*res.value)->getTransmissions().size() == 1);
 
-    std::vector<std::string> transmissions;
-    for (const pugi::xml_node& tx : doc.child("robot").children("transmission")) {
-        std::ostringstream oss;
-        tx.print(oss);
-        transmissions.push_back(oss.str());
-    }
-    REQUIRE(transmissions.size() == 1);
-
-    // Store in robot
-    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
-    auto robot = std::make_shared<urdf::Robot>(root);
-    robot->setTransmissions(std::move(transmissions));
-
-    // Export
+    std::string exported = urdf::exportRobotToString(**res.value);
     pugi::xml_document out_doc;
-    pugi::xml_node robot_root = out_doc.append_child("robot");
-    pugi::xml_node link_node = robot_root.append_child("link");
-    link_node.append_attribute("name") = "base_link";
+    REQUIRE(out_doc.load_string(exported.c_str()));
 
-    appendTransmissions(robot_root, robot->getTransmissions());
-
-    // Verify the exported transmission is structurally identical
-    pugi::xml_node out_tx = robot_root.child("transmission");
+    pugi::xml_node out_tx = out_doc.child("robot").child("transmission");
     REQUIRE_FALSE(out_tx.empty());
     CHECK(std::string(out_tx.attribute("name").as_string()) == "trans1");
     CHECK(std::string(out_tx.child("type").child_value()) ==

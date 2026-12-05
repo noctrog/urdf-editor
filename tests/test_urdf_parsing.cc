@@ -454,7 +454,7 @@ TEST_CASE("Multiple visuals per link") {
 }
 
 TEST_CASE("Inline material promotion") {
-    const char* xml = R"(
+    const std::string xml = R"(
         <robot name="test">
             <link name="base_link">
                 <visual>
@@ -467,26 +467,13 @@ TEST_CASE("Inline material promotion") {
         </robot>
     )";
 
-    pugi::xml_document doc;
-    doc.load_string(xml);
-
-    // Simulate the inline material promotion logic from buildRobot
-    std::map<std::string, urdf::Material> materials;
-    for (const pugi::xml_node& link : doc.child("robot").children("link")) {
-        for (const pugi::xml_node& vis : link.children("visual")) {
-            const pugi::xml_node& mat_node = vis.child("material");
-            if (mat_node && (mat_node.child("color") || mat_node.child("texture"))) {
-                if (const auto m = urdf::xmlNodeToMaterial(mat_node)) {
-                    materials.insert({m->name, *m});
-                }
-            }
-        }
-    }
-
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    const auto& materials = (*res.value)->getMaterials();
     REQUIRE(materials.count("inline_red") == 1);
-    REQUIRE(materials["inline_red"].rgba.has_value());
-    CHECK(materials["inline_red"].rgba->x == doctest::Approx(1.0f));
-    CHECK(materials["inline_red"].rgba->y == doctest::Approx(0.0f));
+    REQUIRE(materials.at("inline_red").rgba.has_value());
+    CHECK(materials.at("inline_red").rgba->x == doctest::Approx(1.0f));
+    CHECK(materials.at("inline_red").rgba->y == doctest::Approx(0.0f));
 }
 
 TEST_CASE("Inertial round-trip") {
@@ -583,7 +570,7 @@ TEST_CASE("Validate: limit lower >= upper is warning") {
 }
 
 TEST_CASE("Inline material reference-only not promoted") {
-    const char* xml = R"(
+    const std::string xml = R"(
         <robot name="test">
             <link name="base_link">
                 <visual>
@@ -594,23 +581,10 @@ TEST_CASE("Inline material reference-only not promoted") {
         </robot>
     )";
 
-    pugi::xml_document doc;
-    doc.load_string(xml);
-
-    std::map<std::string, urdf::Material> materials;
-    for (const pugi::xml_node& link : doc.child("robot").children("link")) {
-        for (const pugi::xml_node& vis : link.children("visual")) {
-            const pugi::xml_node& mat_node = vis.child("material");
-            if (mat_node && (mat_node.child("color") || mat_node.child("texture"))) {
-                if (const auto m = urdf::xmlNodeToMaterial(mat_node)) {
-                    materials.insert({m->name, *m});
-                }
-            }
-        }
-    }
-
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
     // Reference-only materials (no color/texture children) should not be promoted
-    CHECK(materials.empty());
+    CHECK((*res.value)->getMaterials().empty());
 }
 
 TEST_CASE("Export preserves robot name, texture paths, and extra XML elements") {
@@ -782,4 +756,141 @@ TEST_CASE("Validate: inertia tensor positive-definiteness and triangle inequalit
         auto msgs = robot->validate();
         CHECK(msgs.empty());
     }
+}
+
+TEST_CASE("Sample URDF files round-trip cleanly via buildRobot and exportRobotToString") {
+    const std::filesystem::path resources_dir =
+        std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources";
+
+    auto countNodes = [](const urdf::RobotPtr& robot) {
+        int links = 0;
+        int joints = 0;
+        robot->forEveryLink([&](const urdf::LinkNodePtr&) { ++links; });
+        robot->forEveryJoint([&](const urdf::JointNodePtr&) { ++joints; });
+        return std::pair<int, int>{links, joints};
+    };
+
+    SUBCASE("simple.urdf") {
+        auto res = urdf::buildRobot((resources_dir / "simple.urdf").string().c_str());
+        REQUIRE(res.ok());
+        urdf::RobotPtr robot = *res.value;
+        CHECK(robot->getName() == "robot");
+        CHECK(robot->validate().empty());
+
+        auto [links1, joints1] = countNodes(robot);
+        std::string exported = urdf::exportRobotToString(*robot);
+        auto res2 = urdf::buildRobotFromString(exported, resources_dir.string());
+        REQUIRE(res2.ok());
+        auto [links2, joints2] = countNodes(*res2.value);
+        CHECK(links2 == links1);
+        CHECK(joints2 == joints1);
+        CHECK((*res2.value)->getMaterials().size() == robot->getMaterials().size());
+        CHECK((*res2.value)->validate().empty());
+    }
+
+    SUBCASE("r2d2.urdf") {
+        auto res = urdf::buildRobot((resources_dir / "r2d2.urdf").string().c_str());
+        REQUIRE(res.ok());
+        urdf::RobotPtr robot = *res.value;
+        CHECK(robot->getName() == "visual");
+        CHECK(robot->validate().empty());
+
+        auto [links1, joints1] = countNodes(robot);
+        std::string exported = urdf::exportRobotToString(*robot);
+        auto res2 = urdf::buildRobotFromString(exported, resources_dir.string());
+        REQUIRE(res2.ok());
+        auto [links2, joints2] = countNodes(*res2.value);
+        CHECK(links2 == links1);
+        CHECK(joints2 == joints1);
+        CHECK((*res2.value)->getName() == "visual");
+        CHECK((*res2.value)->validate().empty());
+    }
+}
+
+TEST_CASE("resolveFilePath resolves package://, relative, and absolute paths") {
+    const std::filesystem::path resources_dir =
+        std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources";
+
+    // package:// finds resources/package.xml and resolves relative to it.
+    std::string pkg_path = urdf::resolveFilePath("package://urdf_tutorial/meshes/l_finger.dae",
+                                                 resources_dir.string());
+    CHECK(std::filesystem::exists(pkg_path));
+    CHECK(std::filesystem::path(pkg_path) == resources_dir / "meshes/l_finger.dae");
+
+    // package:// without a package.xml falls back to relative to urdf_dir.
+    std::string fallback_path =
+        urdf::resolveFilePath("package://missing_pkg/meshes/foo.stl", "/tmp/no_pkg_xml_here");
+    CHECK(fallback_path == "/tmp/no_pkg_xml_here/meshes/foo.stl");
+
+    // Relative path resolves against urdf_dir.
+    CHECK(urdf::resolveFilePath("meshes/arm.stl", "/robots/bot") == "/robots/bot/meshes/arm.stl");
+
+    // Absolute path is returned as-is.
+    CHECK(urdf::resolveFilePath("/abs/path/part.dae", "/robots/bot") == "/abs/path/part.dae");
+}
+
+TEST_CASE("cloneGeometry and cloneSubtree produce deep independent copies") {
+    CHECK(urdf::cloneGeometry(nullptr) == nullptr);
+
+    auto orig_box = std::make_shared<urdf::Box>(Vector3{1.0f, 2.0f, 3.0f});
+    auto copy_box = std::dynamic_pointer_cast<urdf::Box>(urdf::cloneGeometry(orig_box));
+    REQUIRE(static_cast<bool>(copy_box));
+    CHECK(copy_box != orig_box);
+    copy_box->size.x = 9.0f;
+    CHECK(orig_box->size.x == doctest::Approx(1.0f));
+
+    auto orig_cyl = std::make_shared<urdf::Cylinder>();
+    orig_cyl->radius = 0.25f;
+    orig_cyl->length = 1.5f;
+    auto copy_cyl = std::dynamic_pointer_cast<urdf::Cylinder>(urdf::cloneGeometry(orig_cyl));
+    REQUIRE(static_cast<bool>(copy_cyl));
+    CHECK(copy_cyl->radius == doctest::Approx(0.25f));
+    CHECK(copy_cyl->length == doctest::Approx(1.5f));
+
+    auto orig_sph = std::make_shared<urdf::Sphere>(0.75f);
+    auto copy_sph = std::dynamic_pointer_cast<urdf::Sphere>(urdf::cloneGeometry(orig_sph));
+    REQUIRE(static_cast<bool>(copy_sph));
+    CHECK(copy_sph->radius == doctest::Approx(0.75f));
+
+    auto orig_mesh =
+        std::make_shared<urdf::Mesh>("part.stl", "/dir/part.stl", Vector3{2.0f, 3.0f, 4.0f});
+    auto copy_mesh = std::dynamic_pointer_cast<urdf::Mesh>(urdf::cloneGeometry(orig_mesh));
+    REQUIRE(static_cast<bool>(copy_mesh));
+    CHECK(copy_mesh->filename == "part.stl");
+    CHECK(copy_mesh->resolved_path == "/dir/part.stl");
+    CHECK(copy_mesh->scale.z == doctest::Approx(4.0f));
+
+    // Subtree clone: root -> j_arm -> arm -> j_hand -> hand
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto arm = std::make_shared<urdf::LinkNode>(urdf::Link("arm"), nullptr);
+    urdf::Visual v;
+    v.geometry.type = orig_box;
+    arm->link.visual.push_back(v);
+    auto j_arm = std::make_shared<urdf::JointNode>(urdf::Joint("j_arm", "root", "arm", "revolute"),
+                                                   root, arm);
+    arm->parent = j_arm;
+    root->children.push_back(j_arm);
+
+    auto hand = std::make_shared<urdf::LinkNode>(urdf::Link("hand"), nullptr);
+    auto j_hand =
+        std::make_shared<urdf::JointNode>(urdf::Joint("j_hand", "arm", "hand", "fixed"), arm, hand);
+    hand->parent = j_hand;
+    arm->children.push_back(j_hand);
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    // Root link has no incoming joint and cannot be cloned.
+    CHECK(urdf::cloneSubtree(root, root, robot) == nullptr);
+
+    auto cloned = urdf::cloneSubtree(arm, root, robot);
+    REQUIRE(cloned != nullptr);
+    CHECK(cloned->joint.name == "j_arm_copy");
+    CHECK(cloned->joint.parent == "root");
+    CHECK(cloned->child->link.name == "arm_copy");
+    CHECK(cloned->joint.child == "arm_copy");
+    REQUIRE(cloned->child->link.visual.size() == 1);
+    CHECK(cloned->child->link.visual[0].geometry.type != orig_box);
+    REQUIRE(cloned->child->children.size() == 1);
+    CHECK(cloned->child->children[0]->joint.name == "j_hand_copy");
+    CHECK(cloned->child->children[0]->child->link.name == "hand_copy");
 }

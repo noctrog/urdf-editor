@@ -692,3 +692,159 @@ TEST_CASE("RenameJointCommand renames joint and cascades to mimic references on 
     CHECK(joint_b->joint.mimic->joint == "joint_a");
     CHECK(joint_c->joint.mimic->joint == "other_joint");
 }
+
+TEST_CASE("CommandBuffer manages undo, redo, branching, save point, and reset") {
+    CommandBuffer cb;
+    int value = 0;
+
+    CHECK_FALSE(cb.canUndo());
+    CHECK_FALSE(cb.canRedo());
+    CHECK_FALSE(cb.isDirty());
+
+    // Null commands are safely ignored.
+    cb.add(nullptr);
+    cb.execute();
+    CHECK_FALSE(cb.canUndo());
+
+    cb.add(std::make_shared<UpdatePropertyCommand<int>>(value, 0, 1));
+    cb.add(std::make_shared<UpdatePropertyCommand<int>>(value, 1, 2));
+    cb.execute();
+    CHECK(value == 2);
+    CHECK(cb.canUndo());
+    CHECK_FALSE(cb.canRedo());
+    CHECK(cb.isDirty());
+
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
+
+    cb.undo();
+    CHECK(value == 1);
+    CHECK(cb.canUndo());
+    CHECK(cb.canRedo());
+    CHECK(cb.isDirty());
+
+    cb.redo();
+    CHECK(value == 2);
+    CHECK_FALSE(cb.isDirty());
+
+    // Undo past the save point, then branch with a new edit: redo history must be dropped
+    // and the unreachable save point clamped so the new branch stays dirty.
+    cb.undo();
+    CHECK(value == 1);
+    cb.add(std::make_shared<UpdatePropertyCommand<int>>(value, 1, 10));
+    cb.execute();
+    CHECK(value == 10);
+    CHECK_FALSE(cb.canRedo());
+    CHECK(cb.isDirty());
+
+    cb.reset();
+    CHECK_FALSE(cb.canUndo());
+    CHECK_FALSE(cb.canRedo());
+    CHECK_FALSE(cb.isDirty());
+}
+
+TEST_CASE("AddMaterialCommand, DeleteMaterialCommand, and RenameLinkCommand execute and undo") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    urdf::Material mat;
+    mat.name = "steel";
+    mat.rgba = Vector4{0.7f, 0.7f, 0.75f, 1.0f};
+    AddMaterialCommand add_mat(robot, mat);
+    add_mat.execute();
+    REQUIRE(robot->getMaterials().count("steel") == 1);
+    add_mat.undo();
+    CHECK(robot->getMaterials().empty());
+    add_mat.execute();
+    REQUIRE(robot->getMaterials().count("steel") == 1);
+
+    DeleteMaterialCommand del_mat(robot, "steel");
+    del_mat.execute();
+    CHECK(robot->getMaterials().empty());
+    del_mat.undo();
+    REQUIRE(robot->getMaterials().count("steel") == 1);
+
+    // RenameLinkCommand cascades to both incoming joint's child and outgoing joint's parent.
+    RenameLinkCommand rename_link(robot, link_b, "link_b", "upper_arm");
+    rename_link.execute();
+    CHECK(link_b->link.name == "upper_arm");
+    CHECK(joint_b->joint.child == "upper_arm");
+    CHECK(joint_gc->joint.parent == "upper_arm");
+
+    rename_link.undo();
+    CHECK(link_b->link.name == "link_b");
+    CHECK(joint_b->joint.child == "link_b");
+    CHECK(joint_gc->joint.parent == "link_b");
+}
+
+TEST_CASE("Optional property Create commands execute and undo cleanly") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    urdf::OriginRawPtr selected_origin = nullptr;
+
+    std::optional<std::string> opt_name;
+    CreateNameCommand name_cmd(opt_name);
+    name_cmd.execute();
+    CHECK(opt_name.has_value());
+    name_cmd.undo();
+    CHECK_FALSE(opt_name.has_value());
+
+    std::optional<urdf::Origin> opt_origin;
+    CreateOriginCommand origin_cmd(opt_origin, selected_origin);
+    origin_cmd.execute();
+    REQUIRE(opt_origin.has_value());
+    CHECK(selected_origin == &*opt_origin);
+    origin_cmd.undo();
+    CHECK_FALSE(opt_origin.has_value());
+    CHECK(selected_origin == nullptr);
+
+    std::optional<urdf::Axis> opt_axis;
+    CreateAxisCommand axis_cmd(opt_axis);
+    axis_cmd.execute();
+    REQUIRE(opt_axis.has_value());
+    CHECK(opt_axis->xyz.x == doctest::Approx(1.0f));
+    axis_cmd.undo();
+    CHECK_FALSE(opt_axis.has_value());
+
+    std::optional<urdf::Dynamics> opt_dyn;
+    CreateDynamicsCommand dyn_cmd(opt_dyn);
+    dyn_cmd.execute();
+    CHECK(opt_dyn.has_value());
+    dyn_cmd.undo();
+    CHECK_FALSE(opt_dyn.has_value());
+
+    std::optional<urdf::Limit> opt_lim;
+    CreateLimitCommand lim_cmd(opt_lim);
+    lim_cmd.execute();
+    CHECK(opt_lim.has_value());
+    lim_cmd.undo();
+    CHECK_FALSE(opt_lim.has_value());
+
+    std::optional<urdf::Mimic> opt_mimic;
+    CreateMimicCommand mimic_cmd(opt_mimic);
+    mimic_cmd.execute();
+    CHECK(opt_mimic.has_value());
+    mimic_cmd.undo();
+    CHECK_FALSE(opt_mimic.has_value());
+
+    std::optional<urdf::Calibration> opt_cal;
+    CreateCalibrationCommand cal_cmd(opt_cal);
+    cal_cmd.execute();
+    CHECK(opt_cal.has_value());
+    cal_cmd.undo();
+    CHECK_FALSE(opt_cal.has_value());
+
+    std::optional<urdf::SafetyController> opt_sc;
+    CreateSafetyControllerCommand sc_cmd(opt_sc);
+    sc_cmd.execute();
+    CHECK(opt_sc.has_value());
+    sc_cmd.undo();
+    CHECK_FALSE(opt_sc.has_value());
+
+    CreateInertialCommand in_cmd(root, selected_origin);
+    in_cmd.execute();
+    REQUIRE(root->link.inertial.has_value());
+    CHECK(selected_origin == &root->link.inertial->origin);
+    in_cmd.undo();
+    CHECK_FALSE(root->link.inertial.has_value());
+    CHECK(selected_origin == nullptr);
+}
