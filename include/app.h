@@ -156,6 +156,10 @@ class App {
     bool pending_load_error_ = false;
     std::string load_error_message_;
 
+    // Tracks a URDF save failure to display in the Save Error modal.
+    bool pending_save_error_ = false;
+    std::string save_error_message_;
+
     RGizmo gizmo_;
 
     // Captures the origin once per gizmo drag so the complete drag is undoable.

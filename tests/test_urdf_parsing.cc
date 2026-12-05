@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 #include <robot.h>
 
+#include <filesystem>
 #include <pugixml.hpp>
 
 TEST_CASE("Material round-trip (color)") {
@@ -610,4 +611,107 @@ TEST_CASE("Inline material reference-only not promoted") {
 
     // Reference-only materials (no color/texture children) should not be promoted
     CHECK(materials.empty());
+}
+
+TEST_CASE("Export preserves robot name, texture paths, and extra XML elements") {
+    const std::string xml = R"(
+        <robot name="my_custom_bot">
+            <material name="wood">
+                <texture filename="package://my_pkg/textures/wood.png"/>
+            </material>
+            <material name="metal">
+                <texture filename="textures/metal.png"/>
+            </material>
+            <link name="base_link">
+                <visual>
+                    <geometry><box size="1 1 1"/></geometry>
+                    <material name="wood"/>
+                </visual>
+            </link>
+            <transmission name="tx1">
+                <type>transmission_interface/SimpleTransmission</type>
+            </transmission>
+            <gazebo reference="base_link">
+                <material>Gazebo/Wood</material>
+            </gazebo>
+            <ros2_control name="GazeboSystem" type="system">
+                <hardware>
+                    <plugin>gazebo_ros2_control/GazeboSystem</plugin>
+                </hardware>
+            </ros2_control>
+        </robot>
+    )";
+
+    auto res = urdf::buildRobotFromString(xml, "/some/urdf/dir");
+    REQUIRE(res.ok());
+    urdf::RobotPtr robot = *res.value;
+
+    CHECK(robot->getName() == "my_custom_bot");
+    REQUIRE(robot->getMaterials().count("wood") == 1);
+    CHECK(*robot->getMaterials().at("wood").texture_file == "package://my_pkg/textures/wood.png");
+    REQUIRE(robot->getMaterials().at("wood").resolved_texture_file.has_value());
+    CHECK(*robot->getMaterials().at("wood").resolved_texture_file !=
+          "package://my_pkg/textures/wood.png");
+
+    REQUIRE(robot->getMaterials().count("metal") == 1);
+    CHECK(*robot->getMaterials().at("metal").texture_file == "textures/metal.png");
+    REQUIRE(robot->getMaterials().at("metal").resolved_texture_file.has_value());
+    CHECK(*robot->getMaterials().at("metal").resolved_texture_file ==
+          "/some/urdf/dir/textures/metal.png");
+
+    CHECK(robot->getTransmissions().size() == 1);
+    CHECK(robot->getExtraXml().size() == 2);
+
+    // Export and parse back
+    std::string exported = urdf::exportRobotToString(*robot);
+    pugi::xml_document out_doc;
+    REQUIRE(out_doc.load_string(exported.c_str()));
+    pugi::xml_node out_robot = out_doc.child("robot");
+    REQUIRE_FALSE(out_robot.empty());
+    CHECK(std::string(out_robot.attribute("name").as_string()) == "my_custom_bot");
+    CHECK_FALSE(out_robot.child("gazebo").empty());
+    CHECK(std::string(out_robot.child("gazebo").attribute("reference").as_string()) == "base_link");
+    CHECK_FALSE(out_robot.child("ros2_control").empty());
+    CHECK_FALSE(out_robot.child("transmission").empty());
+
+    // Re-parse exported XML and ensure full fidelity
+    auto res2 = urdf::buildRobotFromString(exported, "/some/urdf/dir");
+    REQUIRE(res2.ok());
+    CHECK((*res2.value)->getName() == "my_custom_bot");
+    CHECK(*(*res2.value)->getMaterials().at("wood").texture_file ==
+          "package://my_pkg/textures/wood.png");
+    CHECK(*(*res2.value)->getMaterials().at("metal").texture_file == "textures/metal.png");
+    CHECK((*res2.value)->getTransmissions().size() == 1);
+    CHECK((*res2.value)->getExtraXml().size() == 2);
+}
+
+TEST_CASE("Export writes default robot name when omitted") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    std::string exported = urdf::exportRobotToString(*robot);
+    pugi::xml_document doc;
+    REQUIRE(doc.load_string(exported.c_str()));
+    CHECK(std::string(doc.child("robot").attribute("name").as_string()) == "robot");
+}
+
+TEST_CASE("exportRobot returns write status for valid and invalid paths") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->setName("disk_bot");
+
+    auto tmp_path = std::filesystem::temp_directory_path() / "urdf_editor_export_test.urdf";
+    CHECK(urdf::exportRobot(*robot, tmp_path.string()));
+
+    auto loaded = urdf::buildRobot(tmp_path.string().c_str());
+    REQUIRE(loaded.ok());
+    CHECK((*loaded.value)->getName() == "disk_bot");
+    CHECK((*loaded.value)->getRoot()->link.name == "base");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    // Nonexistent parent directory must return false.
+    CHECK_FALSE(
+        urdf::exportRobot(*robot, "/nonexistent_dir_urdf_editor_xyz/cannot_write_here.urdf"));
 }

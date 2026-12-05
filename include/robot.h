@@ -123,6 +123,7 @@ struct Material {
     std::string name;
     std::optional<Vector4> rgba;
     std::optional<std::string> texture_file;
+    std::optional<std::string> resolved_texture_file;
 };
 
 // Stores the six independent elements of a symmetric inertia tensor.
@@ -368,10 +369,20 @@ class Robot {
     // Returns mutable global material definitions for command implementations.
     std::map<std::string, Material>& getMutableMaterials();
 
+    // Returns the URDF <robot name="..."> attribute.
+    const std::string& getName() const;
+    // Sets the URDF <robot name="..."> attribute.
+    void setName(std::string name);
+
     // Returns raw transmission XML retained for lossless load/save round trips.
     const std::vector<std::string>& getTransmissions() const;
     // Replaces the raw transmission XML retained for export.
     void setTransmissions(std::vector<std::string> transmissions);
+
+    // Returns additional unrecognized top-level <robot> XML elements retained for export.
+    const std::vector<std::string>& getExtraXml() const;
+    // Replaces the additional top-level <robot> XML elements retained for export.
+    void setExtraXml(std::vector<std::string> extra_xml);
 
     // Returns the directory of the loaded URDF file used to resolve relative/package paths.
     const std::string& getUrdfDir() const;
@@ -395,8 +406,11 @@ class Robot {
 
     std::map<std::string, Material> materials_;
     std::map<std::string, Texture2D> loaded_textures_;
+    std::string name_{"robot"};
     // Raw XML is retained because the editor does not otherwise model transmissions.
     std::vector<std::string> transmissions_;
+    // Other top-level <robot> XML extensions (e.g. <gazebo>, <ros2_control>) retained for export.
+    std::vector<std::string> extra_xml_;
     std::string urdf_dir_;
 };
 
@@ -439,8 +453,11 @@ ParseResult<RobotPtr> buildRobot(const char* urdf_file);
 ParseResult<RobotPtr> buildRobotFromString(const std::string& xml,
                                            const std::string& urdf_dir = "");
 
-// Serializes a robot to a URDF file.
-void exportRobot(const Robot& robot, std::string out_filename);
+// Serializes a robot to a URDF XML string.
+std::string exportRobotToString(const Robot& robot);
+
+// Serializes a robot to a URDF file. Returns true if the file was written successfully.
+bool exportRobot(const Robot& robot, std::string out_filename);
 
 // Returns the document's <robot> root node, including namespace-tolerant matches.
 pugi::xml_node findRoot(const pugi::xml_document& doc);

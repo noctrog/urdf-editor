@@ -324,9 +324,14 @@ void App::drawMenu() {
             }
         } else {
             if (ImGui::Button("Save anyway")) {
-                exportRobot(*robot_, pending_save_path_);
-                command_buffer_.setSavePoint();
-                LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
+                if (exportRobot(*robot_, pending_save_path_)) {
+                    command_buffer_.setSavePoint();
+                    LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
+                } else {
+                    save_error_message_ =
+                        fmt::format("Could not write URDF file '{}'.", pending_save_path_);
+                    pending_save_error_ = true;
+                }
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
@@ -368,6 +373,24 @@ void App::drawMenu() {
         ImGui::Spacing();
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
         ImGui::TextWrapped("%s", load_error_message_.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+        if (ImGui::Button("OK")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // Save error modal (triggered when writing a URDF file fails)
+    if (pending_save_error_) {
+        ImGui::OpenPopup("Save Error");
+        pending_save_error_ = false;
+    }
+    if (ImGui::BeginPopupModal("Save Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to save URDF file:");
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
+        ImGui::TextWrapped("%s", save_error_message_.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Separator();
         if (ImGui::Button("OK")) {
@@ -822,9 +845,14 @@ void App::saveFile() {
     if (result == NFD_OKAY) {
         validation_results_ = robot_->validate();
         if (validation_results_.empty()) {
-            LOG_F(INFO, "Success! %s", out_path.get());
-            exportRobot(*robot_, out_path.get());
-            command_buffer_.setSavePoint();
+            if (exportRobot(*robot_, out_path.get())) {
+                LOG_F(INFO, "Saved URDF: %s", out_path.get());
+                command_buffer_.setSavePoint();
+            } else {
+                save_error_message_ =
+                    fmt::format("Could not write URDF file '{}'.", out_path.get());
+                pending_save_error_ = true;
+            }
         } else {
             pending_save_ = true;
             pending_save_path_ = out_path.get();

@@ -407,6 +407,11 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
         return {std::nullopt, fmt::format("URDF root element must be <robot>, found <{}>", found)};
     }
 
+    std::string robot_name = robot_el.attribute("name").as_string();
+    if (robot_name.empty()) {
+        robot_name = "robot";
+    }
+
     // Global definitions take precedence; inline definitions are promoted only
     // when they introduce a material not already present in the global map.
     std::map<std::string, Material> materials;
@@ -431,20 +436,30 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
             }
         }
     }
-    // Keep resolved texture paths in memory while preserving original mesh
-    // filenames separately for URDF export.
+    // Keep resolved texture paths separately so the original URI/relative path
+    // is preserved verbatim for URDF export.
     for (auto& [name, mat] : materials) {
-        if (mat.texture_file) {
-            mat.texture_file = resolveFilePath(*mat.texture_file, urdf_dir);
+        if (mat.texture_file && !mat.texture_file->empty()) {
+            mat.resolved_texture_file = resolveFilePath(*mat.texture_file, urdf_dir);
         }
     }
 
-    // Preserve unsupported transmission data exactly enough to export it again.
+    // Preserve transmission and other unrecognized top-level <robot> XML elements
+    // (such as <gazebo>, <ros2_control>, <sensor>) for lossless round trips.
     std::vector<std::string> transmissions;
-    for (const pugi::xml_node& tx : robot_el.children("transmission")) {
-        std::ostringstream oss;
-        tx.print(oss);
-        transmissions.push_back(oss.str());
+    std::vector<std::string> extra_xml;
+    for (const pugi::xml_node& child : robot_el.children()) {
+        if (child.type() != pugi::node_element) continue;
+        const std::string tag = child.name();
+        if (tag == "transmission") {
+            std::ostringstream oss;
+            child.print(oss);
+            transmissions.push_back(oss.str());
+        } else if (tag != "link" && tag != "joint" && tag != "material") {
+            std::ostringstream oss;
+            child.print(oss);
+            extra_xml.push_back(oss.str());
+        }
     }
 
     // Index links by name so each indexed joint can validate and attach its endpoints.
@@ -535,7 +550,9 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     }
 
     RobotPtr robot = std::make_shared<Robot>(tree_root, materials);
+    robot->setName(std::move(robot_name));
     robot->setTransmissions(std::move(transmissions));
+    robot->setExtraXml(std::move(extra_xml));
     robot->setUrdfDir(urdf_dir);
 
     LOG_F(INFO, "URDF Tree built successfully!");
@@ -1064,37 +1081,40 @@ std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& mat_node) {
     return *res.value;
 }
 
-void exportRobot(const Robot& robot, std::string out_filename) {
-    pugi::xml_document out_doc;
+static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc) {
     const LinkNodePtr root_node = robot.getRoot();
 
     pugi::xml_node robot_root = out_doc.append_child("robot");
+    const std::string& robot_name = robot.getName();
+    robot_root.append_attribute("name") = robot_name.empty() ? "robot" : robot_name.c_str();
 
-    // Write links first so their serialized order is stable and independent of joints.
-    std::deque<LinkNodePtr> deq{root_node};
-    while (not deq.empty()) {
-        auto current_link = deq.front();
-        deq.pop_front();
+    if (root_node) {
+        // Write links first so their serialized order is stable and independent of joints.
+        std::deque<LinkNodePtr> deq{root_node};
+        while (not deq.empty()) {
+            auto current_link = deq.front();
+            deq.pop_front();
 
-        pugi::xml_node link_node = robot_root.append_child("link");
-        linkToXmlNode(link_node, current_link->link);
+            pugi::xml_node link_node = robot_root.append_child("link");
+            linkToXmlNode(link_node, current_link->link);
 
-        for (const auto& joint : current_link->children) {
-            deq.push_back(joint->child);
+            for (const auto& joint : current_link->children) {
+                deq.push_back(joint->child);
+            }
         }
-    }
 
-    // Write joints in a separate pass because they are children of links in memory.
-    deq = std::deque<LinkNodePtr>{root_node};
-    while (not deq.empty()) {
-        auto current_link = deq.front();
-        deq.pop_front();
+        // Write joints in a separate pass because they are children of links in memory.
+        deq = std::deque<LinkNodePtr>{root_node};
+        while (not deq.empty()) {
+            auto current_link = deq.front();
+            deq.pop_front();
 
-        for (const auto& joint : current_link->children) {
-            pugi::xml_node joint_node = robot_root.append_child("joint");
-            jointToXmlNode(joint_node, joint->joint);
+            for (const auto& joint : current_link->children) {
+                pugi::xml_node joint_node = robot_root.append_child("joint");
+                jointToXmlNode(joint_node, joint->joint);
 
-            deq.push_back(joint->child);
+                deq.push_back(joint->child);
+            }
         }
     }
 
@@ -1104,18 +1124,38 @@ void exportRobot(const Robot& robot, std::string out_filename) {
         materialToXmlNode(mat_node, mat.second);
     }
 
-    // Reparse preserved XML before copying it into this document's ownership.
-    for (const auto& tx_xml : robot.getTransmissions()) {
-        pugi::xml_document tx_doc;
-        tx_doc.load_string(tx_xml.c_str());
-        if (tx_doc.first_child()) {
-            robot_root.append_copy(tx_doc.first_child());
+    auto appendRawXml = [&](const std::vector<std::string>& snippets) {
+        for (const auto& raw_xml : snippets) {
+            pugi::xml_document raw_doc;
+            raw_doc.load_string(raw_xml.c_str());
+            if (raw_doc.first_child()) {
+                robot_root.append_copy(raw_doc.first_child());
+            }
         }
-    }
+    };
+
+    // Reparse preserved XML before copying it into this document's ownership.
+    appendRawXml(robot.getTransmissions());
+    appendRawXml(robot.getExtraXml());
+}
+
+std::string exportRobotToString(const Robot& robot) {
+    pugi::xml_document out_doc;
+    serializeRobotToDoc(robot, out_doc);
+    std::ostringstream oss;
+    out_doc.save(oss);
+    return oss.str();
+}
+
+bool exportRobot(const Robot& robot, std::string out_filename) {
+    pugi::xml_document out_doc;
+    serializeRobotToDoc(robot, out_doc);
 
     if (!out_doc.save_file(out_filename.c_str())) {
         LOG_F(ERROR, "File %s could not be opened or written!", out_filename.c_str());
+        return false;
     }
+    return true;
 }
 
 void linkToXmlNode(pugi::xml_node& xml_node, const Link& link) {
@@ -1441,6 +1481,12 @@ void Robot::reloadTexture(const std::string& material_name) {
 
     auto mat_it = materials_.find(material_name);
     if (mat_it != materials_.end()) {
+        if (mat_it->second.texture_file && !mat_it->second.texture_file->empty()) {
+            mat_it->second.resolved_texture_file =
+                resolveFilePath(*mat_it->second.texture_file, urdf_dir_);
+        } else {
+            mat_it->second.resolved_texture_file = std::nullopt;
+        }
         loadTextureForMaterial(material_name, mat_it->second);
     }
 }
@@ -1448,13 +1494,16 @@ void Robot::reloadTexture(const std::string& material_name) {
 void Robot::loadTextureForMaterial(const std::string& name, const Material& mat) {
     if (!mat.texture_file || mat.texture_file->empty()) return;
 
-    if (!std::filesystem::exists(*mat.texture_file)) {
-        LOG_F(WARNING, "Texture file not found for material '%s': %s", name.c_str(),
-              mat.texture_file->c_str());
+    const std::string path = (mat.resolved_texture_file && !mat.resolved_texture_file->empty())
+                                 ? *mat.resolved_texture_file
+                                 : resolveFilePath(*mat.texture_file, urdf_dir_);
+
+    if (!std::filesystem::exists(path)) {
+        LOG_F(WARNING, "Texture file not found for material '%s': %s", name.c_str(), path.c_str());
         return;
     }
 
-    loaded_textures_[name] = LoadTexture(mat.texture_file->c_str());
+    loaded_textures_[name] = LoadTexture(path.c_str());
 }
 
 void Robot::updateMaterial(const LinkNodePtr& link) {
@@ -1665,11 +1714,19 @@ const std::map<std::string, Material>& Robot::getMaterials() const { return mate
 
 std::map<std::string, Material>& Robot::getMutableMaterials() { return materials_; }
 
+const std::string& Robot::getName() const { return name_; }
+
+void Robot::setName(std::string name) { name_ = std::move(name); }
+
 const std::vector<std::string>& Robot::getTransmissions() const { return transmissions_; }
 
 void Robot::setTransmissions(std::vector<std::string> transmissions) {
     transmissions_ = std::move(transmissions);
 }
+
+const std::vector<std::string>& Robot::getExtraXml() const { return extra_xml_; }
+
+void Robot::setExtraXml(std::vector<std::string> extra_xml) { extra_xml_ = std::move(extra_xml); }
 
 const std::string& Robot::getUrdfDir() const { return urdf_dir_; }
 
