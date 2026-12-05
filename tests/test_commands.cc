@@ -777,19 +777,23 @@ TEST_CASE("AddMaterialCommand, DeleteMaterialCommand, and RenameLinkCommand exec
     CHECK(joint_gc->joint.parent == "link_b");
 }
 
-TEST_CASE("Optional property Create commands execute and undo cleanly") {
+TEST_CASE("Optional property create/delete and rebuildPrimitiveModel execute and undo cleanly") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
     urdf::OriginRawPtr selected_origin = nullptr;
 
     std::optional<std::string> opt_name;
-    CreateNameCommand name_cmd(opt_name);
+    UpdatePropertyCommand<std::optional<std::string>> name_cmd(opt_name, std::nullopt,
+                                                               std::string());
     name_cmd.execute();
     CHECK(opt_name.has_value());
     name_cmd.undo();
     CHECK_FALSE(opt_name.has_value());
 
     std::optional<urdf::Origin> opt_origin;
-    CreateOriginCommand origin_cmd(opt_origin, selected_origin);
+    auto origin_post = [&]() { selected_origin = opt_origin ? &*opt_origin : nullptr; };
+    UpdatePropertyCommand<std::optional<urdf::Origin>> origin_cmd(opt_origin, std::nullopt,
+                                                                  urdf::Origin(), origin_post);
     origin_cmd.execute();
     REQUIRE(opt_origin.has_value());
     CHECK(selected_origin == &*opt_origin);
@@ -798,53 +802,41 @@ TEST_CASE("Optional property Create commands execute and undo cleanly") {
     CHECK(selected_origin == nullptr);
 
     std::optional<urdf::Axis> opt_axis;
-    CreateAxisCommand axis_cmd(opt_axis);
+    UpdatePropertyCommand<std::optional<urdf::Axis>> axis_cmd(opt_axis, std::nullopt, urdf::Axis());
     axis_cmd.execute();
     REQUIRE(opt_axis.has_value());
     CHECK(opt_axis->xyz.x == doctest::Approx(1.0f));
     axis_cmd.undo();
     CHECK_FALSE(opt_axis.has_value());
 
-    std::optional<urdf::Dynamics> opt_dyn;
-    CreateDynamicsCommand dyn_cmd(opt_dyn);
-    dyn_cmd.execute();
-    CHECK(opt_dyn.has_value());
-    dyn_cmd.undo();
-    CHECK_FALSE(opt_dyn.has_value());
-
-    std::optional<urdf::Limit> opt_lim;
-    CreateLimitCommand lim_cmd(opt_lim);
-    lim_cmd.execute();
-    CHECK(opt_lim.has_value());
-    lim_cmd.undo();
-    CHECK_FALSE(opt_lim.has_value());
-
-    std::optional<urdf::Mimic> opt_mimic;
-    CreateMimicCommand mimic_cmd(opt_mimic);
-    mimic_cmd.execute();
-    CHECK(opt_mimic.has_value());
-    mimic_cmd.undo();
-    CHECK_FALSE(opt_mimic.has_value());
-
-    std::optional<urdf::Calibration> opt_cal;
-    CreateCalibrationCommand cal_cmd(opt_cal);
-    cal_cmd.execute();
-    CHECK(opt_cal.has_value());
-    cal_cmd.undo();
-    CHECK_FALSE(opt_cal.has_value());
-
-    std::optional<urdf::SafetyController> opt_sc;
-    CreateSafetyControllerCommand sc_cmd(opt_sc);
-    sc_cmd.execute();
-    CHECK(opt_sc.has_value());
-    sc_cmd.undo();
-    CHECK_FALSE(opt_sc.has_value());
-
-    CreateInertialCommand in_cmd(root, selected_origin);
+    auto inertial_post = [&]() {
+        selected_origin = root->link.inertial ? &root->link.inertial->origin : nullptr;
+    };
+    UpdatePropertyCommand<std::optional<urdf::Inertial>> in_cmd(
+        [root]() { return &root->link.inertial; }, std::nullopt, urdf::Inertial(), inertial_post);
     in_cmd.execute();
     REQUIRE(root->link.inertial.has_value());
     CHECK(selected_origin == &root->link.inertial->origin);
     in_cmd.undo();
     CHECK_FALSE(root->link.inertial.has_value());
     CHECK(selected_origin == nullptr);
+
+    // Verify rebuildPrimitiveModel preserves transform and only applies lighting shader to visuals.
+    attachMockVisual(root);
+    attachMockCollision(root);
+    Shader custom_shader{};
+    custom_shader.id = 42;
+    root->visual_models[0].transform = MatrixTranslate(1.0f, 2.0f, 3.0f);
+    root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color = RED;
+    root->collision_models[0].transform = MatrixTranslate(4.0f, 5.0f, 6.0f);
+
+    auto mock_geom = std::make_shared<CpuMockGeometry>();
+    rebuildPrimitiveModel(ModelTarget{root, true, 0}, custom_shader, mock_geom);
+    CHECK(root->visual_models[0].materials[0].shader.id == 42);
+    CHECK(root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == RED.r);
+    CHECK(root->visual_models[0].transform.m12 == doctest::Approx(1.0f));
+
+    rebuildPrimitiveModel(ModelTarget{root, false, 0}, custom_shader, mock_geom);
+    CHECK(root->collision_models[0].materials[0].shader.id != 42);
+    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(4.0f));
 }

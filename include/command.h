@@ -31,6 +31,10 @@ struct ModelTarget {
     Model* model() const;
 };
 
+// Rebuilds a visual or collision primitive model while preserving visual shader and material state.
+void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
+                           const urdf::GeometryTypePtr& geom);
+
 // Changes one value and optionally refreshes dependent state after each change.
 //
 // Args:
@@ -198,101 +202,6 @@ class DeleteJointCommand : public Command {
     bool deleted_ = false;
 };
 
-// Creates an empty optional name property.
-class CreateNameCommand : public Command {
-   public:
-    using TargetResolver = std::function<std::optional<std::string>*()>;
-
-    explicit CreateNameCommand(TargetResolver resolve_target);
-    explicit CreateNameCommand(std::optional<std::string>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    TargetResolver resolve_target_;
-};
-
-// Creates an origin property and selects it for viewport editing.
-class CreateOriginCommand : public Command {
-   public:
-    using TargetResolver = std::function<std::optional<urdf::Origin>*()>;
-
-    CreateOriginCommand(TargetResolver resolve_target, urdf::OriginRawPtr& selected_origin);
-    CreateOriginCommand(std::optional<urdf::Origin>& target, urdf::OriginRawPtr& selected_origin);
-    void execute() override;
-    void undo() override;
-
-   private:
-    TargetResolver resolve_target_;
-    urdf::OriginRawPtr& selected_origin_;
-};
-
-// Creates an axis property with its URDF default value.
-class CreateAxisCommand : public Command {
-   public:
-    explicit CreateAxisCommand(std::optional<urdf::Axis>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::Axis>& target_;
-};
-
-// Creates a joint dynamics property with default damping and friction.
-class CreateDynamicsCommand : public Command {
-   public:
-    explicit CreateDynamicsCommand(std::optional<urdf::Dynamics>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::Dynamics>& target_;
-};
-
-// Creates a joint limit property with editable default bounds.
-class CreateLimitCommand : public Command {
-   public:
-    explicit CreateLimitCommand(std::optional<urdf::Limit>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::Limit>& target_;
-};
-
-// Creates a joint mimic property with the URDF default multiplier and offset.
-class CreateMimicCommand : public Command {
-   public:
-    explicit CreateMimicCommand(std::optional<urdf::Mimic>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::Mimic>& target_;
-};
-
-// Creates a joint calibration property.
-class CreateCalibrationCommand : public Command {
-   public:
-    explicit CreateCalibrationCommand(std::optional<urdf::Calibration>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::Calibration>& target_;
-};
-
-// Creates a joint safety-controller property.
-class CreateSafetyControllerCommand : public Command {
-   public:
-    explicit CreateSafetyControllerCommand(std::optional<urdf::SafetyController>& target);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::optional<urdf::SafetyController>& target_;
-};
-
 // Replaces a visual or collision geometry and regenerates its render model.
 class ChangeGeometryCommand : public Command {
    public:
@@ -309,18 +218,6 @@ class ChangeGeometryCommand : public Command {
     ModelTarget target_;
     urdf::RobotPtr robot_;
     Shader shader_;
-};
-
-// Adds an inertial block to a link and selects its origin for editing.
-class CreateInertialCommand : public Command {
-   public:
-    explicit CreateInertialCommand(urdf::LinkNodePtr& link, urdf::OriginRawPtr& selected_origin);
-    void execute() override;
-    void undo() override;
-
-   private:
-    urdf::LinkNodePtr link_;
-    urdf::OriginRawPtr& selected_origin_;
 };
 
 // Appends a visual element to a link and creates its render model.
@@ -379,56 +276,6 @@ class DeleteCollisionCommand : public Command {
     int i_;
     urdf::Collision old_collision_;
     urdf::OriginRawPtr& selected_origin_;
-};
-
-// Updates a box's dimensions and rebuilds its model.
-class UpdateGeometryBoxCommand : public Command {
-   public:
-    UpdateGeometryBoxCommand(std::shared_ptr<urdf::Box>& box, const Vector3& old_size,
-                             ModelTarget target, const Shader& shader);
-    void execute() override;
-    void undo() override;
-
-   private:
-    Vector3 new_size_;
-    Vector3 old_size_;
-    std::shared_ptr<urdf::Box> box_;
-    ModelTarget target_;
-    Shader shader_;
-};
-
-// Updates a cylinder's radius and length and rebuilds its model.
-class UpdateGeometryCylinderCommand : public Command {
-   public:
-    UpdateGeometryCylinderCommand(std::shared_ptr<urdf::Cylinder>& cylinder, float old_radius,
-                                  float old_height, ModelTarget target, const Shader& shader);
-    void execute() override;
-    void undo() override;
-
-   private:
-    float new_radius_;
-    float new_length_;
-    float old_radius_;
-    float old_length_;
-    std::shared_ptr<urdf::Cylinder> cylinder_;
-    ModelTarget target_;
-    Shader shader_;
-};
-
-// Updates a sphere's radius and rebuilds its model.
-class UpdateGeometrySphereCommand : public Command {
-   public:
-    UpdateGeometrySphereCommand(std::shared_ptr<urdf::Sphere>& sphere, float old_radius,
-                                ModelTarget target, const Shader& shader);
-    void execute() override;
-    void undo() override;
-
-   private:
-    float new_radius_;
-    float old_radius_;
-    std::shared_ptr<urdf::Sphere> sphere_;
-    ModelTarget target_;
-    Shader shader_;
 };
 
 // Adds a global material definition to the active robot.

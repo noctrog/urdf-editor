@@ -1542,7 +1542,10 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
             auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
                 return &link_node->link.inertial;
             };
-            auto post = [this]() { selected_link_origin_ = nullptr; };
+            auto post = [this, link_node]() {
+                selected_link_origin_ =
+                    link_node->link.inertial ? &link_node->link.inertial->origin : nullptr;
+            };
             command_buffer_.add(
                 std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
                     resolver, old_inertial, std::nullopt, post));
@@ -1550,8 +1553,16 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
     } else {
         selected_link_origin_ = nullptr;
         if (ImGui::Button("Create inertial component")) {
+            auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
+                return &link_node->link.inertial;
+            };
+            auto post = [this, link_node]() {
+                selected_link_origin_ =
+                    link_node->link.inertial ? &link_node->link.inertial->origin : nullptr;
+            };
             command_buffer_.add(
-                std::make_shared<CreateInertialCommand>(link_node, selected_link_origin_));
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
+                    resolver, std::nullopt, urdf::Inertial(), post));
         }
     }
 }
@@ -1836,13 +1847,19 @@ void App::menuName(std::optional<std::string>& name,
         }
     } else {
         if (ImGui::Button("Create name")) {
-            command_buffer_.add(std::make_shared<CreateNameCommand>(resolver));
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
+                resolver, std::nullopt, std::string()));
         }
     }
 }
 
 void App::menuOrigin(std::optional<urdf::Origin>& origin,
                      std::function<std::optional<urdf::Origin>*()> resolver) {
+    auto origin_post = [this, resolver]() {
+        auto* opt = resolver ? resolver() : nullptr;
+        selected_link_origin_ = (opt && opt->has_value()) ? &(**opt) : nullptr;
+        if (robot_) robot_->forwardKinematics();
+    };
     if (origin) {
         auto origin_resolver = [resolver]() -> urdf::Origin* {
             auto* opt = resolver ? resolver() : nullptr;
@@ -1851,18 +1868,15 @@ void App::menuOrigin(std::optional<urdf::Origin>& origin,
         originGui(*origin, origin_resolver);
         if (ImGui::Button("Delete origin")) {
             auto old_origin = origin;
-            auto post = [this]() {
-                selected_link_origin_ = nullptr;
-                if (robot_) robot_->forwardKinematics();
-            };
             command_buffer_.add(
                 std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
-                    resolver, old_origin, std::nullopt, post));
+                    resolver, old_origin, std::nullopt, origin_post));
         }
     } else {
         if (ImGui::Button("Create origin")) {
             command_buffer_.add(
-                std::make_shared<CreateOriginCommand>(resolver, selected_link_origin_));
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                    resolver, std::nullopt, urdf::Origin(), origin_post));
         }
     }
 }
@@ -1931,7 +1945,8 @@ void App::menuAxis(std::optional<urdf::Axis>& axis) {
         }
     } else {
         if (ImGui::Button("Create axis")) {
-            command_buffer_.add(std::make_shared<CreateAxisCommand>(axis));
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Axis>>>(
+                axis, std::nullopt, urdf::Axis()));
         }
     }
 }
@@ -1952,7 +1967,9 @@ void App::menuDynamics(std::optional<urdf::Dynamics>& dynamics) {
         }
     } else {
         if (ImGui::Button("Create dynamics")) {
-            command_buffer_.add(std::make_shared<CreateDynamicsCommand>(dynamics));
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Dynamics>>>(
+                    dynamics, std::nullopt, urdf::Dynamics()));
         }
     }
 }
@@ -1975,7 +1992,8 @@ void App::menuLimit(std::optional<urdf::Limit>& limit) {
         }
     } else {
         if (ImGui::Button("Create limit")) {
-            command_buffer_.add(std::make_shared<CreateLimitCommand>(limit));
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Limit>>>(
+                limit, std::nullopt, urdf::Limit(0.0F, 1.0F, 1.0F, 1.0F)));
         }
     }
 }
@@ -1997,7 +2015,8 @@ void App::menuMimic(std::optional<urdf::Mimic>& mimic) {
         }
     } else {
         if (ImGui::Button("Create mimic")) {
-            command_buffer_.add(std::make_shared<CreateMimicCommand>(mimic));
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Mimic>>>(
+                mimic, std::nullopt, urdf::Mimic()));
         }
     }
 }
@@ -2018,7 +2037,9 @@ void App::menuCalibration(std::optional<urdf::Calibration>& calibration) {
         }
     } else {
         if (ImGui::Button("Create calibration")) {
-            command_buffer_.add(std::make_shared<CreateCalibrationCommand>(calibration));
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Calibration>>>(
+                    calibration, std::nullopt, urdf::Calibration()));
         }
     }
 }
@@ -2041,7 +2062,9 @@ void App::menuSafetyController(std::optional<urdf::SafetyController>& safety_con
         }
     } else {
         if (ImGui::Button("Create safety controller")) {
-            command_buffer_.add(std::make_shared<CreateSafetyControllerCommand>(safety_controller));
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::SafetyController>>>(
+                    safety_controller, std::nullopt, urdf::SafetyController()));
         }
     }
 }
@@ -2091,6 +2114,9 @@ void App::menuGeometry(const ModelTarget& target) {
                 }
             }
 
+            auto rebuild = [type, target, shader = shader_]() {
+                rebuildPrimitiveModel(target, shader, type);
+            };
             switch (choice) {
                 case 0:
                     if (auto box = std::dynamic_pointer_cast<urdf::Box>(type)) {
@@ -2101,8 +2127,9 @@ void App::menuGeometry(const ModelTarget& target) {
                             box->size.x = std::max(box->size.x, kMinGeometryDim);
                             box->size.y = std::max(box->size.y, kMinGeometryDim);
                             box->size.z = std::max(box->size.z, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdateGeometryBoxCommand>(
-                                box, *snapshot_vec3_, target, shader_));
+                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+                                [box]() { return &box->size; }, *snapshot_vec3_, box->size,
+                                rebuild));
                             snapshot_vec3_.reset();
                         }
                     }
@@ -2116,8 +2143,9 @@ void App::menuGeometry(const ModelTarget& target) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             cylinder->radius = std::max(cylinder->radius, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
-                                cylinder, *snapshot_float_, cylinder->length, target, shader_));
+                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
+                                [cylinder]() { return &cylinder->radius; }, *snapshot_float_,
+                                cylinder->radius, rebuild));
                             snapshot_float_.reset();
                         }
 
@@ -2128,8 +2156,9 @@ void App::menuGeometry(const ModelTarget& target) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             cylinder->length = std::max(cylinder->length, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdateGeometryCylinderCommand>(
-                                cylinder, cylinder->radius, *snapshot_float_, target, shader_));
+                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
+                                [cylinder]() { return &cylinder->length; }, *snapshot_float_,
+                                cylinder->length, rebuild));
                             snapshot_float_.reset();
                         }
                     }
@@ -2143,8 +2172,9 @@ void App::menuGeometry(const ModelTarget& target) {
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && snapshot_float_) {
                             sphere->radius = std::max(sphere->radius, kMinGeometryDim);
-                            command_buffer_.add(std::make_shared<UpdateGeometrySphereCommand>(
-                                sphere, *snapshot_float_, target, shader_));
+                            command_buffer_.add(std::make_shared<UpdatePropertyCommand<float>>(
+                                [sphere]() { return &sphere->radius; }, *snapshot_float_,
+                                sphere->radius, rebuild));
                             snapshot_float_.reset();
                         }
                     }
