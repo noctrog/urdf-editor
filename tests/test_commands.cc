@@ -1,0 +1,460 @@
+#include <command.h>
+#include <doctest/doctest.h>
+#include <raylib.h>
+#include <raymath.h>
+#include <robot.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <tuple>
+
+namespace {
+
+Model makeCpuOnlyModel() {
+    Model model{};
+    model.transform = MatrixIdentity();
+    model.meshCount = 1;
+    model.materialCount = 1;
+    model.meshes = static_cast<::Mesh*>(RL_CALLOC(1, sizeof(::Mesh)));
+    model.meshes[0].vertexCount = 3;
+    model.meshes[0].triangleCount = 1;
+    model.meshes[0].vertices = static_cast<float*>(RL_CALLOC(9, sizeof(float)));
+    model.materials = static_cast<::Material*>(RL_CALLOC(1, sizeof(::Material)));
+    model.materials[0] = LoadMaterialDefault();
+    model.meshMaterial = static_cast<int*>(RL_CALLOC(1, sizeof(int)));
+    model.meshMaterial[0] = 0;
+    return model;
+}
+
+struct CpuMockGeometry : public urdf::GeometryType {
+    Model generateGeometry() override { return makeCpuOnlyModel(); }
+    urdf::GeometryTypePtr clone() const override { return std::make_shared<CpuMockGeometry>(); }
+};
+
+auto makeTreeRobot() {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+
+    auto link_a = std::make_shared<urdf::LinkNode>(urdf::Link("link_a"), nullptr);
+    auto joint_a = std::make_shared<urdf::JointNode>(
+        urdf::Joint("joint_a", "root", "link_a", "fixed"), root, link_a);
+    link_a->parent = joint_a;
+    root->children.push_back(joint_a);
+
+    auto link_b = std::make_shared<urdf::LinkNode>(urdf::Link("link_b"), nullptr);
+    auto joint_b = std::make_shared<urdf::JointNode>(
+        urdf::Joint("joint_b", "root", "link_b", "fixed"), root, link_b);
+    link_b->parent = joint_b;
+    root->children.push_back(joint_b);
+
+    auto link_c = std::make_shared<urdf::LinkNode>(urdf::Link("link_c"), nullptr);
+    auto joint_c = std::make_shared<urdf::JointNode>(
+        urdf::Joint("joint_c", "root", "link_c", "fixed"), root, link_c);
+    link_c->parent = joint_c;
+    root->children.push_back(joint_c);
+
+    auto grandchild = std::make_shared<urdf::LinkNode>(urdf::Link("grandchild"), nullptr);
+    auto joint_gc = std::make_shared<urdf::JointNode>(
+        urdf::Joint("joint_gc", "link_b", "grandchild", "fixed"), link_b, grandchild);
+    grandchild->parent = joint_gc;
+    link_b->children.push_back(joint_gc);
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+    return std::make_tuple(robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc,
+                           grandchild);
+}
+
+void attachMockVisual(const urdf::LinkNodePtr& link, const std::string& name = "") {
+    urdf::Visual vis;
+    if (!name.empty()) vis.name = name;
+    vis.origin = urdf::Origin(Vector3{1.0f, 0.0f, 0.0f}, Vector3{0.0f, 0.0f, 0.0f});
+    vis.geometry.type = std::make_shared<CpuMockGeometry>();
+    link->link.visual.push_back(vis);
+    link->visual_models.push_back(makeCpuOnlyModel());
+}
+
+void attachMockCollision(const urdf::LinkNodePtr& link) {
+    urdf::Collision col;
+    col.origin = urdf::Origin(Vector3{0.0f, 1.0f, 0.0f}, Vector3{0.0f, 0.0f, 0.0f});
+    col.geometry.type = std::make_shared<CpuMockGeometry>();
+    link->link.collision.push_back(col);
+    link->collision_models.push_back(makeCpuOnlyModel());
+}
+
+}  // namespace
+
+TEST_CASE("JointChangeParentCommand reparents and restores index after sibling vector changes") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    // joint_b starts at index 1 in root->children ([joint_a, joint_b, joint_c]).
+    JointChangeParentCommand cmd(joint_b, link_a, robot);
+    cmd.execute();
+
+    CHECK(joint_b->parent.lock() == link_a);
+    CHECK(joint_b->joint.parent == "link_a");
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[0] == joint_a);
+    CHECK(root->children[1] == joint_c);
+    REQUIRE(link_a->children.size() == 1);
+    CHECK(link_a->children[0] == joint_b);
+
+    // Grow old_parent->children enough to force vector reallocation (invalidating iterators).
+    for (int i = 0; i < 32; ++i) {
+        auto extra_link =
+            std::make_shared<urdf::LinkNode>(urdf::Link("extra_" + std::to_string(i)), nullptr);
+        auto extra_joint = std::make_shared<urdf::JointNode>(
+            urdf::Joint(("extra_j_" + std::to_string(i)).c_str(), "root",
+                        extra_link->link.name.c_str(), "fixed"),
+            root, extra_link);
+        extra_link->parent = extra_joint;
+        root->children.push_back(extra_joint);
+    }
+
+    cmd.undo();
+
+    CHECK(joint_b->parent.lock() == root);
+    CHECK(joint_b->joint.parent == "root");
+    REQUIRE(root->children.size() > 2);
+    CHECK(root->children[0] == joint_a);
+    CHECK(root->children[1] == joint_b);
+    CHECK(root->children[2] == joint_c);
+    CHECK(link_a->children.empty());
+
+    // Redo, then shrink old_parent->children below old_position_ (1) to verify clamped insert.
+    cmd.execute();
+    root->children.clear();
+
+    cmd.undo();
+    REQUIRE(root->children.size() == 1);
+    CHECK(root->children[0] == joint_b);
+}
+
+TEST_CASE("JointChangeParentCommand rejects cycles onto child and grandchild links") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    SUBCASE("direct child link") {
+        JointChangeParentCommand cmd(joint_b, link_b, robot);
+        cmd.execute();
+
+        CHECK(joint_b->parent.lock() == root);
+        CHECK(joint_b->joint.parent == "root");
+        REQUIRE(root->children.size() == 3);
+        CHECK(root->children[1] == joint_b);
+        CHECK(link_b->children.size() == 1);
+
+        // Undo on a rejected command must be a safe no-op.
+        cmd.undo();
+        CHECK(joint_b->parent.lock() == root);
+        REQUIRE(root->children.size() == 3);
+    }
+
+    SUBCASE("grandchild link") {
+        JointChangeParentCommand cmd(joint_b, grandchild, robot);
+        cmd.execute();
+
+        CHECK(joint_b->parent.lock() == root);
+        CHECK(joint_b->joint.parent == "root");
+        REQUIRE(root->children.size() == 3);
+        CHECK(grandchild->children.empty());
+
+        cmd.undo();
+        CHECK(joint_b->parent.lock() == root);
+        REQUIRE(root->children.size() == 3);
+    }
+}
+
+TEST_CASE("UpdateGeometryMeshCommand handles missing, directory, and empty paths safely") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto mesh = std::make_shared<urdf::Mesh>("");
+    urdf::Visual vis;
+    vis.geometry.type = mesh;
+    root->link.visual.push_back(vis);
+    root->visual_models.push_back(makeCpuOnlyModel());
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+    Shader shader{};
+    ModelTarget target{root, true, 0};
+
+    SUBCASE("non-existent mesh path from CPU-only initial model") {
+        UpdateGeometryMeshCommand cmd(mesh, "/nonexistent/path/does_not_exist.stl", target, robot,
+                                      shader);
+        cmd.execute();
+
+        CHECK(mesh->filename == "/nonexistent/path/does_not_exist.stl");
+        CHECK(root->visual_models[0].meshCount == 0);
+        CHECK(root->visual_models[0].materialCount == 0);
+        CHECK(root->visual_models[0].materials == nullptr);
+
+        // Undo back to empty resolved_path must also not crash.
+        cmd.undo();
+        CHECK(mesh->filename.empty());
+        CHECK(root->visual_models[0].meshCount == 0);
+
+        // Re-execute from Model{} must also not crash.
+        cmd.execute();
+        CHECK(root->visual_models[0].meshCount == 0);
+    }
+
+    SUBCASE("directory path and empty string are ignored safely") {
+        const std::string dir_path = std::filesystem::temp_directory_path().string();
+        UpdateGeometryMeshCommand dir_cmd(mesh, dir_path, target, robot, shader);
+        dir_cmd.execute();
+        CHECK(root->visual_models[0].meshCount == 0);
+
+        UpdateGeometryMeshCommand empty_cmd(mesh, "", target, robot, shader);
+        empty_cmd.execute();
+        CHECK(mesh->filename.empty());
+        CHECK(mesh->resolved_path.empty());
+        CHECK(root->visual_models[0].meshCount == 0);
+    }
+}
+
+TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths via Robot::urdf_dir") {
+    namespace fs = std::filesystem;
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path pkg_root = fs::temp_directory_path() / ("urdf_editor_r4_test_" + suffix);
+    const fs::path urdf_dir = pkg_root / "urdf";
+    fs::create_directories(urdf_dir);
+    {
+        std::ofstream pkg_xml(pkg_root / "package.xml");
+        pkg_xml << "<package><name>test_pkg</name></package>\n";
+    }
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto mesh = std::make_shared<urdf::Mesh>("");
+    urdf::Visual vis;
+    vis.geometry.type = mesh;
+    root->link.visual.push_back(vis);
+    root->visual_models.push_back(Model{});
+
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->setUrdfDir(urdf_dir.string());
+    Shader shader{};
+    ModelTarget target{root, true, 0};
+
+    UpdateGeometryMeshCommand rel_cmd(mesh, "meshes/part.stl", target, robot, shader);
+    rel_cmd.execute();
+    CHECK(mesh->filename == "meshes/part.stl");
+    CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+
+    UpdateGeometryMeshCommand pkg_cmd(mesh, "package://test_pkg/meshes/arm.dae", target, robot,
+                                      shader);
+    pkg_cmd.execute();
+    CHECK(mesh->filename == "package://test_pkg/meshes/arm.dae");
+    CHECK(mesh->resolved_path == (pkg_root / "meshes/arm.dae").string());
+
+    pkg_cmd.undo();
+    CHECK(mesh->filename == "meshes/part.stl");
+    CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+
+    fs::remove_all(pkg_root);
+}
+
+TEST_CASE("ChangeGeometryCommand handles missing mesh and vector reallocation safely") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    attachMockVisual(root, "vis0");
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    ModelTarget target{root, true, 0};
+    auto old_geom = root->link.visual[0].geometry.type;
+    auto empty_mesh = std::make_shared<urdf::Mesh>("");
+
+    ChangeGeometryCommand cmd(old_geom, empty_mesh, target, robot);
+    cmd.execute();
+    CHECK(root->link.visual[0].geometry.type == empty_mesh);
+    CHECK(root->visual_models[0].meshCount == 0);
+
+    // Force reallocation of link->link.visual and link->visual_models before undo.
+    for (int i = 0; i < 32; ++i) {
+        attachMockVisual(root, "extra");
+    }
+
+    cmd.undo();
+    CHECK(root->link.visual[0].geometry.type == old_geom);
+    CHECK(root->visual_models[0].meshCount == 1);
+}
+
+TEST_CASE("UpdatePropertyCommand with resolver survives vector reallocation and map erase+undo") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    attachMockVisual(root, "initial_name");
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    SUBCASE("std::vector<Visual> reallocation") {
+        auto name_resolver = [root]() -> std::optional<std::string>* {
+            return !root->link.visual.empty() ? &root->link.visual[0].name : nullptr;
+        };
+        auto origin_resolver = [root]() -> std::optional<urdf::Origin>* {
+            return !root->link.visual.empty() ? &root->link.visual[0].origin : nullptr;
+        };
+
+        auto old_origin = root->link.visual[0].origin;
+        auto new_origin =
+            std::optional<urdf::Origin>(urdf::Origin(Vector3{4.0f, 5.0f, 6.0f}, Vector3Zero()));
+
+        UpdatePropertyCommand<std::optional<std::string>> rename_cmd(
+            name_resolver, std::optional<std::string>("initial_name"),
+            std::optional<std::string>("edited_name"));
+        UpdatePropertyCommand<std::optional<urdf::Origin>> move_cmd(origin_resolver, old_origin,
+                                                                    new_origin);
+
+        rename_cmd.execute();
+        move_cmd.execute();
+
+        // Force multiple vector reallocations.
+        for (int i = 0; i < 64; ++i) {
+            attachMockVisual(root, "pad_" + std::to_string(i));
+        }
+
+        REQUIRE(root->link.visual[0].name.has_value());
+        CHECK(*root->link.visual[0].name == "edited_name");
+
+        rename_cmd.undo();
+        move_cmd.undo();
+
+        REQUIRE(root->link.visual[0].name.has_value());
+        CHECK(*root->link.visual[0].name == "initial_name");
+        REQUIRE(root->link.visual[0].origin.has_value());
+        CHECK(root->link.visual[0].origin->xyz.x == doctest::Approx(1.0f));
+
+        rename_cmd.execute();
+        move_cmd.execute();
+        CHECK(*root->link.visual[0].name == "edited_name");
+        CHECK(root->link.visual[0].origin->xyz.x == doctest::Approx(4.0f));
+    }
+
+    SUBCASE("std::map<std::string, Material> erase and undo") {
+        urdf::Material mat;
+        mat.name = "mat_red";
+        mat.rgba = Vector4{1.0f, 0.0f, 0.0f, 1.0f};
+        mat.texture_file = "tex_a.png";
+        robot->getMutableMaterials()[mat.name] = mat;
+
+        auto rgba_resolver = [robot]() -> Vector4* {
+            auto& mats = robot->getMutableMaterials();
+            auto it = mats.find("mat_red");
+            return (it != mats.end() && it->second.rgba) ? &*it->second.rgba : nullptr;
+        };
+        auto tex_resolver = [robot]() -> std::optional<std::string>* {
+            auto& mats = robot->getMutableMaterials();
+            auto it = mats.find("mat_red");
+            return it != mats.end() ? &it->second.texture_file : nullptr;
+        };
+
+        UpdatePropertyCommand<Vector4> color_cmd(rgba_resolver, Vector4{1.0f, 0.0f, 0.0f, 1.0f},
+                                                 Vector4{0.0f, 1.0f, 0.0f, 1.0f});
+        UpdatePropertyCommand<std::optional<std::string>> tex_cmd(
+            tex_resolver, std::optional<std::string>("tex_a.png"),
+            std::optional<std::string>("tex_b.png"));
+
+        color_cmd.execute();
+        tex_cmd.execute();
+
+        DeleteMaterialCommand del_cmd(robot, "mat_red");
+        del_cmd.execute();
+        CHECK(robot->getMaterials().count("mat_red") == 0);
+
+        // Undo while erased must safely no-op instead of writing freed map node memory.
+        color_cmd.undo();
+        CHECK(robot->getMaterials().count("mat_red") == 0);
+
+        // Undo deletion (re-inserts at a brand new std::map node address).
+        del_cmd.undo();
+        REQUIRE(robot->getMaterials().count("mat_red") == 1);
+
+        // Now undoing color & texture edits updates the re-inserted map entry cleanly.
+        color_cmd.undo();
+        tex_cmd.undo();
+        const auto& restored = robot->getMaterials().at("mat_red");
+        REQUIRE(restored.rgba.has_value());
+        CHECK(restored.rgba->x == doctest::Approx(1.0f));
+        CHECK(restored.rgba->y == doctest::Approx(0.0f));
+        REQUIRE(restored.texture_file.has_value());
+        CHECK(*restored.texture_file == "tex_a.png");
+    }
+}
+
+TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_link_origin_") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    attachMockVisual(root, "v0");
+    attachMockCollision(root);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::OriginRawPtr selected_origin = &*root->link.visual[0].origin;
+    DeleteVisualCommand del_vis(root, 0, robot, selected_origin);
+    del_vis.execute();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.visual.empty());
+
+    selected_origin = &*root->link.collision[0].origin;
+    del_vis.undo();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.visual.size() == 1);
+
+    selected_origin = &*root->link.collision[0].origin;
+    DeleteCollisionCommand del_col(root, 0, selected_origin);
+    del_col.execute();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.collision.empty());
+
+    urdf::Origin dummy;
+    selected_origin = &dummy;
+    del_col.undo();
+    CHECK(selected_origin == nullptr);
+    CHECK(root->link.collision.size() == 1);
+}
+
+TEST_CASE("CreateRobotCommand and LoadRobotCommand invoke on_robot_changed on swap") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("initial"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    Shader shader{};
+
+    SUBCASE("CreateRobotCommand") {
+        int callback_count = 0;
+        CreateRobotCommand cmd(robot, shader);
+        cmd.setOnRobotChanged([&]() { ++callback_count; });
+
+        cmd.execute();
+        CHECK(callback_count == 1);
+        CHECK(robot->getRoot()->link.name == "root");
+
+        cmd.undo();
+        CHECK(callback_count == 2);
+        CHECK(robot->getRoot()->link.name == "initial");
+    }
+
+    SUBCASE("LoadRobotCommand") {
+        namespace fs = std::filesystem;
+        const auto suffix =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const fs::path urdf_path =
+            fs::temp_directory_path() / ("urdf_editor_load_test_" + suffix + ".urdf");
+        {
+            std::ofstream out(urdf_path);
+            out << R"(<robot name="loaded_bot"><link name="loaded_base"/></robot>)";
+        }
+
+        int callback_count = 0;
+        LoadRobotCommand cmd(urdf_path.string(), robot, shader);
+        cmd.setOnRobotChanged([&]() { ++callback_count; });
+
+        cmd.execute();
+        CHECK(callback_count == 1);
+        REQUIRE(robot != nullptr);
+        CHECK(robot->getRoot()->link.name == "loaded_base");
+        CHECK(robot->getUrdfDir() == urdf_path.parent_path().string());
+
+        cmd.undo();
+        CHECK(callback_count == 2);
+        CHECK(robot->getRoot()->link.name == "initial");
+
+        cmd.execute();
+        CHECK(callback_count == 3);
+        CHECK(robot->getRoot()->link.name == "loaded_base");
+
+        fs::remove(urdf_path);
+    }
+}

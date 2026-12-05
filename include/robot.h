@@ -373,6 +373,11 @@ class Robot {
     // Replaces the raw transmission XML retained for export.
     void setTransmissions(std::vector<std::string> transmissions);
 
+    // Returns the directory of the loaded URDF file used to resolve relative/package paths.
+    const std::string& getUrdfDir() const;
+    // Sets the directory of the loaded URDF file.
+    void setUrdfDir(std::string urdf_dir);
+
     // Loads texture resources for all global materials that reference texture files.
     void loadTextures();
     // Replaces the GPU texture for one material after its texture path changes.
@@ -392,6 +397,7 @@ class Robot {
     std::map<std::string, Texture2D> loaded_textures_;
     // Raw XML is retained because the editor does not otherwise model transmissions.
     std::vector<std::string> transmissions_;
+    std::string urdf_dir_;
 };
 
 using RobotPtr = std::shared_ptr<Robot>;

@@ -21,6 +21,16 @@ class Command {
 
 using CommandPtr = std::shared_ptr<Command>;
 
+// Identifies a visual or collision geometry/model slot via stable owner + index.
+struct ModelTarget {
+    urdf::LinkNodePtr link;
+    bool is_visual = true;
+    size_t index = 0;
+
+    urdf::Geometry* geometry() const;
+    Model* model() const;
+};
+
 // Changes one value and optionally refreshes dependent state after each change.
 //
 // Args:
@@ -28,24 +38,35 @@ using CommandPtr = std::shared_ptr<Command>;
 template <typename T>
 class UpdatePropertyCommand : public Command {
    public:
-    UpdatePropertyCommand(T& target, T old_value, T new_value,
+    using TargetResolver = std::function<T*()>;
+
+    UpdatePropertyCommand(TargetResolver resolve_target, T old_value, T new_value,
                           std::function<void()> post_action = nullptr)
-        : target_(target),
+        : resolve_target_(std::move(resolve_target)),
           old_value_(std::move(old_value)),
           new_value_(std::move(new_value)),
           post_action_(std::move(post_action)) {}
 
+    UpdatePropertyCommand(T& target, T old_value, T new_value,
+                          std::function<void()> post_action = nullptr)
+        : UpdatePropertyCommand([&target]() { return &target; }, std::move(old_value),
+                                std::move(new_value), std::move(post_action)) {}
+
     void execute() override {
-        target_ = new_value_;
-        if (post_action_) post_action_();
+        if (T* target = resolve_target_ ? resolve_target_() : nullptr) {
+            *target = new_value_;
+            if (post_action_) post_action_();
+        }
     }
     void undo() override {
-        target_ = old_value_;
-        if (post_action_) post_action_();
+        if (T* target = resolve_target_ ? resolve_target_() : nullptr) {
+            *target = old_value_;
+            if (post_action_) post_action_();
+        }
     }
 
    private:
-    T& target_;
+    TargetResolver resolve_target_;
     T old_value_;
     T new_value_;
     std::function<void()> post_action_;
@@ -91,6 +112,7 @@ class CommandBuffer {
 class CreateRobotCommand : public Command {
    public:
     CreateRobotCommand(std::shared_ptr<urdf::Robot>& robot, const Shader& shader);
+    void setOnRobotChanged(std::function<void()> on_robot_changed);
     void execute() override;
     void undo() override;
 
@@ -98,6 +120,7 @@ class CreateRobotCommand : public Command {
     std::shared_ptr<urdf::Robot>& robot_;
     std::shared_ptr<urdf::Robot> old_robot_;
     const Shader& shader_;
+    std::function<void()> on_robot_changed_;
 };
 
 // Loads a robot from disk and swaps it into the active document.
@@ -106,6 +129,7 @@ class LoadRobotCommand : public Command {
     LoadRobotCommand(std::string filename, std::shared_ptr<urdf::Robot>& robot, Shader& shader);
     void setOnError(std::function<void(const std::string&)> on_error);
     const std::string& error() const;
+    void setOnRobotChanged(std::function<void()> on_robot_changed);
     void execute() override;
     void undo() override;
 
@@ -118,6 +142,7 @@ class LoadRobotCommand : public Command {
     std::string error_;
     std::function<void(const std::string&)> on_error_;
     bool loaded_ = false;
+    std::function<void()> on_robot_changed_;
 };
 
 // Reparents a joint and its child subtree to a different link.
@@ -133,7 +158,8 @@ class JointChangeParentCommand : public Command {
     urdf::LinkNodePtr new_parent_;
     urdf::LinkNodePtr old_parent_;
     urdf::RobotPtr robot_;
-    std::vector<urdf::JointNodePtr>::iterator old_position_;
+    size_t old_position_ = 0;
+    bool applied_ = false;
 };
 
 // Adds a uniquely named fixed joint and child link beneath a parent link.
@@ -173,24 +199,29 @@ class DeleteJointCommand : public Command {
 // Creates an empty optional name property.
 class CreateNameCommand : public Command {
    public:
+    using TargetResolver = std::function<std::optional<std::string>*()>;
+
+    explicit CreateNameCommand(TargetResolver resolve_target);
     explicit CreateNameCommand(std::optional<std::string>& target);
     void execute() override;
     void undo() override;
 
    private:
-    std::optional<std::string>& target_;
+    TargetResolver resolve_target_;
 };
 
 // Creates an origin property and selects it for viewport editing.
 class CreateOriginCommand : public Command {
    public:
-    explicit CreateOriginCommand(std::optional<urdf::Origin>& target,
-                                 urdf::OriginRawPtr& selected_origin);
+    using TargetResolver = std::function<std::optional<urdf::Origin>*()>;
+
+    CreateOriginCommand(TargetResolver resolve_target, urdf::OriginRawPtr& selected_origin);
+    CreateOriginCommand(std::optional<urdf::Origin>& target, urdf::OriginRawPtr& selected_origin);
     void execute() override;
     void undo() override;
 
    private:
-    std::optional<urdf::Origin>& target_;
+    TargetResolver resolve_target_;
     urdf::OriginRawPtr& selected_origin_;
 };
 
@@ -264,16 +295,18 @@ class CreateSafetyControllerCommand : public Command {
 class ChangeGeometryCommand : public Command {
    public:
     ChangeGeometryCommand(urdf::GeometryTypePtr old_geometry, urdf::GeometryTypePtr new_geometry,
-                          urdf::Geometry& target, Model& model, urdf::RobotPtr& robot);
+                          ModelTarget target, urdf::RobotPtr robot, Shader shader = {});
     void execute() override;
     void undo() override;
 
    private:
+    void applyGeometry(const urdf::GeometryTypePtr& geom);
+
     urdf::GeometryTypePtr old_geometry_;
     urdf::GeometryTypePtr new_geometry_;
-    urdf::Geometry& target_;
-    Model& model_;
+    ModelTarget target_;
     urdf::RobotPtr robot_;
+    Shader shader_;
 };
 
 // Adds an inertial block to a link and selects its origin for editing.
@@ -305,16 +338,18 @@ class CreateVisualCommand : public Command {
 // Removes a visual element while retaining its data for undo.
 class DeleteVisualCommand : public Command {
    public:
-    DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot);
+    DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot,
+                        urdf::OriginRawPtr& selected_origin);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
     int i_;
-    Shader shader_;
+    Shader shader_{};
     urdf::Visual old_visual_;
     const urdf::RobotPtr robot_;
+    urdf::OriginRawPtr& selected_origin_;
 };
 
 // Appends a collision element to a link.
@@ -331,7 +366,7 @@ class AddCollisionCommand : public Command {
 // Removes a collision element while retaining its data for undo.
 class DeleteCollisionCommand : public Command {
    public:
-    DeleteCollisionCommand(urdf::LinkNodePtr& link, int i);
+    DeleteCollisionCommand(urdf::LinkNodePtr& link, int i, urdf::OriginRawPtr& selected_origin);
     void execute() override;
     void undo() override;
 
@@ -339,13 +374,14 @@ class DeleteCollisionCommand : public Command {
     urdf::LinkNodePtr link_;
     int i_;
     urdf::Collision old_collision_;
+    urdf::OriginRawPtr& selected_origin_;
 };
 
 // Updates a box's dimensions and rebuilds its model.
 class UpdateGeometryBoxCommand : public Command {
    public:
-    UpdateGeometryBoxCommand(std::shared_ptr<urdf::Box>& box, const Vector3& old_size, Model& model,
-                             const Shader& shader);
+    UpdateGeometryBoxCommand(std::shared_ptr<urdf::Box>& box, const Vector3& old_size,
+                             ModelTarget target, const Shader& shader);
     void execute() override;
     void undo() override;
 
@@ -353,15 +389,15 @@ class UpdateGeometryBoxCommand : public Command {
     Vector3 new_size_;
     Vector3 old_size_;
     std::shared_ptr<urdf::Box> box_;
-    Model& model_;
-    const Shader& shader_;
+    ModelTarget target_;
+    Shader shader_;
 };
 
 // Updates a cylinder's radius and length and rebuilds its model.
 class UpdateGeometryCylinderCommand : public Command {
    public:
     UpdateGeometryCylinderCommand(std::shared_ptr<urdf::Cylinder>& cylinder, float old_radius,
-                                  float old_height, Model& model, const Shader& shader);
+                                  float old_height, ModelTarget target, const Shader& shader);
     void execute() override;
     void undo() override;
 
@@ -371,15 +407,15 @@ class UpdateGeometryCylinderCommand : public Command {
     float old_radius_;
     float old_length_;
     std::shared_ptr<urdf::Cylinder> cylinder_;
-    Model& model_;
-    const Shader& shader_;
+    ModelTarget target_;
+    Shader shader_;
 };
 
 // Updates a sphere's radius and rebuilds its model.
 class UpdateGeometrySphereCommand : public Command {
    public:
     UpdateGeometrySphereCommand(std::shared_ptr<urdf::Sphere>& sphere, float old_radius,
-                                Model& model, const Shader& shader);
+                                ModelTarget target, const Shader& shader);
     void execute() override;
     void undo() override;
 
@@ -387,8 +423,8 @@ class UpdateGeometrySphereCommand : public Command {
     float new_radius_;
     float old_radius_;
     std::shared_ptr<urdf::Sphere> sphere_;
-    Model& model_;
-    const Shader& shader_;
+    ModelTarget target_;
+    Shader shader_;
 };
 
 // Adds a global material definition to the active robot.
@@ -470,15 +506,18 @@ class CloneSubtreeCommand : public Command {
 class UpdateGeometryMeshCommand : public Command {
    public:
     UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh, const std::string& new_filename,
-                              Model& model, const Shader& shader);
+                              ModelTarget target, urdf::RobotPtr robot, const Shader& shader);
     void execute() override;
     void undo() override;
 
    private:
+    void applyMesh(const std::string& filename, const std::string& resolved_path);
+
     std::string new_filename_;
     std::string old_filename_;
     std::string old_resolved_path_;
     std::shared_ptr<urdf::Mesh> mesh_;
-    Model& model_;
-    const Shader& shader_;
+    ModelTarget target_;
+    urdf::RobotPtr robot_;
+    Shader shader_;
 };

@@ -536,6 +536,7 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
 
     RobotPtr robot = std::make_shared<Robot>(tree_root, materials);
     robot->setTransmissions(std::move(transmissions));
+    robot->setUrdfDir(urdf_dir);
 
     LOG_F(INFO, "URDF Tree built successfully!");
 
@@ -1669,6 +1670,10 @@ const std::vector<std::string>& Robot::getTransmissions() const { return transmi
 void Robot::setTransmissions(std::vector<std::string> transmissions) {
     transmissions_ = std::move(transmissions);
 }
+
+const std::string& Robot::getUrdfDir() const { return urdf_dir_; }
+
+void Robot::setUrdfDir(std::string urdf_dir) { urdf_dir_ = std::move(urdf_dir); }
 
 void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};
