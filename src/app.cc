@@ -9,6 +9,9 @@
 #include <rlights.h>
 #include <robot.h>
 
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -73,8 +76,32 @@ void App::run() {
 }
 
 void App::setup() {
+#if defined(__APPLE__)
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI);
+#else
+    // Avoid FLAG_WINDOW_HIGHDPI on non-Apple GLFW backends: raylib computes
+    // screenScale = fbSize / requestedSize during InitWindow() before registering
+    // WindowSizeCallback, which misinterprets tiling-WM initial resizes as non-uniform DPI.
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
+#endif
     InitWindow(kDefaultScreenWidth, kDefaultScreenHeight, "URDF Editor");
+
+    // Flush immediate tiling-WM configure events and sync raylib if the WM resized
+    // the window before raylib registered its WindowSizeCallback inside InitWindow().
+    if (GLFWwindow* win = glfwGetCurrentContext()) {
+        glfwPollEvents();
+        int actual_w = 0;
+        int actual_h = 0;
+        glfwGetWindowSize(win, &actual_w, &actual_h);
+        if (actual_w > 0 && actual_h > 0 &&
+            (actual_w != GetScreenWidth() || actual_h != GetScreenHeight())) {
+            GLFWwindowsizefun cb = glfwSetWindowSizeCallback(win, nullptr);
+            glfwSetWindowSizeCallback(win, cb);
+            if (cb) {
+                cb(win, actual_w, actual_h);
+            }
+        }
+    }
 
     shader_ = LoadShaderFromMemory(embedded_shaders::kLightingVertex,
                                    embedded_shaders::kLightingFragment);
@@ -119,10 +146,11 @@ void App::setup() {
 }
 
 Rectangle App::getViewportRect() const {
-    const float max_panel =
-        std::max(kMinSidePanelWidth, static_cast<float>(GetScreenWidth()) - kMinViewportWidth);
-    const float panel_w = std::clamp(side_panel_width_, kMinSidePanelWidth, max_panel);
-    const float vp_w = std::max(1.0F, static_cast<float>(GetScreenWidth()) - panel_w);
+    const float screen_w = static_cast<float>(GetScreenWidth());
+    const float min_panel = std::min(kMinSidePanelWidth, std::max(1.0F, screen_w * 0.5F));
+    const float max_panel = std::max(min_panel, screen_w - kMinViewportWidth);
+    const float panel_w = std::clamp(side_panel_width_, min_panel, max_panel);
+    const float vp_w = std::max(1.0F, screen_w - panel_w);
     const float vp_h =
         std::max(1.0F, static_cast<float>(GetScreenHeight()) - static_cast<float>(menubar_height_));
     return {panel_w, static_cast<float>(menubar_height_), vp_w, vp_h};

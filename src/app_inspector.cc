@@ -285,10 +285,11 @@ void App::drawSideMenu() {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
     }
     if (ImGui::IsItemActive()) {
-        const float max_panel =
-            std::max(kMinSidePanelWidth, static_cast<float>(GetScreenWidth()) - kMinViewportWidth);
-        side_panel_width_ = std::clamp(side_panel_width_ + ImGui::GetIO().MouseDelta.x,
-                                       kMinSidePanelWidth, max_panel);
+        const float screen_w = static_cast<float>(GetScreenWidth());
+        const float min_panel = std::min(kMinSidePanelWidth, std::max(1.0F, screen_w * 0.5F));
+        const float max_panel = std::max(min_panel, screen_w - kMinViewportWidth);
+        side_panel_width_ =
+            std::clamp(side_panel_width_ + ImGui::GetIO().MouseDelta.x, min_panel, max_panel);
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
