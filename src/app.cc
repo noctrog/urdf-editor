@@ -173,7 +173,7 @@ void App::update() {
         Ray ray = GetScreenToWorldRayEx(viewport_mouse, camera_, static_cast<int>(vp.width),
                                         static_cast<int>(vp.height));
 
-        auto hit = robot_->getLink(ray, bShowCollisions_);
+        auto hit = robot_->getLink(ray, bShowCollisions_, bShowVisuals_);
 
         hovered_node_ = hit ? hit->link : nullptr;
 
@@ -660,7 +660,12 @@ void App::drawToolbar() {
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Show Grid", nullptr, &bShowGrid_);
             ImGui::MenuItem("Supersampling AA", nullptr, &bSupersampling_);
+            ImGui::Separator();
+            ImGui::MenuItem("Show Visuals", nullptr, &bShowVisuals_);
+            ImGui::MenuItem("X-Ray Visuals", nullptr, &bXRayVisuals_, bShowVisuals_);
             ImGui::MenuItem("Show Collisions", nullptr, &bShowCollisions_);
+            ImGui::MenuItem("Show Link Frames", nullptr, &bShowLinkFrames_);
+            ImGui::MenuItem("Show Inertials / CoM", nullptr, &bShowInertials_);
             ImGui::Separator();
             if (ImGui::MenuItem("Focus Selected", "F", false, selected_node_ != nullptr)) {
                 focusSelected();

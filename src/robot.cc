@@ -225,6 +225,119 @@ Inertia computeInertia(float mass, const GeometryTypePtr& geometry) {
     return Inertia(0, 0, 0, 0, 0, 0);
 }
 
+PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {
+    PrincipalInertiaBox result;
+    result.rotation = MatrixIdentity();
+    if (!(mass > 0.0F) || !std::isfinite(mass) || !std::isfinite(inertia.ixx) ||
+        !std::isfinite(inertia.iyy) || !std::isfinite(inertia.izz) || !std::isfinite(inertia.ixy) ||
+        !std::isfinite(inertia.ixz) || !std::isfinite(inertia.iyz)) {
+        return result;
+    }
+
+    double a[3][3] = {
+        {inertia.ixx, inertia.ixy, inertia.ixz},
+        {inertia.ixy, inertia.iyy, inertia.iyz},
+        {inertia.ixz, inertia.iyz, inertia.izz},
+    };
+    double v[3][3] = {
+        {1.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0},
+        {0.0, 0.0, 1.0},
+    };
+
+    // Symmetric 3x3 Jacobi eigendecomposition.
+    constexpr int kMaxSweeps = 32;
+    for (int iter = 0; iter < kMaxSweeps; ++iter) {
+        int p = 0;
+        int q = 1;
+        double max_off = std::abs(a[0][1]);
+        if (std::abs(a[0][2]) > max_off) {
+            max_off = std::abs(a[0][2]);
+            p = 0;
+            q = 2;
+        }
+        if (std::abs(a[1][2]) > max_off) {
+            max_off = std::abs(a[1][2]);
+            p = 1;
+            q = 2;
+        }
+        if (max_off < 1e-12) break;
+
+        const double apq = a[p][q];
+        const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+
+        const double app = a[p][p];
+        const double aqq = a[q][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        for (int r = 0; r < 3; ++r) {
+            if (r != p && r != q) {
+                const double arp = a[r][p];
+                const double arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+            const double vrp = v[r][p];
+            const double vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+
+    // Ensure proper right-handed rotation (det == +1).
+    const double det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) -
+                       v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0]) +
+                       v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
+    if (det < 0.0) {
+        v[0][2] = -v[0][2];
+        v[1][2] = -v[1][2];
+        v[2][2] = -v[2][2];
+    }
+
+    const double i0 = a[0][0];
+    const double i1 = a[1][1];
+    const double i2 = a[2][2];
+    const double inv_m = 6.0 / static_cast<double>(mass);
+    const double lx2 = inv_m * (i1 + i2 - i0);
+    const double ly2 = inv_m * (i0 + i2 - i1);
+    const double lz2 = inv_m * (i0 + i1 - i2);
+    if (!(lx2 > 0.0) || !(ly2 > 0.0) || !(lz2 > 0.0)) {
+        return result;
+    }
+
+    result.valid = true;
+    result.dimensions = {static_cast<float>(std::sqrt(lx2)), static_cast<float>(std::sqrt(ly2)),
+                         static_cast<float>(std::sqrt(lz2))};
+    result.rotation = Matrix{
+        static_cast<float>(v[0][0]),
+        static_cast<float>(v[0][1]),
+        static_cast<float>(v[0][2]),
+        0.0F,
+        static_cast<float>(v[1][0]),
+        static_cast<float>(v[1][1]),
+        static_cast<float>(v[1][2]),
+        0.0F,
+        static_cast<float>(v[2][0]),
+        static_cast<float>(v[2][1]),
+        static_cast<float>(v[2][2]),
+        0.0F,
+        0.0F,
+        0.0F,
+        0.0F,
+        1.0F,
+    };
+    return result;
+}
+
 GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) {
     if (auto box = std::dynamic_pointer_cast<Box>(src)) {
         return std::make_shared<Box>(box->size);
@@ -584,30 +697,49 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
     }
 }
 
-void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
-                 bool show_collisions) const {
-    auto draw_link = [&](const LinkNodePtr& link) {
-        for (const Model& vm : link->visual_models) {
-            if (vm.meshCount > 0) {
-                if (highlighted.get() == link.get()) {
-                    DrawModel(vm, Vector3Zero(), 1.0, RED);
-                } else {
-                    DrawModel(vm, Vector3Zero(), 1.0, WHITE);
+void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected, bool show_collisions,
+                 bool show_visuals, bool xray_visuals) const {
+    if (show_visuals) {
+        if (xray_visuals) {
+            rlDrawRenderBatchActive();
+            rlDisableDepthMask();
+        }
+        auto draw_visuals = [&](const LinkNodePtr& link) {
+            const bool is_hovered = highlighted.get() == link.get();
+            const Color tint =
+                xray_visuals ? (is_hovered ? Color{255, 90, 90, 120} : Color{255, 255, 255, 85})
+                             : (is_hovered ? RED : WHITE);
+            for (const Model& vm : link->visual_models) {
+                if (vm.meshCount > 0) {
+                    DrawModel(vm, Vector3Zero(), 1.0F, tint);
                 }
             }
+        };
+        forEveryLink(draw_visuals);
+        if (xray_visuals) {
+            rlDrawRenderBatchActive();
+            rlEnableDepthMask();
         }
-        if (show_collisions) {
-            for (const Model& model : link->collision_models) {
-                if (selected.get() == link.get()) {
-                    DrawModelWires(model, Vector3Zero(), 1.0, GREEN);
-                } else {
-                    DrawModelWires(model, Vector3Zero(), 1.0, GRAY);
-                }
-            }
-        }
-    };
+    }
 
-    forEveryLink(draw_link);
+    if (show_collisions) {
+        auto draw_collisions = [&](const LinkNodePtr& link) {
+            const bool is_selected = selected.get() == link.get();
+            const bool is_hovered = highlighted.get() == link.get();
+            Color col_color = xray_visuals ? LIME : GRAY;
+            if (is_selected) {
+                col_color = GREEN;
+            } else if (is_hovered && !show_visuals) {
+                col_color = RED;
+            }
+            for (const Model& model : link->collision_models) {
+                if (model.meshCount > 0) {
+                    DrawModelWires(model, Vector3Zero(), 1.0F, col_color);
+                }
+            }
+        };
+        forEveryLink(draw_collisions);
+    }
 }
 
 void Robot::setShader(const Shader& sh) {
@@ -633,19 +765,22 @@ void Robot::printTree() const {
 
 LinkNodePtr Robot::getRoot() const { return root_; }
 
-std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions) {
+std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions,
+                                        bool include_visuals) {
     float closest = FLT_MAX;
     std::optional<HitResult> result;
 
     forEveryLink([&](const LinkNodePtr& link) {
-        // Test visual meshes
-        for (int vi = 0; vi < static_cast<int>(link->visual_models.size()); vi++) {
-            const Model& vm = link->visual_models[vi];
-            for (int m = 0; m < vm.meshCount; m++) {
-                RayCollision rc = GetRayCollisionMesh(ray, vm.meshes[m], vm.transform);
-                if (rc.hit && rc.distance < closest) {
-                    closest = rc.distance;
-                    result = {link, HitResult::kVisual, vi};
+        // Test visual meshes only when visuals are visible
+        if (include_visuals) {
+            for (int vi = 0; vi < static_cast<int>(link->visual_models.size()); vi++) {
+                const Model& vm = link->visual_models[vi];
+                for (int m = 0; m < vm.meshCount; m++) {
+                    RayCollision rc = GetRayCollisionMesh(ray, vm.meshes[m], vm.transform);
+                    if (rc.hit && rc.distance < closest) {
+                        closest = rc.distance;
+                        result = {link, HitResult::kVisual, vi};
+                    }
                 }
             }
         }
@@ -665,6 +800,32 @@ std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions)
         }
     });
 
+    return result;
+}
+
+Robot::CenterOfMass Robot::computeCenterOfMass() const {
+    CenterOfMass result;
+    double sum_m = 0.0;
+    double wx = 0.0;
+    double wy = 0.0;
+    double wz = 0.0;
+
+    forEveryLink([&](const LinkNodePtr& link) {
+        if (!link->link.inertial || !(link->link.inertial->mass > 0.0F)) return;
+        const double m = static_cast<double>(link->link.inertial->mass);
+        const Matrix w_t_c = MatrixMultiply(link->link.inertial->origin.toMatrix(), link->w_T_l);
+        const Vector3 pos = PosFromMatrix(w_t_c);
+        sum_m += m;
+        wx += m * static_cast<double>(pos.x);
+        wy += m * static_cast<double>(pos.y);
+        wz += m * static_cast<double>(pos.z);
+    });
+
+    if (sum_m > 0.0) {
+        result.total_mass = static_cast<float>(sum_m);
+        result.position = {static_cast<float>(wx / sum_m), static_cast<float>(wy / sum_m),
+                           static_cast<float>(wz / sum_m)};
+    }
     return result;
 }
 

@@ -39,6 +39,10 @@ class App {
     void drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rectangle viewport);
     // Draws the selected joint's axis and, when applicable, its motion limits.
     void drawJointAxis(const urdf::JointNodePtr& joint);
+    // Draws RGB XYZ coordinate frames at every link's world transform.
+    void drawLinkFrames() const;
+    // Draws per-link centers of mass, principal inertia boxes, and the total robot CoM.
+    void drawInertials() const;
     // Draws the scene texture and handles viewport-specific interactions.
     void drawViewport();
     // Recreates the off-screen color and depth-stencil attachments at the given size.
@@ -145,7 +149,11 @@ class App {
 
     bool bShowGrid_;
     bool bSupersampling_{true};
+    bool bShowVisuals_{true};
+    bool bXRayVisuals_{false};
     bool bShowCollisions_{true};
+    bool bShowLinkFrames_{false};
+    bool bShowInertials_{false};
     bool bShowValidation_{false};
     bool bWindowShouldClose_;
     int menubar_height_{0};

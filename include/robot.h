@@ -354,15 +354,27 @@ class Robot {
     // Args:
     //   highlighted: Link rendered with the hover treatment, if any.
     //   selected: Link rendered with the selection treatment, if any.
-    //   show_collisions: Whether collision models should be drawn.
+    //   show_collisions: Whether collision wireframe models should be drawn.
+    //   show_visuals: Whether visual models should be drawn.
+    //   xray_visuals: Whether visuals should be rendered semi-transparent so collisions show
+    //   through.
     void draw(const LinkNodePtr& highlighted = nullptr, const LinkNodePtr& selected = nullptr,
-              bool show_collisions = true) const;
+              bool show_collisions = true, bool show_visuals = true,
+              bool xray_visuals = false) const;
 
     // Returns the root link of the editable tree.
     LinkNodePtr getRoot() const;
 
-    // Performs ray-vs-mesh picking against visual and optionally collision geometry.
-    std::optional<HitResult> getLink(const Ray& ray, bool include_collisions = true);
+    // Performs ray-vs-mesh picking against visible visual and/or collision geometry.
+    std::optional<HitResult> getLink(const Ray& ray, bool include_collisions = true,
+                                     bool include_visuals = true);
+
+    // Computes total robot mass and world-space center of mass across all links with inertial data.
+    struct CenterOfMass {
+        float total_mass = 0.0F;
+        Vector3 position{};
+    };
+    CenterOfMass computeCenterOfMass() const;
 
     // Invokes func once for every link in tree traversal order.
     void forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const;
@@ -439,6 +451,16 @@ using RobotPtr = std::shared_ptr<Robot>;
 // Returns:
 //   The primitive's inertia tensor, or zeros for unsupported geometry.
 Inertia computeInertia(float mass, const GeometryTypePtr& geometry);
+
+// Equivalent uniform-density box representing a link's principal moments of inertia.
+struct PrincipalInertiaBox {
+    bool valid = false;
+    Vector3 dimensions{};
+    Matrix rotation{};
+};
+
+// Decomposes an inertia tensor into its equivalent uniform-density box and principal axes.
+PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia);
 
 // Returns an independent copy of a concrete geometry object.
 GeometryTypePtr cloneGeometry(const GeometryTypePtr& src);

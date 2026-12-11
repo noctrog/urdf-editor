@@ -32,11 +32,14 @@ constexpr float kWorldAxesLength = 0.5F;
 constexpr float kOutlineWidthPx = 5.0F;
 constexpr float kOutlineColor[4] = {1.0F, 0.65F, 0.0F, 1.0F};
 
-// Joint axis visualization
+// Joint axis & inspection overlays
 constexpr float kAxisLength = 0.3F;
 constexpr float kAxisTipLength = 0.04F;
 constexpr float kAxisTipRadius = 0.015F;
 constexpr float kAxisSphereRadius = 0.015F;
+constexpr float kLinkFrameLength = 0.15F;
+constexpr float kLinkComRadius = 0.025F;
+constexpr float kTotalComRadius = 0.04F;
 const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
 
 void drawGridZUp(int slices, float spacing) {
@@ -351,6 +354,82 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     rlEnableDepthTest();
 }
 
+void App::drawLinkFrames() const {
+    if (!robot_) return;
+
+    rlDrawRenderBatchActive();
+    rlDisableDepthTest();
+
+    robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
+        const Vector3 origin = urdf::PosFromMatrix(link->w_T_l);
+        const Vector3 x_end = Vector3Transform({kLinkFrameLength, 0.0F, 0.0F}, link->w_T_l);
+        const Vector3 y_end = Vector3Transform({0.0F, kLinkFrameLength, 0.0F}, link->w_T_l);
+        const Vector3 z_end = Vector3Transform({0.0F, 0.0F, kLinkFrameLength}, link->w_T_l);
+        DrawLine3D(origin, x_end, RED);
+        DrawLine3D(origin, y_end, GREEN);
+        DrawLine3D(origin, z_end, BLUE);
+    });
+
+    rlDrawRenderBatchActive();
+    rlEnableDepthTest();
+}
+
+void App::drawInertials() const {
+    if (!robot_) return;
+
+    rlDrawRenderBatchActive();
+    rlDisableDepthTest();
+
+    static constexpr int kBoxEdges[12][2] = {
+        {0, 1}, {1, 3}, {3, 2}, {2, 0},  // -z face
+        {4, 5}, {5, 7}, {7, 6}, {6, 4},  // +z face
+        {0, 4}, {1, 5}, {2, 6}, {3, 7},  // vertical edges
+    };
+
+    robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
+        if (!link->link.inertial) return;
+        const urdf::Inertial& in = *link->link.inertial;
+        const Matrix w_t_c = MatrixMultiply(in.origin.toMatrix(), link->w_T_l);
+        const Vector3 com = urdf::PosFromMatrix(w_t_c);
+
+        DrawSphere(com, kLinkComRadius, MAGENTA);
+
+        const urdf::PrincipalInertiaBox box = urdf::computeInertiaBox(in.mass, in.inertia);
+        if (!box.valid) return;
+
+        const Matrix w_t_box = MatrixMultiply(box.rotation, w_t_c);
+        const float hx = box.dimensions.x * 0.5F;
+        const float hy = box.dimensions.y * 0.5F;
+        const float hz = box.dimensions.z * 0.5F;
+
+        Vector3 corners[8];
+        for (int i = 0; i < 8; ++i) {
+            const float sx = (i & 1) ? hx : -hx;
+            const float sy = (i & 2) ? hy : -hy;
+            const float sz = (i & 4) ? hz : -hz;
+            corners[i] = Vector3Transform({sx, sy, sz}, w_t_box);
+        }
+        for (const auto& edge : kBoxEdges) {
+            DrawLine3D(corners[edge[0]], corners[edge[1]], SKYBLUE);
+        }
+    });
+
+    const urdf::Robot::CenterOfMass total_com = robot_->computeCenterOfMass();
+    if (total_com.total_mass > 0.0F) {
+        DrawSphere(total_com.position, kTotalComRadius, GOLD);
+        const Vector3 ground{total_com.position.x, total_com.position.y, 0.0F};
+        DrawLine3D(total_com.position, ground, GOLD);
+        constexpr float kCrossSize = 0.06F;
+        DrawLine3D({ground.x - kCrossSize, ground.y, 0.0F}, {ground.x + kCrossSize, ground.y, 0.0F},
+                   GOLD);
+        DrawLine3D({ground.x, ground.y - kCrossSize, 0.0F}, {ground.x, ground.y + kCrossSize, 0.0F},
+                   GOLD);
+    }
+
+    rlDrawRenderBatchActive();
+    rlEnableDepthTest();
+}
+
 void App::drawScene(Rectangle viewport) {
     ClearBackground(LIGHTGRAY);
     glClear(GL_STENCIL_BUFFER_BIT);
@@ -513,11 +592,19 @@ void App::drawScene(Rectangle viewport) {
 
     if (robot_) {
         const auto hovered_node = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
-        robot_->draw(hovered_node, selected_link, bShowCollisions_);
+        robot_->draw(hovered_node, selected_link, bShowCollisions_, bShowVisuals_, bXRayVisuals_);
     }
 
-    if (selected_link) {
+    if (selected_link && bShowVisuals_) {
         drawSelectionOutline(selected_link, viewport);
+    }
+
+    if (bShowLinkFrames_) {
+        drawLinkFrames();
+    }
+
+    if (bShowInertials_) {
+        drawInertials();
     }
 
     if (selected_joint) {

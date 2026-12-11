@@ -1,5 +1,11 @@
 #include <doctest/doctest.h>
+#include <raylib.h>
+#include <raymath.h>
 #include <robot.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 TEST_CASE("computeInertia: box") {
     float mass = 2.0f;
@@ -133,4 +139,137 @@ TEST_CASE("computeInertia: cylinder Izz < Ixx for tall cylinder") {
 
     CHECK(inertia.izz < inertia.ixx);
     CHECK(inertia.ixx == doctest::Approx(inertia.iyy));
+}
+
+TEST_CASE("computeInertiaBox: recovers axis-aligned box dimensions") {
+    const float mass = 2.5f;
+    const Vector3 dims{0.4f, 0.8f, 1.2f};
+    const urdf::Inertia inertia = urdf::computeInertia(mass, std::make_shared<urdf::Box>(dims));
+
+    const urdf::PrincipalInertiaBox box = urdf::computeInertiaBox(mass, inertia);
+    REQUIRE(box.valid);
+
+    // Dimensions may be permuted across principal axes; compare sorted side lengths.
+    std::array<float, 3> got = {box.dimensions.x, box.dimensions.y, box.dimensions.z};
+    std::array<float, 3> expected = {dims.x, dims.y, dims.z};
+    std::sort(got.begin(), got.end());
+    std::sort(expected.begin(), expected.end());
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(got[i] == doctest::Approx(expected[i]).epsilon(1e-4));
+    }
+}
+
+TEST_CASE("computeInertiaBox: recovers rotated box principal inertia tensor") {
+    const float mass = 4.0f;
+    const Vector3 dims{0.3f, 0.7f, 1.5f};
+    const urdf::Inertia diag = urdf::computeInertia(mass, std::make_shared<urdf::Box>(dims));
+
+    // Rotate diagonal inertia tensor I' = R * I * R^T by a nontrivial Euler rotation.
+    const Matrix rot = MatrixRotateXYZ({0.4f, -0.7f, 1.1f});
+    const float r[3][3] = {
+        {rot.m0, rot.m4, rot.m8},
+        {rot.m1, rot.m5, rot.m9},
+        {rot.m2, rot.m6, rot.m10},
+    };
+    const float d[3] = {diag.ixx, diag.iyy, diag.izz};
+    float t[3][3] = {};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            t[i][j] =
+                r[i][0] * d[0] * r[j][0] + r[i][1] * d[1] * r[j][1] + r[i][2] * d[2] * r[j][2];
+        }
+    }
+    const urdf::Inertia rotated(t[0][0], t[1][1], t[2][2], t[0][1], t[0][2], t[1][2]);
+
+    const urdf::PrincipalInertiaBox box = urdf::computeInertiaBox(mass, rotated);
+    REQUIRE(box.valid);
+
+    std::array<float, 3> got = {box.dimensions.x, box.dimensions.y, box.dimensions.z};
+    std::array<float, 3> expected = {dims.x, dims.y, dims.z};
+    std::sort(got.begin(), got.end());
+    std::sort(expected.begin(), expected.end());
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(got[i] == doctest::Approx(expected[i]).epsilon(1e-3));
+    }
+
+    // Verify box.rotation is a proper right-handed rotation matrix (det == +1) and
+    // reconstructs the original rotated inertia tensor I' = R_box * I_local * R_box^T.
+    CHECK(MatrixDeterminant(box.rotation) == doctest::Approx(1.0f).epsilon(1e-4));
+    const urdf::Inertia local_box =
+        urdf::computeInertia(mass, std::make_shared<urdf::Box>(box.dimensions));
+    const float rb[3][3] = {
+        {box.rotation.m0, box.rotation.m4, box.rotation.m8},
+        {box.rotation.m1, box.rotation.m5, box.rotation.m9},
+        {box.rotation.m2, box.rotation.m6, box.rotation.m10},
+    };
+    const float db[3] = {local_box.ixx, local_box.iyy, local_box.izz};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const float recon = rb[i][0] * db[0] * rb[j][0] + rb[i][1] * db[1] * rb[j][1] +
+                                rb[i][2] * db[2] * rb[j][2];
+            CHECK(recon == doctest::Approx(t[i][j]).epsilon(1e-3));
+        }
+    }
+}
+
+TEST_CASE("computeInertiaBox: rejects invalid mass or unphysical inertia") {
+    const urdf::Inertia valid(1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+    CHECK_FALSE(urdf::computeInertiaBox(0.0f, valid).valid);
+    CHECK_FALSE(urdf::computeInertiaBox(-2.0f, valid).valid);
+
+    // Violates triangle inequality: Ixx + Iyy < Izz (0.1 + 0.1 < 5.0)
+    const urdf::Inertia bad_tri(0.1f, 0.1f, 5.0f, 0.0f, 0.0f, 0.0f);
+    CHECK_FALSE(urdf::computeInertiaBox(1.0f, bad_tri).valid);
+
+    // Negative eigenvalue
+    const urdf::Inertia neg_eig(-1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+    CHECK_FALSE(urdf::computeInertiaBox(1.0f, neg_eig).valid);
+}
+
+TEST_CASE("Robot::computeCenterOfMass: aggregates link inertials in world space") {
+    urdf::Link root_link("base");
+    urdf::Inertial root_in;
+    root_in.mass = 1.0f;
+    root_in.origin = urdf::Origin({0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f});
+    root_link.inertial = root_in;
+
+    auto root = std::make_shared<urdf::LinkNode>(root_link, nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::Link child_link("arm");
+    urdf::Inertial child_in;
+    child_in.mass = 3.0f;
+    child_in.origin = urdf::Origin({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    child_link.inertial = child_in;
+
+    urdf::Joint j("j1", "base", "arm", "prismatic");
+    j.origin = urdf::Origin({2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    j.axis = urdf::Axis({1.0f, 0.0f, 0.0f});
+
+    auto joint_node = std::make_shared<urdf::JointNode>(j, root, nullptr);
+    auto child_node = std::make_shared<urdf::LinkNode>(child_link, joint_node);
+    joint_node->child = child_node;
+    root->children.push_back(joint_node);
+
+    joint_node->q = 2.0f;  // child origin moves to x = 4.0
+    robot->forwardKinematics();
+
+    const urdf::Robot::CenterOfMass com = robot->computeCenterOfMass();
+    CHECK(com.total_mass == doctest::Approx(4.0f));
+    // Weighted average: (1*(0,0,1) + 3*(4,0,0)) / 4 = (3.0, 0.0, 0.25)
+    CHECK(com.position.x == doctest::Approx(3.0f));
+    CHECK(com.position.y == doctest::Approx(0.0f));
+    CHECK(com.position.z == doctest::Approx(0.25f));
+}
+
+TEST_CASE("Robot::computeCenterOfMass: returns zero when no links have inertial") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("empty"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->forwardKinematics();
+
+    const urdf::Robot::CenterOfMass com = robot->computeCenterOfMass();
+    CHECK(com.total_mass == doctest::Approx(0.0f));
+    CHECK(com.position.x == doctest::Approx(0.0f));
+    CHECK(com.position.y == doctest::Approx(0.0f));
+    CHECK(com.position.z == doctest::Approx(0.0f));
 }
