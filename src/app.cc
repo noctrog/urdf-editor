@@ -1,4 +1,5 @@
 #include <app.h>
+#include <editor_utils.h>
 #include <embedded_shaders.h>
 #include <fmt/format.h>
 #include <imgui.h>
@@ -139,6 +140,9 @@ void App::setup() {
     SetTargetFPS(kTargetFps);
     rlImGuiSetup(true);
 
+    recent_files_path_ = editor::defaultRecentFilesPath();
+    recent_files_ = editor::loadRecentFiles(recent_files_path_);
+
     if (!initial_file_path_.empty()) {
         loadFile(initial_file_path_);
     }
@@ -159,6 +163,22 @@ Rectangle App::getViewportRect() const {
 void App::update() {
     command_buffer_.execute();
     updateWindowTitle();
+
+    // Drag-and-drop URDF file open
+    if (IsFileDropped()) {
+        FilePathList dropped = LoadDroppedFiles();
+        std::string dropped_urdf;
+        for (unsigned int i = 0; i < dropped.count; ++i) {
+            if (dropped.paths[i] && editor::hasUrdfExtension(dropped.paths[i])) {
+                dropped_urdf = dropped.paths[i];
+                break;
+            }
+        }
+        UnloadDroppedFiles(dropped);
+        if (!dropped_urdf.empty()) {
+            guardUnsavedChanges([this, dropped_urdf]() { loadFile(dropped_urdf); });
+        }
+    }
 
     // Update camera only when mouse is over the viewport
     if (viewport_hovered_) {
@@ -248,6 +268,7 @@ void App::drawMenu() {
                 if (exportRobot(*robot_, pending_save_path_)) {
                     current_file_path_ = pending_save_path_;
                     command_buffer_.setSavePoint();
+                    recordRecentFile(pending_save_path_);
                     LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
                 } else {
                     save_error_message_ =
@@ -391,6 +412,7 @@ void App::clearSelection() {
     gizmo_drag_opt_resolver_ = nullptr;
     snapshot_gizmo_origin_.reset();
     snapshot_gizmo_opt_origin_.reset();
+    gizmo_unsnapped_origin_.reset();
     gizmo_drag_active_ = false;
     rename_error_.clear();
     material_rename_error_.clear();
@@ -465,6 +487,7 @@ void App::loadFile(const std::string& path) {
     robot_->forwardKinematics();
     robot_->setShader(shader_);
     current_file_path_ = path;
+    recordRecentFile(path);
 }
 
 void App::openFile() {
@@ -488,6 +511,7 @@ void App::saveToPath(const std::string& path) {
             current_file_path_ = path;
             LOG_F(INFO, "Saved URDF: %s", path.c_str());
             command_buffer_.setSavePoint();
+            recordRecentFile(path);
         } else {
             save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
             pending_save_error_ = true;
@@ -519,6 +543,11 @@ void App::saveFileAs() {
     } else {
         LOG_F(ERROR, "Error: %s", NFD::GetError());
     }
+}
+
+void App::recordRecentFile(const std::string& path) {
+    editor::addRecentFile(recent_files_, path);
+    editor::saveRecentFiles(recent_files_path_, recent_files_);
 }
 
 void App::updateWindowTitle() {
@@ -622,6 +651,30 @@ void App::drawToolbar() {
             if (ImGui::MenuItem("Open", fmt::format("{}+O", kModName).c_str())) {
                 guardUnsavedChanges([this]() { openFile(); });
             }
+            if (ImGui::BeginMenu("Open Recent", !recent_files_.empty())) {
+                std::string chosen_path;
+                for (size_t i = 0; i < recent_files_.size(); ++i) {
+                    const std::string& path = recent_files_[i];
+                    const std::string filename = std::filesystem::path(path).filename().string();
+                    const std::string label =
+                        fmt::format("{}##recent_{}", filename.empty() ? path : filename, i);
+                    if (ImGui::MenuItem(label.c_str())) {
+                        chosen_path = path;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", path.c_str());
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Clear Recent")) {
+                    recent_files_.clear();
+                    editor::saveRecentFiles(recent_files_path_, recent_files_);
+                }
+                ImGui::EndMenu();
+                if (!chosen_path.empty()) {
+                    guardUnsavedChanges([this, chosen_path]() { loadFile(chosen_path); });
+                }
+            }
 
             if (ImGui::MenuItem("Save", fmt::format("{}+S", kModName).c_str(), false,
                                 static_cast<bool>(robot_))) {
@@ -675,6 +728,7 @@ void App::drawToolbar() {
 
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Show Grid", nullptr, &bShowGrid_);
+            ImGui::MenuItem("Gizmo Snap (0.05m / 15 deg)", "Hold Ctrl", &bGizmoSnap_);
             ImGui::MenuItem("Supersampling AA", nullptr, &bSupersampling_);
             ImGui::Separator();
             ImGui::MenuItem("Show Visuals", nullptr, &bShowVisuals_);

@@ -1,0 +1,81 @@
+#include <doctest/doctest.h>
+#include <editor_utils.h>
+#include <raymath.h>
+
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+TEST_CASE("editor::snapOrigin snaps translation and rotation cleanly") {
+    const float pos_step = 0.05F;
+    const float rot_step = 15.0F * DEG2RAD;
+    const urdf::Origin raw({0.123F, -0.01F, -0.276F},
+                           {16.0F * DEG2RAD, -7.0F * DEG2RAD, 44.0F * DEG2RAD});
+
+    const urdf::Origin snapped = editor::snapOrigin(raw, pos_step, rot_step);
+
+    CHECK(snapped.xyz.x == doctest::Approx(0.10F));
+    CHECK(snapped.xyz.y == doctest::Approx(0.0F));
+    CHECK_FALSE(std::signbit(snapped.xyz.y));  // Avoid -0.0f
+    CHECK(snapped.xyz.z == doctest::Approx(-0.30F));
+
+    CHECK(snapped.rpy.x == doctest::Approx(15.0F * DEG2RAD));
+    CHECK(snapped.rpy.y == doctest::Approx(0.0F));
+    CHECK(snapped.rpy.z == doctest::Approx(45.0F * DEG2RAD));
+}
+
+TEST_CASE("editor::snapValue passes through when step <= 0") {
+    CHECK(editor::snapValue(0.1234F, 0.0F) == doctest::Approx(0.1234F));
+    CHECK(editor::snapValue(-2.5F, -1.0F) == doctest::Approx(-2.5F));
+}
+
+TEST_CASE("editor::hasUrdfExtension matches case-insensitively") {
+    CHECK(editor::hasUrdfExtension("/tmp/robot.urdf"));
+    CHECK(editor::hasUrdfExtension("/tmp/ROBOT.URDF"));
+    CHECK(editor::hasUrdfExtension("arm.Xml"));
+    CHECK_FALSE(editor::hasUrdfExtension("/tmp/mesh.stl"));
+    CHECK_FALSE(editor::hasUrdfExtension("/tmp/readme.md"));
+    CHECK_FALSE(editor::hasUrdfExtension("no_extension"));
+}
+
+TEST_CASE("editor recent files: deduplicates, orders by recency, and caps size") {
+    std::vector<std::string> recent;
+    editor::addRecentFile(recent, "/tmp/a.urdf", 3);
+    editor::addRecentFile(recent, "/tmp/b.urdf", 3);
+    editor::addRecentFile(recent, "/tmp/c.urdf", 3);
+    REQUIRE(recent.size() == 3);
+    CHECK(recent[0] == editor::normalizeRecentPath("/tmp/c.urdf"));
+    CHECK(recent[2] == editor::normalizeRecentPath("/tmp/a.urdf"));
+
+    // Re-adding an existing entry moves it to front without growing the list.
+    editor::addRecentFile(recent, "/tmp/a.urdf", 3);
+    REQUIRE(recent.size() == 3);
+    CHECK(recent[0] == editor::normalizeRecentPath("/tmp/a.urdf"));
+    CHECK(recent[1] == editor::normalizeRecentPath("/tmp/c.urdf"));
+
+    // Adding a 4th distinct file drops the oldest entry.
+    editor::addRecentFile(recent, "/tmp/d.urdf", 3);
+    REQUIRE(recent.size() == 3);
+    CHECK(recent[0] == editor::normalizeRecentPath("/tmp/d.urdf"));
+    CHECK(recent[2] == editor::normalizeRecentPath("/tmp/c.urdf"));
+}
+
+TEST_CASE("editor recent files: save and load round-trip on disk") {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "urdf_editor_recent_test";
+    const std::filesystem::path storage = tmp_dir / "nested" / "recent.txt";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    const std::vector<std::string> saved = {"/path/one.urdf", "/path/two.urdf"};
+    REQUIRE(editor::saveRecentFiles(storage, saved));
+
+    const std::vector<std::string> loaded = editor::loadRecentFiles(storage);
+    CHECK(loaded == saved);
+
+    // Loading a non-existent path safely returns empty.
+    CHECK(editor::loadRecentFiles(tmp_dir / "missing.txt").empty());
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}

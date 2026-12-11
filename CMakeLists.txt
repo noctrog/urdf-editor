@@ -146,6 +146,7 @@ if(BUILD_TESTING)
         tests/test_urdf_errors.cc
         tests/test_commands.cc
         tests/test_import_mesh.cc
+        tests/test_editor_utils.cc
         src/robot.cc
         src/robot_validation.cc
         src/urdf_io.cc

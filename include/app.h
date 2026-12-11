@@ -5,11 +5,13 @@
 #include <raylib.h>
 #include <robot.h>
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <nfd.hpp>
 #include <optional>
 #include <variant>
+#include <vector>
 
 // Owns the editor window, UI state, rendering resources, and active robot.
 //
@@ -109,6 +111,8 @@ class App {
     void saveToPath(const std::string& path);
     // Updates the OS window title with the active filename and dirty marker.
     void updateWindowTitle();
+    // Records a successfully opened or saved file in the persisted recent-files list.
+    void recordRecentFile(const std::string& path);
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
     // Computes the clamped viewport rectangle to the right of the sidebar and below the menu bar.
@@ -156,6 +160,7 @@ class App {
     bool viewport_hovered_{false};
 
     bool bShowGrid_;
+    bool bGizmoSnap_{false};
     bool bSupersampling_{true};
     bool bShowVisuals_{true};
     bool bXRayVisuals_{false};
@@ -203,6 +208,8 @@ class App {
     std::string initial_file_path_;
     std::string current_file_path_;
     std::string last_window_title_;
+    std::vector<std::string> recent_files_;
+    std::filesystem::path recent_files_path_;
 
     RGizmo gizmo_;
 
@@ -213,6 +220,7 @@ class App {
     std::function<std::optional<urdf::Origin>*()> gizmo_drag_opt_resolver_;
     std::optional<urdf::Origin> snapshot_gizmo_origin_;
     std::optional<urdf::Origin> snapshot_gizmo_opt_origin_;
+    std::optional<urdf::Origin> gizmo_unsnapped_origin_;
     bool gizmo_drag_active_ = false;
 
     // Captures an ImGui widget's value on activation; only one widget is active at a time.

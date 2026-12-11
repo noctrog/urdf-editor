@@ -1,4 +1,5 @@
 #include <app.h>
+#include <editor_utils.h>
 #include <glad.h>
 #include <imgui.h>
 #include <raygizmo.h>
@@ -44,6 +45,10 @@ constexpr float kLinkFrameLength = 0.15F;
 constexpr float kLinkComRadius = 0.025F;
 constexpr float kTotalComRadius = 0.04F;
 const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
+
+// Gizmo snapping increments (hold Ctrl or toggle View -> Gizmo Snap)
+constexpr float kGizmoSnapTranslation = 0.05F;
+constexpr float kGizmoSnapRotationRad = 15.0F * DEG2RAD;
 
 void drawGridZUp(int slices, float spacing) {
     int half_slices = slices / 2;
@@ -561,6 +566,9 @@ void App::drawScene(Rectangle viewport) {
     const bool has_link_gizmo =
         selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr);
 
+    const bool gizmo_snap =
+        bGizmoSnap_ || IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+
     std::optional<urdf::Origin> pre_gizmo_origin;
     bool pre_gizmo_had_origin = false;
     if (allow_gizmo_update && has_link_gizmo) {
@@ -576,12 +584,21 @@ void App::drawScene(Rectangle viewport) {
 
         const Vector3 position{urdf::PosFromMatrix(w_t_o)};
         if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
-            // Apply gizmo delta in world space, then recover local origin:
-            // l_T_o = w_T_o' * inv(w_T_l)
-            w_t_o = MatrixMultiply(w_t_o, rgizmo_get_transform(gizmo_, position));
-            l_t_o = MatrixMultiply(w_t_o, MatrixInvert(w_t_l));
+            if (!gizmo_unsnapped_origin_) {
+                gizmo_unsnapped_origin_ = *pre_gizmo_origin;
+            }
+            // Accumulate smooth deltas in gizmo_unsnapped_origin_ so snapping doesn't stall drags.
+            Matrix raw_w_t_o = MatrixMultiply(gizmo_unsnapped_origin_->toMatrix(), w_t_l);
+            const Vector3 raw_pos{urdf::PosFromMatrix(raw_w_t_o)};
+            raw_w_t_o = MatrixMultiply(raw_w_t_o, rgizmo_get_transform(gizmo_, raw_pos));
+            const Matrix raw_l_t_o = MatrixMultiply(raw_w_t_o, MatrixInvert(w_t_l));
 
-            urdf::Origin updated({l_t_o.m12, l_t_o.m13, l_t_o.m14}, urdf::MatrixToXYZ(l_t_o));
+            gizmo_unsnapped_origin_ = urdf::Origin({raw_l_t_o.m12, raw_l_t_o.m13, raw_l_t_o.m14},
+                                                   urdf::MatrixToXYZ(raw_l_t_o));
+            const urdf::Origin updated =
+                gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, kGizmoSnapTranslation,
+                                                kGizmoSnapRotationRad)
+                           : *gizmo_unsnapped_origin_;
             if (link_opt_origin) {
                 *link_opt_origin = updated;
                 selected_link_origin_ = &**link_opt_origin;
@@ -610,14 +627,21 @@ void App::drawScene(Rectangle viewport) {
 
             const Vector3 position{urdf::PosFromMatrix(w_t_j)};
             if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
-                // Apply gizmo delta in world space, then recover local joint origin:
-                // p_T_j = w_T_j' * inv(w_T_parent)
-                w_t_j = MatrixMultiply(w_t_j, rgizmo_get_transform(gizmo_, position));
-                p_t_j = MatrixMultiply(w_t_j, MatrixInvert(w_t_p));
+                if (!gizmo_unsnapped_origin_) {
+                    gizmo_unsnapped_origin_ = *pre_gizmo_origin;
+                }
+                Matrix raw_w_t_j = MatrixMultiply(gizmo_unsnapped_origin_->toMatrix(), w_t_p);
+                const Vector3 raw_pos{urdf::PosFromMatrix(raw_w_t_j)};
+                raw_w_t_j = MatrixMultiply(raw_w_t_j, rgizmo_get_transform(gizmo_, raw_pos));
+                const Matrix raw_p_t_j = MatrixMultiply(raw_w_t_j, MatrixInvert(w_t_p));
 
+                gizmo_unsnapped_origin_ = urdf::Origin(
+                    {raw_p_t_j.m12, raw_p_t_j.m13, raw_p_t_j.m14}, urdf::MatrixToXYZ(raw_p_t_j));
                 // Lazily create joint <origin> if it was previously omitted.
                 selected_joint->joint.origin =
-                    urdf::Origin({p_t_j.m12, p_t_j.m13, p_t_j.m14}, urdf::MatrixToXYZ(p_t_j));
+                    gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, kGizmoSnapTranslation,
+                                                    kGizmoSnapRotationRad)
+                               : *gizmo_unsnapped_origin_;
 
                 // Update the robot
                 robot_->forwardKinematics();
@@ -688,7 +712,12 @@ void App::drawScene(Rectangle viewport) {
         gizmo_drag_opt_resolver_ = nullptr;
         snapshot_gizmo_origin_.reset();
         snapshot_gizmo_opt_origin_.reset();
+        gizmo_unsnapped_origin_.reset();
         gizmo_drag_active_ = false;
+    }
+
+    if (!is_active) {
+        gizmo_unsnapped_origin_.reset();
     }
 
     prev_gizmo_state_ = gizmo_.state;

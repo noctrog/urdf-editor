@@ -9,18 +9,18 @@ stack and is platform agnostic, you only need a C++17 compiler.
 
 # Features
 
-- Create new robots or load existing URDF files
+- Create new robots or load existing URDF files (File dialog, drag-and-drop, or Open Recent)
 - Interactive robot tree with drag-and-drop to reparent joints
-- 3D gizmo to visually position links and joints
+- 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
 - Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
 - Camera presets (Isometric, Front/Back/Left/Right/Top/Bottom) and Perspective/Orthographic toggle
-- Edit joint properties: type, axis, dynamics, limits
+- Edit joint properties: type, axis, dynamics, limits, mimic, calibration, safety controller
 - Edit link properties: inertial (mass, inertia tensor), visual, collision
-- Multiple collision geometries per link
+- Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`)
 - Full undo/redo for all operations
-- Save to URDF
+- Save to URDF with built-in validation
 
 # Install
 
@@ -71,6 +71,7 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 | Numpad 3 / Ctrl + Numpad 3                     | Right (-Y) / Left (+Y) view        |
 | Numpad 7 / Ctrl + Numpad 7                     | Top (+Z) / Bottom (-Z) view        |
 | Numpad 5                                       | Toggle Perspective / Orthographic  |
+| Hold Ctrl (while dragging gizmo)               | Snap to 0.05 m / 15° increments    |
 
 ## Keyboard Shortcuts
 
