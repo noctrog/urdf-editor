@@ -160,9 +160,16 @@ static void draw_gizmo(
     RGizmo gizmo, Camera3D camera, Vector3 position, HandleColors colors,
     Rectangle viewport
 ) {
-    float radius = (camera.projection == CAMERA_ORTHOGRAPHIC)
-                       ? gizmo.view.size * (camera.fovy * 1.2071068f)
-                       : gizmo.view.size * Vector3Distance(camera.position, position);
+    // Matches the apparent gizmo size of a 45 deg perspective FOV: 1 / (2 * tan(22.5 deg)).
+    const float kOrthoFovScale = 1.2071068f;
+    const bool is_ortho = (camera.projection == CAMERA_ORTHOGRAPHIC);
+    const Vector3 view_forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    float radius = is_ortho ? gizmo.view.size * (camera.fovy * kOrthoFovScale)
+                            : gizmo.view.size * Vector3Distance(camera.position, position);
+    auto handleDepth = [&](Vector3 p) -> float {
+        return is_ortho ? Vector3DotProduct(Vector3Subtract(p, camera.position), view_forward)
+                        : Vector3DistanceSqr(p, camera.position);
+    };
 
     BeginMode3D(camera);
     float previous_line_width = rlGetLineWidth();
@@ -179,21 +186,9 @@ static void draw_gizmo(
         Vector3 py = Vector3Add(position, Vector3{offset, 0.0f, offset});
         Vector3 pz = Vector3Add(position, Vector3{offset, offset, 0.0f});
 
-        Handle hx = {
-            px,
-            Z_AXIS,
-            colors.plane.x,
-            Vector3DistanceSqr(px, camera.position)};
-        Handle hy = {
-            py,
-            Y_AXIS,
-            colors.plane.y,
-            Vector3DistanceSqr(py, camera.position)};
-        Handle hz = {
-            pz,
-            X_AXIS,
-            colors.plane.z,
-            Vector3DistanceSqr(pz, camera.position)};
+        Handle hx = {px, Z_AXIS, colors.plane.x, handleDepth(px)};
+        Handle hy = {py, Y_AXIS, colors.plane.y, handleDepth(py)};
+        Handle hz = {pz, X_AXIS, colors.plane.z, handleDepth(pz)};
         Handles handles = sort_handles(hx, hy, hz);
 
         rlDisableBackfaceCulling();
@@ -212,11 +207,16 @@ static void draw_gizmo(
     // ---------------------------------------------------------------
     // Draw rotation handles
     {
+        // In ortho, place a virtual camera far behind the gizmo along view_forward so
+        // SHADER_FRAG's normalize(fragPosition - cameraPosition) approximates parallel view rays.
+        Vector3 shader_cam_pos =
+            is_ortho ? Vector3Subtract(position, Vector3Scale(view_forward, radius * 1000.0f))
+                     : camera.position;
         BeginShaderMode(SHADER);
         SetShaderValue(
             SHADER,
             SHADER_CAMERA_POSITION_LOC,
-            &camera.position,
+            &shader_cam_pos,
             SHADER_UNIFORM_VEC3
         );
         SetShaderValue(
@@ -239,12 +239,9 @@ static void draw_gizmo(
         Vector3 py = Vector3Add(position, Vector3Scale(Y_AXIS, length));
         Vector3 pz = Vector3Add(position, Vector3Scale(Z_AXIS, length));
 
-        Handle hx = {
-            px, X_AXIS, colors.axis.x, Vector3DistanceSqr(px, camera.position)};
-        Handle hy = {
-            py, Y_AXIS, colors.axis.y, Vector3DistanceSqr(py, camera.position)};
-        Handle hz = {
-            pz, Z_AXIS, colors.axis.z, Vector3DistanceSqr(pz, camera.position)};
+        Handle hx = {px, X_AXIS, colors.axis.x, handleDepth(px)};
+        Handle hy = {py, Y_AXIS, colors.axis.y, handleDepth(py)};
+        Handle hz = {pz, Z_AXIS, colors.axis.z, handleDepth(pz)};
         Handles handles = sort_handles(hx, hy, hz);
 
         for (int i = 0; i < 3; ++i) {
@@ -494,8 +491,10 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
             }
 
             // If we look at the gizmo from behind, we should flip the rotation
-            if (Vector3DotProduct(gizmo->update.axis, position)
-                > Vector3DotProduct(gizmo->update.axis, camera.position)) {
+            Vector3 view_vec = (camera.projection == CAMERA_ORTHOGRAPHIC)
+                                   ? Vector3Subtract(camera.target, camera.position)
+                                   : Vector3Subtract(position, camera.position);
+            if (Vector3DotProduct(gizmo->update.axis, view_vec) > 0.0f) {
                 angle *= -1;
             }
 
@@ -521,15 +520,15 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
                 Vector3CrossProduct(vec0, plane_vec)
             );
 
-            // Intersect line and plane
+            // Intersect line and plane (guard grazing angles to prevent huge jumps in top/side views)
             float dot = Vector3DotProduct(plane_normal, vec1);
-            if (fabs(dot) > EPSILON) {
+            if (fabs(dot) > 0.05f) {
                 Vector3 w = Vector3Subtract(line1point0, line0point0);
                 float k = -Vector3DotProduct(plane_normal, w) / dot;
                 Vector3 isect = Vector3Add(line1point0, Vector3Scale(vec1, k));
                 gizmo->update.translation = Vector3Subtract(isect, position);
+                updated = true;
             }
-            updated = true;
             break;
         }
         case RGIZMO_STATE_ACTIVE_PLANE: {
@@ -537,12 +536,12 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
             Vector2 p = Vector2Add(screen_pos, GetMouseDelta());
             Ray r = GetScreenToWorldRayEx(p, camera, (int)viewport.width, (int)viewport.height);
 
-            // Collide ray and plane
+            // Collide ray and plane (guard edge-on planes in orthogonal presets)
             float denominator = r.direction.x * gizmo->update.axis.x
                                 + r.direction.y * gizmo->update.axis.y
                                 + r.direction.z * gizmo->update.axis.z;
 
-            if (fabs(denominator) > EPSILON) {
+            if (fabs(denominator) > 0.05f) {
                 float t = ((position.x - r.position.x) * gizmo->update.axis.x
                            + (position.y - r.position.y) * gizmo->update.axis.y
                            + (position.z - r.position.z) * gizmo->update.axis.z)
@@ -553,9 +552,9 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
                         r.position, Vector3Scale(r.direction, t)
                     );
                     gizmo->update.translation = Vector3Subtract(c, position);
+                    updated = true;
                 }
             }
-            updated = true;
             break;
         }
         default: break;

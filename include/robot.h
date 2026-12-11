@@ -9,6 +9,7 @@
 #include <optional>
 #include <ostream>
 #include <pugixml.hpp>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -247,6 +248,9 @@ struct Joint {
         return type == kRevolute || type == kContinuous || type == kPrismatic;
     }
 
+    // Returns whether this joint is driven by a <mimic> target joint.
+    bool isMimic() const { return mimic.has_value() && !mimic->joint.empty(); }
+
     std::string name;
     Type type;
     std::string parent;
@@ -327,6 +331,13 @@ struct ValidationMessage {
     std::string message;
 };
 
+// Viewport visibility options for Robot::draw().
+struct DrawOptions {
+    bool show_visuals = true;
+    bool xray_visuals = false;
+    bool show_collisions = true;
+};
+
 // Owns the editable URDF tree, shared materials, and generated scene resources.
 class Robot {
    public:
@@ -350,18 +361,11 @@ class Robot {
     // Sets the shader used by generated visual models.
     void setShader(const Shader& shader);
 
+    using DrawOptions = urdf::DrawOptions;
+
     // Draws all link visuals and, optionally, collision geometry.
-    //
-    // Args:
-    //   highlighted: Link rendered with the hover treatment, if any.
-    //   selected: Link rendered with the selection treatment, if any.
-    //   show_collisions: Whether collision wireframe models should be drawn.
-    //   show_visuals: Whether visual models should be drawn.
-    //   xray_visuals: Whether visuals should be rendered semi-transparent so collisions show
-    //   through.
     void draw(const LinkNodePtr& highlighted = nullptr, const LinkNodePtr& selected = nullptr,
-              bool show_collisions = true, bool show_visuals = true,
-              bool xray_visuals = false) const;
+              const DrawOptions& options = {}) const;
 
     // Returns the root link of the editable tree.
     LinkNodePtr getRoot() const;
@@ -491,6 +495,9 @@ std::pair<std::string, std::string> suggestMirrorNaming(const std::string& name,
 // Applies find/replace renaming for mirrored nodes, respecting token boundaries for short markers.
 std::string applyMirrorName(const std::string& name, const std::string& find_str,
                             const std::string& replace_str);
+// Computes the deduplicated mirrored name for orig given the existing name set.
+std::string uniqueMirrorName(const std::string& orig, const std::string& find_str,
+                             const std::string& replace_str, const std::set<std::string>& existing);
 // Deep-clones and mirrors source and every descendant across the given plane, attaching below
 // attach_parent. Returns nullptr if source is a root link or inputs are invalid.
 JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,

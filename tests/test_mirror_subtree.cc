@@ -10,14 +10,6 @@
 
 namespace {
 
-Matrix mirrorMatrix(urdf::MirrorAxis axis) {
-    Matrix s = MatrixIdentity();
-    if (axis == urdf::MirrorAxis::kX) s.m0 = -1.0F;
-    if (axis == urdf::MirrorAxis::kY) s.m5 = -1.0F;
-    if (axis == urdf::MirrorAxis::kZ) s.m10 = -1.0F;
-    return s;
-}
-
 Vector3 mirrorVec(const Vector3& v, urdf::MirrorAxis axis) {
     return {axis == urdf::MirrorAxis::kX ? -v.x : v.x, axis == urdf::MirrorAxis::kY ? -v.y : v.y,
             axis == urdf::MirrorAxis::kZ ? -v.z : v.z};
@@ -36,7 +28,6 @@ TEST_CASE("mirrorOrigin: satisfies T' = S * T * S and involution across X/Y/Z") 
         CHECK(m.xyz.y == doctest::Approx(expected_pos.y).epsilon(1e-5));
         CHECK(m.xyz.z == doctest::Approx(expected_pos.z).epsilon(1e-5));
 
-        const Matrix s = mirrorMatrix(axis);
         const Matrix t_src = src.toMatrix();
         const Matrix t_mir = m.toMatrix();
         // Verify det(R') == +1 (proper right-handed rotation).
@@ -50,15 +41,19 @@ TEST_CASE("mirrorOrigin: satisfies T' = S * T * S and involution across X/Y/Z") 
         CHECK(lhs.y == doctest::Approx(rhs.y).epsilon(1e-4));
         CHECK(lhs.z == doctest::Approx(rhs.z).epsilon(1e-4));
 
-        // Mirroring twice recovers the original transform.
+        // Mirroring twice recovers exact original Euler angles without gimbal-lock drift.
         const urdf::Origin mm = urdf::mirrorOrigin(m, axis);
-        const Vector3 orig = Vector3Transform(probe, t_src);
-        const Vector3 roundtrip = Vector3Transform(probe, mm.toMatrix());
-        CHECK(roundtrip.x == doctest::Approx(orig.x).epsilon(1e-4));
-        CHECK(roundtrip.y == doctest::Approx(orig.y).epsilon(1e-4));
-        CHECK(roundtrip.z == doctest::Approx(orig.z).epsilon(1e-4));
-        (void)s;
+        CHECK(mm.rpy.x == doctest::Approx(src.rpy.x));
+        CHECK(mm.rpy.y == doctest::Approx(src.rpy.y));
+        CHECK(mm.rpy.z == doctest::Approx(src.rpy.z));
     }
+
+    // Verify exact Euler preservation at pitch = +pi/2 gimbal lock.
+    const urdf::Origin gimbal({0.1F, 0.2F, 0.3F}, {0.4F, PI * 0.5F, -0.7F});
+    const urdf::Origin gy = urdf::mirrorOrigin(gimbal, urdf::MirrorAxis::kY);
+    CHECK(gy.rpy.x == doctest::Approx(-0.4F));
+    CHECK(gy.rpy.y == doctest::Approx(PI * 0.5F));
+    CHECK(gy.rpy.z == doctest::Approx(0.7F));
 }
 
 TEST_CASE("mirrorJointAxis: satisfies S * R(u, q) * S == R(u', q) for revolute joints") {
@@ -132,15 +127,28 @@ TEST_CASE("suggestMirrorNaming and applyMirrorName handle common ROS naming patt
           std::make_pair(std::string("front"), std::string("back")));
     CHECK(urdf::suggestMirrorNaming("top_plate", urdf::MirrorAxis::kZ) ==
           std::make_pair(std::string("top"), std::string("bottom")));
-    // Must not falsely match 'l_' inside 'wheel_link'.
+    // Must not falsely match 'l_' inside 'wheel_link', 'right' in 'upright', or 'top' in 'stop'.
     CHECK(urdf::suggestMirrorNaming("wheel_link", urdf::MirrorAxis::kY) ==
           std::make_pair(std::string(""), std::string("")));
+    CHECK(urdf::suggestMirrorNaming("upright_link", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string(""), std::string("")));
+    CHECK(urdf::suggestMirrorNaming("stop_link", urdf::MirrorAxis::kZ) ==
+          std::make_pair(std::string(""), std::string("")));
+    CHECK(urdf::suggestMirrorNaming("LeftArm", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("Left"), std::string("Right")));
+    CHECK(urdf::suggestMirrorNaming("armLeft", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("Left"), std::string("Right")));
 
     // Short prefix/suffix markers respect token boundaries so 'l_wheel_link' -> 'r_wheel_link'.
     CHECK(urdf::applyMirrorName("l_wheel_link", "l_", "r_") == "r_wheel_link");
     CHECK(urdf::applyMirrorName("base_link", "_l", "_r") == "base_link");
     CHECK(urdf::applyMirrorName("wheel_l_joint", "_l", "_r") == "wheel_r_joint");
     CHECK(urdf::applyMirrorName("front_left_leg", "left", "right") == "front_right_leg");
+
+    // Clearing the entire name falls back to deduplicating the original name (never returns "").
+    const std::set<std::string> existing = {"left", "right_arm"};
+    CHECK(urdf::uniqueMirrorName("left", "left", "", existing) == "left_mirrored");
+    CHECK(urdf::uniqueMirrorName("left_arm", "left", "right", existing) == "right_arm_mirrored");
 }
 
 TEST_CASE("mirrorSubtree: mirrors multi-level kinematic chain, mimics, inertia, and mesh scale") {
@@ -267,9 +275,15 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
 
     CommandBuffer buf;
     Shader shader{};
-    buf.add(std::make_shared<MirrorSubtreeCommand>(arm_node, robot, shader, opts));
+    urdf::JointNodePtr detached_seen;
+    auto cmd = std::make_shared<MirrorSubtreeCommand>(
+        arm_node, robot, shader, opts,
+        [&](const urdf::JointNodePtr& detached) { detached_seen = detached; });
+    buf.add(cmd);
     buf.execute();
 
+    // Calling execute() while already attached must be a no-op (no duplicate attach).
+    cmd->execute();
     REQUIRE(root->children.size() == 2);
     CHECK(root->children[1]->joint.name == "right_shoulder");
     CHECK(root->children[1]->child->link.name == "right_arm");
@@ -280,6 +294,8 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
 
     buf.undo();
     CHECK(root->children.size() == 1);
+    REQUIRE(detached_seen != nullptr);
+    CHECK(detached_seen->joint.name == "right_shoulder");
 
     buf.redo();
     REQUIRE(root->children.size() == 2);

@@ -48,6 +48,10 @@ inline std::filesystem::path defaultRecentFilesPath() {
     if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
         return std::filesystem::path(appdata) / "urdf-editor" / "recent.txt";
     }
+    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile) {
+        return std::filesystem::path(profile) / "AppData" / "Roaming" / "urdf-editor" /
+               "recent.txt";
+    }
 #else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
         return std::filesystem::path(xdg) / "urdf-editor" / "recent.txt";
@@ -60,9 +64,18 @@ inline std::filesystem::path defaultRecentFilesPath() {
 }
 
 // Normalizes a file path for deduplication in the recent-files list.
+// Rejects paths containing CR/LF so the newline-delimited storage file stays well-formed.
 inline std::string normalizeRecentPath(const std::string& path) {
-    if (path.empty()) return {};
+    if (path.empty() || path.find('\n') != std::string::npos ||
+        path.find('\r') != std::string::npos) {
+        return {};
+    }
     std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+    if (!ec && !canonical.empty()) {
+        return canonical.string();
+    }
+    ec.clear();
     const std::filesystem::path abs = std::filesystem::absolute(path, ec);
     return ec ? path : abs.lexically_normal().string();
 }
@@ -80,7 +93,7 @@ inline void addRecentFile(std::vector<std::string>& list, const std::string& pat
     }
 }
 
-// Loads a newline-delimited list of recent files from disk, deduplicating entries.
+// Loads a newline-delimited list of recent files from disk, normalizing and deduplicating entries.
 inline std::vector<std::string> loadRecentFiles(const std::filesystem::path& storage_path,
                                                 size_t max_entries = kMaxRecentFiles) {
     std::vector<std::string> list;
@@ -94,9 +107,10 @@ inline std::vector<std::string> loadRecentFiles(const std::filesystem::path& sto
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        if (line.empty()) continue;
-        if (std::find(list.begin(), list.end(), line) == list.end()) {
-            list.push_back(std::move(line));
+        const std::string normalized = normalizeRecentPath(line);
+        if (normalized.empty()) continue;
+        if (std::find(list.begin(), list.end(), normalized) == list.end()) {
+            list.push_back(normalized);
             if (list.size() >= max_entries) break;
         }
     }
@@ -118,6 +132,10 @@ inline bool saveRecentFiles(const std::filesystem::path& storage_path,
     std::ofstream out(storage_path, std::ios::trunc);
     if (!out.is_open()) return false;
     for (const auto& entry : list) {
+        if (entry.empty() || entry.find('\n') != std::string::npos ||
+            entry.find('\r') != std::string::npos) {
+            continue;
+        }
         out << entry << '\n';
     }
     return out.good();

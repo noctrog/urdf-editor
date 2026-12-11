@@ -638,88 +638,79 @@ void buildSubtreeModels(const urdf::LinkNodePtr& root_link, const urdf::RobotPtr
 
 }  // namespace
 
-CloneSubtreeCommand::CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot,
-                                         const Shader& shader)
-    : source_(std::move(source)), robot_(robot), shader_(shader) {}
+AttachSubtreeCommand::AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot,
+                                           const Shader& shader, DetachCallback on_detach)
+    : source_(std::move(source)),
+      robot_(robot),
+      shader_(shader),
+      on_detach_(std::move(on_detach)) {}
 
-CloneSubtreeCommand::~CloneSubtreeCommand() {
-    if (cloned_joint_ && !attached_) {
-        unloadSubtreeModels(cloned_joint_->child);
+AttachSubtreeCommand::~AttachSubtreeCommand() {
+    if (created_joint_ && !attached_) {
+        unloadSubtreeModels(created_joint_->child);
     }
 }
 
-void CloneSubtreeCommand::execute() {
-    auto p_joint = source_->parent.lock();
-    if (!p_joint) return;
-    attach_parent_ = p_joint->parent.lock();
-    if (!attach_parent_) return;
+void AttachSubtreeCommand::execute() {
+    if (attached_ || !robot_) return;
 
-    if (cloned_joint_) {
-        // Redo reuses the already generated subtree and its GPU resources.
-        attach_parent_->children.push_back(cloned_joint_);
+    if (created_joint_) {
+        // Redo reattaches the previously created subtree directly to its stored parent.
+        if (!attach_parent_) return;
+        attach_parent_->children.push_back(created_joint_);
     } else {
-        cloned_joint_ = urdf::cloneSubtree(source_, attach_parent_, robot_);
-        if (!cloned_joint_) return;
-        attach_parent_->children.push_back(cloned_joint_);
-        // First execution creates models for every cloned node exactly once.
-        buildSubtreeModels(cloned_joint_->child, robot_, shader_);
+        if (!source_) return;
+        auto p_joint = source_->parent.lock();
+        if (!p_joint) return;
+        attach_parent_ = p_joint->parent.lock();
+        if (!attach_parent_) return;
+
+        created_joint_ = buildSubtree(source_, attach_parent_, robot_);
+        if (!created_joint_) return;
+        attach_parent_->children.push_back(created_joint_);
+        buildSubtreeModels(created_joint_->child, robot_, shader_);
     }
 
     attached_ = true;
     robot_->forwardKinematics();
 }
 
-void CloneSubtreeCommand::undo() {
-    if (!attached_ || !cloned_joint_ || !attach_parent_) return;
+void AttachSubtreeCommand::undo() {
+    if (!attached_ || !created_joint_ || !attach_parent_) return;
     auto& children = attach_parent_->children;
-    auto it = std::find(children.begin(), children.end(), cloned_joint_);
+    auto it = std::find(children.begin(), children.end(), created_joint_);
     if (it != children.end()) {
         children.erase(it);
     }
     attached_ = false;
-    robot_->forwardKinematics();
+    if (on_detach_) {
+        on_detach_(created_joint_);
+    }
+    if (robot_) {
+        robot_->forwardKinematics();
+    }
+}
+
+CloneSubtreeCommand::CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot,
+                                         const Shader& shader, DetachCallback on_detach)
+    : AttachSubtreeCommand(std::move(source), robot, shader, std::move(on_detach)) {}
+
+urdf::JointNodePtr CloneSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
+                                                     const urdf::LinkNodePtr& attach_parent,
+                                                     const urdf::RobotPtr& robot) {
+    return urdf::cloneSubtree(source, attach_parent, robot);
 }
 
 MirrorSubtreeCommand::MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot,
-                                           const Shader& shader, urdf::MirrorOptions options)
-    : source_(std::move(source)), robot_(robot), shader_(shader), options_(std::move(options)) {}
+                                           const Shader& shader, urdf::MirrorOptions options,
+                                           DetachCallback on_detach)
+    : AttachSubtreeCommand(std::move(source), robot, shader, std::move(on_detach)),
+      options_(std::move(options)) {}
 
-MirrorSubtreeCommand::~MirrorSubtreeCommand() {
-    if (mirrored_joint_ && !attached_) {
-        unloadSubtreeModels(mirrored_joint_->child);
-    }
-}
-
-void MirrorSubtreeCommand::execute() {
-    if (!source_ || !robot_) return;
-    auto p_joint = source_->parent.lock();
-    if (!p_joint) return;
-    attach_parent_ = p_joint->parent.lock();
-    if (!attach_parent_) return;
-
-    if (mirrored_joint_) {
-        // Redo reuses the already generated subtree and its GPU resources.
-        attach_parent_->children.push_back(mirrored_joint_);
-    } else {
-        mirrored_joint_ = urdf::mirrorSubtree(source_, attach_parent_, robot_, options_);
-        if (!mirrored_joint_) return;
-        attach_parent_->children.push_back(mirrored_joint_);
-        buildSubtreeModels(mirrored_joint_->child, robot_, shader_);
-    }
-
-    attached_ = true;
-    robot_->forwardKinematics();
-}
-
-void MirrorSubtreeCommand::undo() {
-    if (!attached_ || !mirrored_joint_ || !attach_parent_) return;
-    auto& children = attach_parent_->children;
-    auto it = std::find(children.begin(), children.end(), mirrored_joint_);
-    if (it != children.end()) {
-        children.erase(it);
-    }
-    attached_ = false;
-    robot_->forwardKinematics();
+urdf::JointNodePtr MirrorSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
+                                                      const urdf::LinkNodePtr& attach_parent,
+                                                      const urdf::RobotPtr& robot) {
+    return urdf::mirrorSubtree(source, attach_parent, robot, options_);
 }
 
 UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh,

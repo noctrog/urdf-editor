@@ -115,16 +115,26 @@ class App {
     void saveFileAs();
     // Validates and exports the active robot to path, or opens validation results.
     void saveToPath(const std::string& path);
+    // Writes the active robot to path, updating file state or queueing the save-error modal.
+    bool writeRobotToPath(const std::string& path);
     // Updates the OS window title with the active filename and dirty marker.
     void updateWindowTitle();
     // Records a successfully opened or saved file in the persisted recent-files list.
     void recordRecentFile(const std::string& path);
+    // Resets every joint position q to 0 and recomputes forward kinematics.
+    void resetAllJoints();
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
+    // Clones a non-root link subtree via CloneSubtreeCommand with undo selection cleanup.
+    void duplicateSubtree(const urdf::LinkNodePtr& link);
     // Computes the clamped viewport rectangle to the right of the sidebar and below the menu bar.
     Rectangle getViewportRect() const;
+    // Selects a tree node and resets transient origin/gizmo/error state.
+    void selectNode(const urdf::TreeNodePtr& node);
     // Clears selection, hover, origin, gizmo, and active widget snapshot state.
     void clearSelection();
+    // Clears selection/hover if they reference any node inside the detached subtree.
+    void clearSelectionIfInSubtree(const urdf::JointNodePtr& detached_root);
     // Returns a container-safe resolver for the currently selected origin, if any.
     std::function<urdf::Origin*()> originResolverForSelection() const;
     // Runs an action immediately or after confirmation when the document is dirty.
@@ -164,6 +174,8 @@ class App {
     RenderTexture2D scene_texture_{};
     unsigned int depth_stencil_rbo_ = 0;
     bool viewport_hovered_{false};
+    bool camera_mmb_dragging_{false};
+    Rectangle viewport_hud_rect_{};
 
     bool bShowGrid_;
     bool bGizmoSnap_{false};
@@ -230,12 +242,13 @@ class App {
 
     // Captures the origin once per gizmo drag so the complete drag is undoable.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
-    urdf::Origin* gizmo_drag_origin_ = nullptr;
+    urdf::LinkNodePtr gizmo_drag_link_;
     std::function<urdf::Origin*()> gizmo_drag_resolver_;
     std::function<std::optional<urdf::Origin>*()> gizmo_drag_opt_resolver_;
     std::optional<urdf::Origin> snapshot_gizmo_origin_;
     std::optional<urdf::Origin> snapshot_gizmo_opt_origin_;
     std::optional<urdf::Origin> gizmo_unsnapped_origin_;
+    bool prev_gizmo_snap_ = false;
     bool gizmo_drag_active_ = false;
 
     // Captures an ImGui widget's value on activation; only one widget is active at a time.

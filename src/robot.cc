@@ -5,6 +5,8 @@
 #include <rlgl.h>
 #include <robot.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <deque>
@@ -261,7 +263,9 @@ PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {
             p = 1;
             q = 2;
         }
-        if (max_off < 1e-12) break;
+        const double scale =
+            std::max({std::abs(a[0][0]), std::abs(a[1][1]), std::abs(a[2][2]), max_off});
+        if (scale == 0.0 || max_off <= 1e-12 * scale) break;
 
         const double apq = a[p][q];
         const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
@@ -293,16 +297,7 @@ PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {
         }
     }
 
-    // Ensure proper right-handed rotation (det == +1).
-    const double det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) -
-                       v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0]) +
-                       v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
-    if (det < 0.0) {
-        v[0][2] = -v[0][2];
-        v[1][2] = -v[1][2];
-        v[2][2] = -v[2][2];
-    }
-
+    // v starts as I (det = +1) and is only updated by Givens rotations, so det(v) == +1.
     const double i0 = a[0][0];
     const double i1 = a[1][1];
     const double i2 = a[2][2];
@@ -314,26 +309,21 @@ PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {
         return result;
     }
 
+    const float lx = static_cast<float>(std::sqrt(lx2));
+    const float ly = static_cast<float>(std::sqrt(ly2));
+    const float lz = static_cast<float>(std::sqrt(lz2));
+    if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz)) {
+        return result;
+    }
+
+    auto f = [](double x) { return static_cast<float>(x); };
     result.valid = true;
-    result.dimensions = {static_cast<float>(std::sqrt(lx2)), static_cast<float>(std::sqrt(ly2)),
-                         static_cast<float>(std::sqrt(lz2))};
+    result.dimensions = {lx, ly, lz};
     result.rotation = Matrix{
-        static_cast<float>(v[0][0]),
-        static_cast<float>(v[0][1]),
-        static_cast<float>(v[0][2]),
-        0.0F,
-        static_cast<float>(v[1][0]),
-        static_cast<float>(v[1][1]),
-        static_cast<float>(v[1][2]),
-        0.0F,
-        static_cast<float>(v[2][0]),
-        static_cast<float>(v[2][1]),
-        static_cast<float>(v[2][2]),
-        0.0F,
-        0.0F,
-        0.0F,
-        0.0F,
-        1.0F,
+        f(v[0][0]), f(v[0][1]), f(v[0][2]), 0.0F,  //
+        f(v[1][0]), f(v[1][1]), f(v[1][2]), 0.0F,  //
+        f(v[2][0]), f(v[2][1]), f(v[2][2]), 0.0F,  //
+        0.0F,       0.0F,       0.0F,       1.0F,
     };
     return result;
 }
@@ -391,17 +381,36 @@ bool isShortPrefixMarker(const std::string& s) { return s.size() == 2 && s[1] ==
 
 bool isShortSuffixMarker(const std::string& s) { return s.size() == 2 && s[0] == '_'; }
 
+bool isAsciiAlpha(char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; }
+
+bool isAsciiLower(char c) { return std::islower(static_cast<unsigned char>(c)) != 0; }
+
+bool isAsciiUpper(char c) { return std::isupper(static_cast<unsigned char>(c)) != 0; }
+
+// Checks whether haystack[pos..pos+needle.size()) sits on clean token boundaries (underscore,
+// hyphen, string edge, or camelCase transition) to avoid false matches like "stop_link"/"upright".
+bool isMirrorWordBoundary(const std::string& haystack, size_t pos, const std::string& needle) {
+    const size_t end = pos + needle.size();
+    const bool start_ok = (pos == 0) || !isAsciiAlpha(haystack[pos - 1]) ||
+                          (isAsciiLower(haystack[pos - 1]) && isAsciiUpper(needle.front()));
+    const bool end_ok = (end == haystack.size()) || !isAsciiAlpha(haystack[end]) ||
+                        (isAsciiLower(needle.back()) && isAsciiUpper(haystack[end]));
+    return start_ok && end_ok;
+}
+
 // Checks whether a token-bounded occurrence of needle exists in haystack.
 bool containsMirrorToken(const std::string& haystack, const std::string& needle) {
     if (needle.empty()) return false;
     size_t pos = 0;
     while ((pos = haystack.find(needle, pos)) != std::string::npos) {
-        bool ok = true;
+        bool ok = false;
         if (isShortPrefixMarker(needle)) {
             ok = (pos == 0 || haystack[pos - 1] == '_');
         } else if (isShortSuffixMarker(needle)) {
             const size_t end = pos + needle.size();
             ok = (end == haystack.size() || haystack[end] == '_');
+        } else {
+            ok = isMirrorWordBoundary(haystack, pos, needle);
         }
         if (ok) return true;
         pos += 1;
@@ -409,38 +418,192 @@ bool containsMirrorToken(const std::string& haystack, const std::string& needle)
     return false;
 }
 
+void drawModelWithCull(const Model& model, Color tint, bool wires) {
+    if (model.meshCount <= 0) return;
+    const bool flipped = MatrixDeterminant(model.transform) < 0.0F;
+    if (flipped) {
+        rlDrawRenderBatchActive();
+        rlSetCullFace(RL_CULL_FACE_FRONT);
+    }
+    if (wires) {
+        DrawModelWires(model, Vector3Zero(), 1.0F, tint);
+    } else {
+        DrawModel(model, Vector3Zero(), 1.0F, tint);
+    }
+    if (flipped) {
+        rlDrawRenderBatchActive();
+        rlSetCullFace(RL_CULL_FACE_BACK);
+    }
+}
+
+JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
+                              const RobotPtr& robot, const MirrorOptions* mirror_opts) {
+    if (!source || !attach_parent || !robot) return nullptr;
+    auto parent_joint = source->parent.lock();
+    if (!parent_joint) return nullptr;
+
+    std::set<std::string> link_names;
+    std::set<std::string> joint_names;
+    robot->forEveryLink([&](const LinkNodePtr& l) { link_names.insert(l->link.name); });
+    robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
+
+    const Vector3 s = mirror_opts ? mirrorSigns(mirror_opts->axis) : Vector3{1.0F, 1.0F, 1.0F};
+    std::map<std::string, std::string> joint_name_map;
+    std::vector<JointNodePtr> created_joints;
+
+    auto cloneOrMirrorGeom = [&](const GeometryTypePtr& src_geom) -> GeometryTypePtr {
+        GeometryTypePtr cloned = cloneGeometry(src_geom);
+        if (mirror_opts && mirror_opts->mirror_mesh_scale) {
+            if (auto mesh = std::dynamic_pointer_cast<Mesh>(cloned)) {
+                mesh->scale.x = cleanZero(mesh->scale.x * s.x);
+                mesh->scale.y = cleanZero(mesh->scale.y * s.y);
+                mesh->scale.z = cleanZero(mesh->scale.z * s.z);
+            }
+        }
+        return cloned;
+    };
+
+    auto nextName = [&](const std::string& orig, std::set<std::string>& used) -> std::string {
+        std::string name = mirror_opts ? uniqueMirrorName(orig, mirror_opts->find_str,
+                                                          mirror_opts->replace_str, used)
+                                       : deduplicateName(orig, used, "_copy");
+        used.insert(name);
+        return name;
+    };
+
+    std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =
+        [&](const JointNodePtr& src_joint, const LinkNodePtr& new_parent) -> JointNodePtr {
+        const LinkNodePtr& src_link = src_joint->child;
+
+        Link new_link;
+        new_link.name = nextName(src_link->link.name, link_names);
+
+        if (src_link->link.inertial) {
+            Inertial in = *src_link->link.inertial;
+            if (mirror_opts) {
+                in.origin = mirrorOrigin(in.origin, mirror_opts->axis);
+                in.inertia = mirrorInertia(in.inertia, mirror_opts->axis);
+            }
+            new_link.inertial = in;
+        }
+
+        for (const Visual& vis : src_link->link.visual) {
+            Visual new_vis = vis;
+            if (mirror_opts) {
+                if (new_vis.name) {
+                    const std::string renamed = applyMirrorName(
+                        *new_vis.name, mirror_opts->find_str, mirror_opts->replace_str);
+                    new_vis.name =
+                        renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
+                }
+                if (new_vis.origin) {
+                    new_vis.origin = mirrorOrigin(*new_vis.origin, mirror_opts->axis);
+                }
+            }
+            new_vis.geometry.type = cloneOrMirrorGeom(vis.geometry.type);
+            new_link.visual.push_back(std::move(new_vis));
+        }
+
+        for (const Collision& col : src_link->link.collision) {
+            Collision new_col = col;
+            if (mirror_opts) {
+                if (new_col.name) {
+                    const std::string renamed = applyMirrorName(
+                        *new_col.name, mirror_opts->find_str, mirror_opts->replace_str);
+                    new_col.name =
+                        renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
+                }
+                if (new_col.origin) {
+                    new_col.origin = mirrorOrigin(*new_col.origin, mirror_opts->axis);
+                }
+            }
+            new_col.geometry.type = cloneOrMirrorGeom(col.geometry.type);
+            new_link.collision.push_back(std::move(new_col));
+        }
+
+        auto new_link_node = std::make_shared<LinkNode>(std::move(new_link), nullptr);
+
+        const std::string jname = nextName(src_joint->joint.name, joint_names);
+        joint_name_map[src_joint->joint.name] = jname;
+
+        Joint new_joint(jname.c_str(), new_parent->link.name.c_str(),
+                        new_link_node->link.name.c_str(), "fixed");
+        new_joint.type = src_joint->joint.type;
+        if (src_joint->joint.origin) {
+            new_joint.origin = mirror_opts
+                                   ? mirrorOrigin(*src_joint->joint.origin, mirror_opts->axis)
+                                   : *src_joint->joint.origin;
+        }
+        if (mirror_opts) {
+            if (src_joint->joint.axis) {
+                new_joint.axis = Axis(
+                    mirrorJointAxis(src_joint->joint.axis->xyz, new_joint.type, mirror_opts->axis));
+            } else if (new_joint.isArticulated() || new_joint.type == Joint::kPlanar) {
+                // URDF default axis is (1, 0, 0); materialize it if mirroring flips its direction.
+                const Vector3 mirrored_default =
+                    mirrorJointAxis({1.0F, 0.0F, 0.0F}, new_joint.type, mirror_opts->axis);
+                if (std::fabs(mirrored_default.x - 1.0F) > 1e-5F ||
+                    std::fabs(mirrored_default.y) > 1e-5F ||
+                    std::fabs(mirrored_default.z) > 1e-5F) {
+                    new_joint.axis = Axis(mirrored_default);
+                }
+            }
+        } else {
+            new_joint.axis = src_joint->joint.axis;
+        }
+        new_joint.dynamics = src_joint->joint.dynamics;
+        new_joint.limit = src_joint->joint.limit;
+        new_joint.mimic = src_joint->joint.mimic;
+        new_joint.calibration = src_joint->joint.calibration;
+        new_joint.safety_controller = src_joint->joint.safety_controller;
+
+        auto new_joint_node =
+            std::make_shared<JointNode>(std::move(new_joint), new_parent, new_link_node);
+        new_joint_node->q = src_joint->q;
+        new_link_node->parent = new_joint_node;
+        created_joints.push_back(new_joint_node);
+
+        for (const auto& child_joint : src_link->children) {
+            auto child_copy = recurse(child_joint, new_link_node);
+            new_link_node->children.push_back(child_copy);
+        }
+
+        return new_joint_node;
+    };
+
+    JointNodePtr root_created = recurse(parent_joint, attach_parent);
+
+    // Remap any <mimic> references that pointed to another joint inside the cloned subtree.
+    for (const auto& jn : created_joints) {
+        if (jn->joint.mimic) {
+            auto it = joint_name_map.find(jn->joint.mimic->joint);
+            if (it != joint_name_map.end()) {
+                jn->joint.mimic->joint = it->second;
+            }
+        }
+    }
+
+    return root_created;
+}
+
 }  // namespace
 
 Origin mirrorOrigin(const Origin& origin, MirrorAxis axis) {
     const Vector3 s = mirrorSigns(axis);
-    const Vector3 pos{cleanZero(origin.xyz.x * s.x), cleanZero(origin.xyz.y * s.y),
-                      cleanZero(origin.xyz.z * s.z)};
-    const Matrix r = origin.toMatrix();
-
-    // R' = S * R * S preserves right-handedness (det(R') = det(S)^2 * det(R) = +1).
-    Matrix r_mirrored = MatrixIdentity();
-    r_mirrored.m0 = r.m0 * s.x * s.x;
-    r_mirrored.m4 = r.m4 * s.x * s.y;
-    r_mirrored.m8 = r.m8 * s.x * s.z;
-    r_mirrored.m1 = r.m1 * s.y * s.x;
-    r_mirrored.m5 = r.m5 * s.y * s.y;
-    r_mirrored.m9 = r.m9 * s.y * s.z;
-    r_mirrored.m2 = r.m2 * s.z * s.x;
-    r_mirrored.m6 = r.m6 * s.z * s.y;
-    r_mirrored.m10 = r.m10 * s.z * s.z;
-
-    Vector3 rpy = MatrixToXYZ(r_mirrored);
-    rpy.x = cleanZero(rpy.x);
-    rpy.y = cleanZero(rpy.y);
-    rpy.z = cleanZero(rpy.z);
-    return Origin(pos, rpy);
+    // For ZYX Euler R = Rz(z)*Ry(y)*Rx(x) and reflection S = diag(sx, sy, sz) with det(S) = -1,
+    // S * R * S == Rz(-sz*z) * Ry(-sy*y) * Rx(-sx*x) identically without gimbal-lock drift.
+    return Origin({cleanZero(origin.xyz.x * s.x), cleanZero(origin.xyz.y * s.y),
+                   cleanZero(origin.xyz.z * s.z)},
+                  {cleanZero(-s.x * origin.rpy.x), cleanZero(-s.y * origin.rpy.y),
+                   cleanZero(-s.z * origin.rpy.z)});
 }
 
 Vector3 mirrorJointAxis(const Vector3& axis_vec, Joint::Type type, MirrorAxis plane) {
     const Vector3 s = mirrorSigns(plane);
-    // Rotation axes are pseudovectors: S * R(u, q) * S = R(-S*u, q).
-    // Prismatic translation axes are polar vectors: S * (q*u) = q * (S*u).
-    const float sign = (type == Joint::kRevolute || type == Joint::kContinuous) ? -1.0F : 1.0F;
+    // Rotation axes and planar normals are pseudovectors (-S*u); prismatic axes are polar (S*u).
+    const bool is_axial =
+        (type == Joint::kRevolute || type == Joint::kContinuous || type == Joint::kPlanar);
+    const float sign = is_axial ? -1.0F : 1.0F;
     return {cleanZero(sign * s.x * axis_vec.x), cleanZero(sign * s.y * axis_vec.y),
             cleanZero(sign * s.z * axis_vec.z)};
 }
@@ -525,204 +688,24 @@ std::string applyMirrorName(const std::string& name, const std::string& find_str
     return out;
 }
 
+std::string uniqueMirrorName(const std::string& orig, const std::string& find_str,
+                             const std::string& replace_str,
+                             const std::set<std::string>& existing) {
+    std::string candidate = applyMirrorName(orig, find_str, replace_str);
+    if (candidate.empty()) {
+        candidate = orig;
+    }
+    return deduplicateName(candidate, existing, "_mirrored");
+}
+
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
                           const RobotPtr& robot) {
-    // Names are global within a URDF, so reserve every existing name before
-    // cloning any nodes.
-    std::set<std::string> link_names;
-    std::set<std::string> joint_names;
-    robot->forEveryLink([&](const LinkNodePtr& l) { link_names.insert(l->link.name); });
-    robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
-
-    // Clone the source joint's child link, then repeat for each descendant.
-    std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =
-        [&](const JointNodePtr& src_joint, const LinkNodePtr& new_parent) -> JointNodePtr {
-        const LinkNodePtr& src_link = src_joint->child;
-
-        // Geometry uses shared pointers, so each visual and collision needs an
-        // independent geometry object instead of a shallow copy.
-        Link new_link;
-        std::string link_name = deduplicateName(src_link->link.name, link_names);
-        link_names.insert(link_name);
-        new_link.name = link_name;
-        new_link.inertial = src_link->link.inertial;
-
-        for (const Visual& vis : src_link->link.visual) {
-            Visual new_vis = vis;
-            new_vis.geometry.type = cloneGeometry(vis.geometry.type);
-            new_link.visual.push_back(new_vis);
-        }
-        for (const Collision& col : src_link->link.collision) {
-            Collision new_col = col;
-            new_col.geometry.type = cloneGeometry(col.geometry.type);
-            new_link.collision.push_back(new_col);
-        }
-
-        auto new_link_node = std::make_shared<LinkNode>(std::move(new_link), nullptr);
-
-        // Rebuild the joint endpoints because the cloned link has a new name.
-        std::string jname = deduplicateName(src_joint->joint.name, joint_names);
-        joint_names.insert(jname);
-        Joint new_joint(jname.c_str(), new_parent->link.name.c_str(),
-                        new_link_node->link.name.c_str(), "fixed");
-        new_joint.type = src_joint->joint.type;
-        new_joint.origin = src_joint->joint.origin;
-        new_joint.axis = src_joint->joint.axis;
-        new_joint.dynamics = src_joint->joint.dynamics;
-        new_joint.limit = src_joint->joint.limit;
-        new_joint.mimic = src_joint->joint.mimic;
-        new_joint.calibration = src_joint->joint.calibration;
-        new_joint.safety_controller = src_joint->joint.safety_controller;
-
-        auto new_joint_node =
-            std::make_shared<JointNode>(std::move(new_joint), new_parent, new_link_node);
-        new_link_node->parent = new_joint_node;
-
-        // Attach recursively cloned descendants beneath the new link.
-        for (const auto& child_joint : src_link->children) {
-            auto cloned_child = recurse(child_joint, new_link_node);
-            new_link_node->children.push_back(cloned_child);
-        }
-
-        return new_joint_node;
-    };
-
-    // A root link has no incoming joint, so only non-root subtrees are cloneable.
-    auto parent_joint = source->parent.lock();
-    if (!parent_joint) return nullptr;
-    return recurse(parent_joint, attach_parent);
+    return cloneSubtreeImpl(source, attach_parent, robot, nullptr);
 }
 
 JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
                            const RobotPtr& robot, const MirrorOptions& options) {
-    if (!source || !attach_parent || !robot) return nullptr;
-    auto parent_joint = source->parent.lock();
-    if (!parent_joint) return nullptr;
-
-    std::set<std::string> link_names;
-    std::set<std::string> joint_names;
-    robot->forEveryLink([&](const LinkNodePtr& l) { link_names.insert(l->link.name); });
-    robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
-
-    const Vector3 s = mirrorSigns(options.axis);
-    std::map<std::string, std::string> joint_name_map;
-    std::vector<JointNodePtr> created_joints;
-
-    auto mirrorGeom = [&](const GeometryTypePtr& src_geom) -> GeometryTypePtr {
-        GeometryTypePtr cloned = cloneGeometry(src_geom);
-        if (options.mirror_mesh_scale) {
-            if (auto mesh = std::dynamic_pointer_cast<Mesh>(cloned)) {
-                mesh->scale.x = cleanZero(mesh->scale.x * s.x);
-                mesh->scale.y = cleanZero(mesh->scale.y * s.y);
-                mesh->scale.z = cleanZero(mesh->scale.z * s.z);
-            }
-        }
-        return cloned;
-    };
-
-    std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =
-        [&](const JointNodePtr& src_joint, const LinkNodePtr& new_parent) -> JointNodePtr {
-        const LinkNodePtr& src_link = src_joint->child;
-
-        Link new_link;
-        const std::string raw_link_name =
-            applyMirrorName(src_link->link.name, options.find_str, options.replace_str);
-        const std::string link_name = deduplicateName(raw_link_name, link_names, "_mirrored");
-        link_names.insert(link_name);
-        new_link.name = link_name;
-
-        if (src_link->link.inertial) {
-            Inertial in = *src_link->link.inertial;
-            in.origin = mirrorOrigin(in.origin, options.axis);
-            in.inertia = mirrorInertia(in.inertia, options.axis);
-            new_link.inertial = in;
-        }
-
-        for (const Visual& vis : src_link->link.visual) {
-            Visual new_vis = vis;
-            if (new_vis.name) {
-                new_vis.name =
-                    applyMirrorName(*new_vis.name, options.find_str, options.replace_str);
-            }
-            if (new_vis.origin) {
-                new_vis.origin = mirrorOrigin(*new_vis.origin, options.axis);
-            }
-            new_vis.geometry.type = mirrorGeom(vis.geometry.type);
-            new_link.visual.push_back(std::move(new_vis));
-        }
-
-        for (const Collision& col : src_link->link.collision) {
-            Collision new_col = col;
-            if (new_col.name) {
-                new_col.name =
-                    applyMirrorName(*new_col.name, options.find_str, options.replace_str);
-            }
-            if (new_col.origin) {
-                new_col.origin = mirrorOrigin(*new_col.origin, options.axis);
-            }
-            new_col.geometry.type = mirrorGeom(col.geometry.type);
-            new_link.collision.push_back(std::move(new_col));
-        }
-
-        auto new_link_node = std::make_shared<LinkNode>(std::move(new_link), nullptr);
-
-        const std::string raw_joint_name =
-            applyMirrorName(src_joint->joint.name, options.find_str, options.replace_str);
-        const std::string jname = deduplicateName(raw_joint_name, joint_names, "_mirrored");
-        joint_names.insert(jname);
-        joint_name_map[src_joint->joint.name] = jname;
-
-        Joint new_joint(jname.c_str(), new_parent->link.name.c_str(),
-                        new_link_node->link.name.c_str(), "fixed");
-        new_joint.type = src_joint->joint.type;
-        if (src_joint->joint.origin) {
-            new_joint.origin = mirrorOrigin(*src_joint->joint.origin, options.axis);
-        }
-        if (src_joint->joint.axis) {
-            new_joint.axis =
-                Axis(mirrorJointAxis(src_joint->joint.axis->xyz, new_joint.type, options.axis));
-        } else if (new_joint.isArticulated()) {
-            // URDF default axis is (1, 0, 0); materialize it if mirroring flips its direction.
-            const Vector3 mirrored_default =
-                mirrorJointAxis({1.0F, 0.0F, 0.0F}, new_joint.type, options.axis);
-            if (std::fabs(mirrored_default.x - 1.0F) > 1e-5F ||
-                std::fabs(mirrored_default.y) > 1e-5F || std::fabs(mirrored_default.z) > 1e-5F) {
-                new_joint.axis = Axis(mirrored_default);
-            }
-        }
-        new_joint.dynamics = src_joint->joint.dynamics;
-        new_joint.limit = src_joint->joint.limit;
-        new_joint.mimic = src_joint->joint.mimic;
-        new_joint.calibration = src_joint->joint.calibration;
-        new_joint.safety_controller = src_joint->joint.safety_controller;
-
-        auto new_joint_node =
-            std::make_shared<JointNode>(std::move(new_joint), new_parent, new_link_node);
-        new_joint_node->q = src_joint->q;
-        new_link_node->parent = new_joint_node;
-        created_joints.push_back(new_joint_node);
-
-        for (const auto& child_joint : src_link->children) {
-            auto mirrored_child = recurse(child_joint, new_link_node);
-            new_link_node->children.push_back(mirrored_child);
-        }
-
-        return new_joint_node;
-    };
-
-    JointNodePtr root_mirrored = recurse(parent_joint, attach_parent);
-
-    // Remap any <mimic> references that pointed to another joint inside the mirrored subtree.
-    for (const auto& jn : created_joints) {
-        if (jn->joint.mimic) {
-            auto it = joint_name_map.find(jn->joint.mimic->joint);
-            if (it != joint_name_map.end()) {
-                jn->joint.mimic->joint = it->second;
-            }
-        }
-    }
-
-    return root_mirrored;
+    return cloneSubtreeImpl(source, attach_parent, robot, &options);
 }
 
 Robot::Robot(LinkNodePtr root, const std::map<std::string, Material>& materials)
@@ -782,7 +765,7 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
     // Resolve effective joint positions, evaluating chained <mimic> relations safely.
     std::function<float(const JointNodePtr&, std::set<const JointNode*>&)> resolve_q =
         [&](const JointNodePtr& jn, std::set<const JointNode*>& visiting) -> float {
-        if (!jn->joint.mimic || jn->joint.mimic->joint.empty()) {
+        if (!jn->joint.isMimic()) {
             return jn->q;
         }
         auto it = joints_by_name.find(jn->joint.mimic->joint);
@@ -821,7 +804,7 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
             if (joint_node->joint.isArticulated()) {
                 std::set<const JointNode*> visiting;
                 float q_eff = resolve_q(joint_node, visiting);
-                if (joint_node->joint.mimic && !joint_node->joint.mimic->joint.empty() &&
+                if (joint_node->joint.isMimic() &&
                     joints_by_name.count(joint_node->joint.mimic->joint) > 0) {
                     joint_node->q = q_eff;
                 }
@@ -984,54 +967,48 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
     }
 }
 
-void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected, bool show_collisions,
-                 bool show_visuals, bool xray_visuals) const {
-    if (show_visuals) {
-        if (xray_visuals) {
+void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
+                 const DrawOptions& options) const {
+    const bool effective_xray = options.show_visuals && options.xray_visuals;
+
+    if (options.show_visuals) {
+        if (effective_xray) {
             rlDrawRenderBatchActive();
             rlDisableDepthMask();
+            // Preserve FBO alpha = 1.0 so rlImGuiImageRect does not double-blend X-Ray pixels.
+            rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ZERO, RL_ONE,
+                                      RL_FUNC_ADD, RL_FUNC_ADD);
+            BeginBlendMode(BLEND_CUSTOM_SEPARATE);
         }
         auto draw_visuals = [&](const LinkNodePtr& link) {
             const bool is_hovered = highlighted.get() == link.get();
             const Color tint =
-                xray_visuals ? (is_hovered ? Color{255, 90, 90, 120} : Color{255, 255, 255, 85})
-                             : (is_hovered ? RED : WHITE);
+                effective_xray ? (is_hovered ? Color{255, 90, 90, 120} : Color{255, 255, 255, 85})
+                               : (is_hovered ? RED : WHITE);
             for (const Model& vm : link->visual_models) {
-                if (vm.meshCount > 0) {
-                    const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
-                    if (flipped) {
-                        rlDrawRenderBatchActive();
-                        rlSetCullFace(RL_CULL_FACE_FRONT);
-                    }
-                    DrawModel(vm, Vector3Zero(), 1.0F, tint);
-                    if (flipped) {
-                        rlDrawRenderBatchActive();
-                        rlSetCullFace(RL_CULL_FACE_BACK);
-                    }
-                }
+                drawModelWithCull(vm, tint, false);
             }
         };
         forEveryLink(draw_visuals);
-        if (xray_visuals) {
+        if (effective_xray) {
+            EndBlendMode();
             rlDrawRenderBatchActive();
             rlEnableDepthMask();
         }
     }
 
-    if (show_collisions) {
+    if (options.show_collisions) {
         auto draw_collisions = [&](const LinkNodePtr& link) {
             const bool is_selected = selected.get() == link.get();
             const bool is_hovered = highlighted.get() == link.get();
-            Color col_color = xray_visuals ? LIME : GRAY;
+            Color col_color = effective_xray ? SKYBLUE : GRAY;
             if (is_selected) {
                 col_color = GREEN;
-            } else if (is_hovered && !show_visuals) {
+            } else if (is_hovered && !options.show_visuals) {
                 col_color = RED;
             }
             for (const Model& model : link->collision_models) {
-                if (model.meshCount > 0) {
-                    DrawModelWires(model, Vector3Zero(), 1.0F, col_color);
-                }
+                drawModelWithCull(model, col_color, true);
             }
         };
         forEveryLink(draw_collisions);
@@ -1063,37 +1040,27 @@ LinkNodePtr Robot::getRoot() const { return root_; }
 
 std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions,
                                         bool include_visuals) {
+    if (!include_collisions && !include_visuals) return std::nullopt;
     float closest = FLT_MAX;
     std::optional<HitResult> result;
 
+    auto testModels = [&](const LinkNodePtr& link, const std::vector<Model>& models,
+                          HitResult::Type type) {
+        for (int i = 0; i < static_cast<int>(models.size()); ++i) {
+            const Model& model = models[static_cast<size_t>(i)];
+            for (int m = 0; m < model.meshCount; ++m) {
+                const RayCollision rc = GetRayCollisionMesh(ray, model.meshes[m], model.transform);
+                if (rc.hit && rc.distance < closest) {
+                    closest = rc.distance;
+                    result = {link, type, i};
+                }
+            }
+        }
+    };
+
     forEveryLink([&](const LinkNodePtr& link) {
-        // Test visual meshes only when visuals are visible
-        if (include_visuals) {
-            for (int vi = 0; vi < static_cast<int>(link->visual_models.size()); vi++) {
-                const Model& vm = link->visual_models[vi];
-                for (int m = 0; m < vm.meshCount; m++) {
-                    RayCollision rc = GetRayCollisionMesh(ray, vm.meshes[m], vm.transform);
-                    if (rc.hit && rc.distance < closest) {
-                        closest = rc.distance;
-                        result = {link, HitResult::kVisual, vi};
-                    }
-                }
-            }
-        }
-        // Test collision meshes only when collisions are visible/pickable
-        if (include_collisions) {
-            int num_collisions = static_cast<int>(link->collision_models.size());
-            for (int i = 0; i < num_collisions; i++) {
-                const Model& cm = link->collision_models[i];
-                for (int m = 0; m < cm.meshCount; m++) {
-                    RayCollision rc = GetRayCollisionMesh(ray, cm.meshes[m], cm.transform);
-                    if (rc.hit && rc.distance < closest) {
-                        closest = rc.distance;
-                        result = {link, HitResult::kCollision, i};
-                    }
-                }
-            }
-        }
+        if (include_visuals) testModels(link, link->visual_models, HitResult::kVisual);
+        if (include_collisions) testModels(link, link->collision_models, HitResult::kCollision);
     });
 
     return result;
@@ -1107,20 +1074,27 @@ Robot::CenterOfMass Robot::computeCenterOfMass() const {
     double wz = 0.0;
 
     forEveryLink([&](const LinkNodePtr& link) {
-        if (!link->link.inertial || !(link->link.inertial->mass > 0.0F)) return;
-        const double m = static_cast<double>(link->link.inertial->mass);
+        if (!link->link.inertial) return;
+        const float mass = link->link.inertial->mass;
+        if (!(mass > 0.0F) || !std::isfinite(mass)) return;
         const Matrix w_t_c = MatrixMultiply(link->link.inertial->origin.toMatrix(), link->w_T_l);
         const Vector3 pos = PosFromMatrix(w_t_c);
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+        const double m = static_cast<double>(mass);
         sum_m += m;
         wx += m * static_cast<double>(pos.x);
         wy += m * static_cast<double>(pos.y);
         wz += m * static_cast<double>(pos.z);
     });
 
-    if (sum_m > 0.0) {
-        result.total_mass = static_cast<float>(sum_m);
-        result.position = {static_cast<float>(wx / sum_m), static_cast<float>(wy / sum_m),
-                           static_cast<float>(wz / sum_m)};
+    if (sum_m > 0.0 && std::isfinite(sum_m)) {
+        const float cx = static_cast<float>(wx / sum_m);
+        const float cy = static_cast<float>(wy / sum_m);
+        const float cz = static_cast<float>(wz / sum_m);
+        if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+            result.total_mass = static_cast<float>(sum_m);
+            result.position = {cx, cy, cz};
+        }
     }
     return result;
 }

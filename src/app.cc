@@ -16,10 +16,13 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <loguru.hpp>
+#include <map>
 #include <nfd.hpp>
+#include <set>
 
 // Window defaults
 constexpr int kDefaultScreenWidth = 1200;
@@ -28,7 +31,6 @@ constexpr int kTargetFps = 120;
 
 // Lighting & camera
 constexpr float kAmbientLightIntensity = 3.0F;
-constexpr float kDefaultCameraFov = 45.0F;
 const Vector3 kLightDirection = {1.0F, 1.0F, 1.0F};
 constexpr int kSupersamplingScale = 2;
 
@@ -46,6 +48,35 @@ static void drawValidationMessage(const urdf::ValidationMessage& msg) {
     } else {
         ImGui::TextColored(ImVec4(1, 0.8f, 0, 1), "Warning: %s", msg.message.c_str());
     }
+}
+
+static std::pair<std::string, std::string> suggestMirrorNamingForLink(const urdf::LinkNodePtr& link,
+                                                                      urdf::MirrorAxis axis) {
+    auto suggested = urdf::suggestMirrorNaming(link->link.name, axis);
+    if (suggested.first.empty()) {
+        if (auto p_joint = link->parent.lock()) {
+            suggested = urdf::suggestMirrorNaming(p_joint->joint.name, axis);
+        }
+    }
+    return suggested;
+}
+
+static bool subtreeContainsNode(const urdf::JointNodePtr& root_joint,
+                                const urdf::TreeNodePtr& target) {
+    if (!root_joint || !target) return false;
+    if (root_joint == target) return true;
+    std::deque<urdf::LinkNodePtr> q;
+    if (root_joint->child) q.push_back(root_joint->child);
+    while (!q.empty()) {
+        auto link = q.front();
+        q.pop_front();
+        if (link == target) return true;
+        for (const auto& child_j : link->children) {
+            if (child_j == target) return true;
+            if (child_j && child_j->child) q.push_back(child_j->child);
+        }
+    }
+    return false;
 }
 
 App::App(int argc, char* argv[]) : bShowGrid_(true), selected_link_origin_{nullptr} {
@@ -123,8 +154,6 @@ void App::setup() {
 
     // Define the camera to look into our 3d world
     camera_ = {};
-    camera_.fovy = kDefaultCameraFov;
-    camera_.projection = CAMERA_PERSPECTIVE;
     resetCamera();
     bWindowShouldClose_ = false;
 
@@ -165,31 +194,18 @@ void App::update() {
     command_buffer_.execute();
     updateWindowTitle();
 
-    // Drag-and-drop URDF file open
-    if (IsFileDropped()) {
-        FilePathList dropped = LoadDroppedFiles();
-        std::string dropped_urdf;
-        for (unsigned int i = 0; i < dropped.count; ++i) {
-            if (dropped.paths[i] && editor::hasUrdfExtension(dropped.paths[i])) {
-                dropped_urdf = dropped.paths[i];
-                break;
-            }
-        }
-        UnloadDroppedFiles(dropped);
-        if (!dropped_urdf.empty()) {
-            guardUnsavedChanges([this, dropped_urdf]() { loadFile(dropped_urdf); });
-        }
-    }
-
-    // Update camera only when mouse is over the viewport
-    if (viewport_hovered_) {
+    // Update camera whenever hovered or an MMB drag is already active.
+    if (viewport_hovered_ || camera_mmb_dragging_) {
         updateCamera();
     }
 
-    // Viewport hover & click-to-select
-    if (viewport_hovered_ && gizmo_.state < RGIZMO_STATE_HOT && robot_) {
+    // Viewport hover & click-to-select (also guard HUD rect directly to avoid 1-frame lag).
+    const Vector2 mouse = GetMousePosition();
+    const bool over_hud = CheckCollisionPointRec(mouse, viewport_hud_rect_);
+    if (!viewport_hovered_ || over_hud) {
+        hovered_node_.reset();
+    } else if (gizmo_.state < RGIZMO_STATE_HOT && robot_) {
         const Rectangle vp = getViewportRect();
-        Vector2 mouse = GetMousePosition();
         Vector2 viewport_mouse = {mouse.x - vp.x, mouse.y - vp.y};
         Ray ray = GetScreenToWorldRayEx(viewport_mouse, camera_, static_cast<int>(vp.width),
                                         static_cast<int>(vp.height));
@@ -200,12 +216,9 @@ void App::update() {
 
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             if (!hit) {
-                selected_node_ = nullptr;
-                selected_link_origin_ = nullptr;
-                selected_optional_origin_resolver_ = nullptr;
-                pending_tab_ = -1;
+                selectNode(nullptr);
             } else if (hit->type == urdf::HitResult::kVisual) {
-                selected_node_ = hit->link;
+                selectNode(hit->link);
                 pending_tab_ = hit->index;
                 auto link_node = hit->link;
                 const size_t idx = static_cast<size_t>(hit->index);
@@ -217,7 +230,7 @@ void App::update() {
                                                                : nullptr;
                 };
             } else {
-                selected_node_ = hit->link;
+                selectNode(hit->link);
                 int num_visuals = static_cast<int>(hit->link->link.visual.size());
                 pending_tab_ = num_visuals + hit->index;
                 auto link_node = hit->link;
@@ -239,6 +252,25 @@ void App::update() {
 
 void App::drawMenu() {
     rlImGuiBegin();
+
+    // Handle OS drag-and-drop URDF opens here so we can ignore drops while a modal is open
+    // (always draining raylib's drop buffer so ignored drops do not fire later).
+    if (IsFileDropped()) {
+        FilePathList dropped = LoadDroppedFiles();
+        std::string dropped_urdf;
+        if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+            for (unsigned int i = 0; i < dropped.count; ++i) {
+                if (dropped.paths[i] && editor::hasUrdfExtension(dropped.paths[i])) {
+                    dropped_urdf = dropped.paths[i];
+                    break;
+                }
+            }
+        }
+        UnloadDroppedFiles(dropped);
+        if (!dropped_urdf.empty()) {
+            guardUnsavedChanges([this, dropped_urdf]() { loadFile(dropped_urdf); });
+        }
+    }
 
     handleShortcuts();
     drawToolbar();
@@ -267,15 +299,8 @@ void App::drawMenu() {
             }
         } else {
             if (ImGui::Button("Save anyway")) {
-                if (exportRobot(*robot_, pending_save_path_)) {
-                    current_file_path_ = pending_save_path_;
-                    command_buffer_.setSavePoint();
-                    recordRecentFile(pending_save_path_);
+                if (writeRobotToPath(pending_save_path_)) {
                     LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
-                } else {
-                    save_error_message_ =
-                        fmt::format("Could not write URDF file '{}'.", pending_save_path_);
-                    pending_save_error_ = true;
                 }
                 ImGui::CloseCurrentPopup();
             }
@@ -404,28 +429,45 @@ void App::guardUnsavedChanges(std::function<void()> action) {
     }
 }
 
-void App::clearSelection() {
-    selected_node_.reset();
-    hovered_node_.reset();
+void App::selectNode(const urdf::TreeNodePtr& node) {
+    selected_node_ = node;
     selected_link_origin_ = nullptr;
     selected_optional_origin_resolver_ = nullptr;
-    gizmo_drag_origin_ = nullptr;
+    gizmo_drag_link_.reset();
     gizmo_drag_resolver_ = nullptr;
     gizmo_drag_opt_resolver_ = nullptr;
     snapshot_gizmo_origin_.reset();
     snapshot_gizmo_opt_origin_.reset();
     gizmo_unsnapped_origin_.reset();
     gizmo_drag_active_ = false;
-    mirror_source_link_.reset();
-    pending_mirror_ = false;
-    rename_error_.clear();
-    material_rename_error_.clear();
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
     gizmo_.state = RGIZMO_STATE_COLD;
     gizmo_.update.angle = 0.0f;
     gizmo_.update.translation = Vector3Zero();
     pending_tab_ = -1;
+    rename_error_.clear();
     widget_snapshot_ = std::monostate{};
+}
+
+void App::clearSelection() {
+    selectNode(nullptr);
+    hovered_node_.reset();
+    mirror_source_link_.reset();
+    pending_mirror_ = false;
+    material_rename_error_.clear();
+}
+
+void App::clearSelectionIfInSubtree(const urdf::JointNodePtr& detached_root) {
+    if (subtreeContainsNode(detached_root, selected_node_)) {
+        selectNode(nullptr);
+    }
+    if (subtreeContainsNode(detached_root, hovered_node_)) {
+        hovered_node_.reset();
+    }
+    if (mirror_source_link_ && subtreeContainsNode(detached_root, mirror_source_link_)) {
+        mirror_source_link_.reset();
+        pending_mirror_ = false;
+    }
 }
 
 std::function<urdf::Origin*()> App::originResolverForSelection() const {
@@ -507,18 +549,25 @@ void App::openFile() {
     }
 }
 
+bool App::writeRobotToPath(const std::string& path) {
+    if (!robot_) return false;
+    if (exportRobot(*robot_, path)) {
+        current_file_path_ = path;
+        command_buffer_.setSavePoint();
+        recordRecentFile(path);
+        return true;
+    }
+    save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
+    pending_save_error_ = true;
+    return false;
+}
+
 void App::saveToPath(const std::string& path) {
     if (!robot_) return;
     validation_results_ = robot_->validate();
     if (validation_results_.empty()) {
-        if (exportRobot(*robot_, path)) {
-            current_file_path_ = path;
+        if (writeRobotToPath(path)) {
             LOG_F(INFO, "Saved URDF: %s", path.c_str());
-            command_buffer_.setSavePoint();
-            recordRecentFile(path);
-        } else {
-            save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
-            pending_save_error_ = true;
         }
     } else {
         pending_save_ = true;
@@ -554,6 +603,12 @@ void App::recordRecentFile(const std::string& path) {
     editor::saveRecentFiles(recent_files_path_, recent_files_);
 }
 
+void App::resetAllJoints() {
+    if (!robot_) return;
+    robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0F; });
+    robot_->forwardKinematics();
+}
+
 void App::updateWindowTitle() {
     std::string title = "URDF Editor";
     if (robot_) {
@@ -574,6 +629,7 @@ void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_) return;
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Z)) {
         command_buffer_.undo();
@@ -605,7 +661,7 @@ void App::handleShortcuts() {
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_D)) {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
         if (link_node && !link_node->parent.expired()) {
-            command_buffer_.add(std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
+            duplicateSubtree(link_node);
         }
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_M)) {
@@ -616,27 +672,36 @@ void App::handleShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
         deleteSelectedJoint();
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_F) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
         focusSelected();
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Home)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Home, false) && !io.KeyAlt && !io.KeyShift) {
         resetCamera();
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
+    const bool no_extra_mods = !io.KeyAlt && !io.KeyShift;
+    const bool opposite_mod = io.KeyCtrl || io.KeySuper;
+    if (no_extra_mods && !opposite_mod && ImGui::IsKeyPressed(ImGuiKey_Keypad0, false)) {
         setCameraPreset(CameraPreset::kIsometric);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Keypad1)) {
-        setCameraPreset(io.KeyCtrl ? CameraPreset::kBack : CameraPreset::kFront);
+    if (no_extra_mods && ImGui::IsKeyPressed(ImGuiKey_Keypad1, false)) {
+        setCameraPreset(opposite_mod ? CameraPreset::kBack : CameraPreset::kFront);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Keypad3)) {
-        setCameraPreset(io.KeyCtrl ? CameraPreset::kLeft : CameraPreset::kRight);
+    if (no_extra_mods && ImGui::IsKeyPressed(ImGuiKey_Keypad3, false)) {
+        setCameraPreset(opposite_mod ? CameraPreset::kLeft : CameraPreset::kRight);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Keypad7)) {
-        setCameraPreset(io.KeyCtrl ? CameraPreset::kBottom : CameraPreset::kTop);
+    if (no_extra_mods && ImGui::IsKeyPressed(ImGuiKey_Keypad7, false)) {
+        setCameraPreset(opposite_mod ? CameraPreset::kBottom : CameraPreset::kTop);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Keypad5)) {
+    if (no_extra_mods && !opposite_mod && ImGui::IsKeyPressed(ImGuiKey_Keypad5, false)) {
         toggleCameraProjection();
     }
+}
+
+void App::duplicateSubtree(const urdf::LinkNodePtr& link) {
+    if (!link || link->parent.expired() || !robot_) return;
+    command_buffer_.add(std::make_shared<CloneSubtreeCommand>(
+        link, robot_, shader_,
+        [this](const urdf::JointNodePtr& detached) { clearSelectionIfInSubtree(detached); }));
 }
 
 void App::deleteSelectedJoint() {
@@ -661,18 +726,38 @@ void App::drawToolbar() {
                 guardUnsavedChanges([this]() { openFile(); });
             }
             if (ImGui::BeginMenu("Open Recent", !recent_files_.empty())) {
+                std::map<std::string, int> basename_counts;
+                for (const std::string& p : recent_files_) {
+                    basename_counts[std::filesystem::path(p).filename().string()]++;
+                }
+
                 std::string chosen_path;
                 for (size_t i = 0; i < recent_files_.size(); ++i) {
                     const std::string& path = recent_files_[i];
-                    const std::string filename = std::filesystem::path(path).filename().string();
-                    const std::string label =
-                        fmt::format("{}##recent_{}", filename.empty() ? path : filename, i);
-                    if (ImGui::MenuItem(label.c_str())) {
+                    const std::filesystem::path fs_path(path);
+                    const std::string filename = fs_path.filename().string();
+                    std::string display = filename.empty() ? path : filename;
+                    if (!filename.empty() && basename_counts[filename] > 1) {
+                        const std::string parent = fs_path.parent_path().filename().string();
+                        if (!parent.empty()) {
+                            display = fmt::format("{} ({})", filename, parent);
+                        }
+                    }
+                    // Escape any '##' in filenames so ImGui does not truncate the label.
+                    std::string safe_display = display;
+                    size_t pos = 0;
+                    while ((pos = safe_display.find("##", pos)) != std::string::npos) {
+                        safe_display.replace(pos, 2, "# #");
+                        pos += 2;
+                    }
+                    ImGui::PushID(static_cast<int>(i));
+                    if (ImGui::MenuItem(safe_display.c_str())) {
                         chosen_path = path;
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("%s", path.c_str());
                     }
+                    ImGui::PopID();
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Clear Recent")) {
@@ -681,7 +766,16 @@ void App::drawToolbar() {
                 }
                 ImGui::EndMenu();
                 if (!chosen_path.empty()) {
-                    guardUnsavedChanges([this, chosen_path]() { loadFile(chosen_path); });
+                    guardUnsavedChanges([this, chosen_path]() {
+                        std::error_code ec;
+                        if (!std::filesystem::exists(chosen_path, ec)) {
+                            recent_files_.erase(std::remove(recent_files_.begin(),
+                                                            recent_files_.end(), chosen_path),
+                                                recent_files_.end());
+                            editor::saveRecentFiles(recent_files_path_, recent_files_);
+                        }
+                        loadFile(chosen_path);
+                    });
                 }
             }
 
@@ -723,8 +817,7 @@ void App::drawToolbar() {
             bool can_duplicate = link_node && !link_node->parent.expired();
             if (ImGui::MenuItem("Duplicate", fmt::format("{}+D", kModName).c_str(), false,
                                 can_duplicate)) {
-                command_buffer_.add(
-                    std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
+                duplicateSubtree(link_node);
             }
             auto mirror_link = mirrorableLinkForSelection();
             if (ImGui::MenuItem("Mirror Subtree...", fmt::format("{}+M", kModName).c_str(), false,
@@ -788,12 +881,11 @@ void App::drawToolbar() {
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Reset All Joints", nullptr, false, robot_ != nullptr)) {
-                robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0f; });
-                robot_->forwardKinematics();
+                resetAllJoints();
             }
             ImGui::Separator();
-            ImGui::MenuItem("Validation Panel", nullptr, &bShowValidation_);
-            ImGui::MenuItem("Joint States Panel", nullptr, &bShowJointStates_);
+            ImGui::MenuItem("Validation Panel", nullptr, &bShowValidation_, robot_ != nullptr);
+            ImGui::MenuItem("Joint States Panel", nullptr, &bShowJointStates_, robot_ != nullptr);
             ImGui::EndMenu();
         }
 
@@ -832,7 +924,7 @@ urdf::LinkNodePtr App::mirrorableLinkForSelection() const {
         return !link->parent.expired() ? link : nullptr;
     }
     if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-        return joint->child;
+        return (joint->child && !joint->child->parent.expired()) ? joint->child : nullptr;
     }
     return nullptr;
 }
@@ -844,12 +936,7 @@ void App::openMirrorModal(const urdf::LinkNodePtr& link) {
     mirror_mesh_scale_ = true;
     mirror_custom_naming_ = false;
 
-    auto suggested = urdf::suggestMirrorNaming(link->link.name, mirror_axis_);
-    if (suggested.first.empty()) {
-        if (auto p_joint = link->parent.lock()) {
-            suggested = urdf::suggestMirrorNaming(p_joint->joint.name, mirror_axis_);
-        }
-    }
+    const auto suggested = suggestMirrorNamingForLink(link, mirror_axis_);
     mirror_find_ = suggested.first;
     mirror_replace_ = suggested.second;
     pending_mirror_ = true;
@@ -884,13 +971,8 @@ void App::drawMirrorModal() {
         if (axis_changed) {
             mirror_axis_ = static_cast<urdf::MirrorAxis>(axis_idx);
             if (!mirror_custom_naming_) {
-                auto suggested =
-                    urdf::suggestMirrorNaming(mirror_source_link_->link.name, mirror_axis_);
-                if (suggested.first.empty()) {
-                    if (auto p_joint = mirror_source_link_->parent.lock()) {
-                        suggested = urdf::suggestMirrorNaming(p_joint->joint.name, mirror_axis_);
-                    }
-                }
+                const auto suggested =
+                    suggestMirrorNamingForLink(mirror_source_link_, mirror_axis_);
                 mirror_find_ = suggested.first;
                 mirror_replace_ = suggested.second;
             }
@@ -905,19 +987,21 @@ void App::drawMirrorModal() {
             mirror_custom_naming_ = true;
         }
 
-        // Live rename preview for the subtree root link and its incoming joint.
-        auto previewName = [&](const std::string& orig) {
-            std::string renamed = urdf::applyMirrorName(orig, mirror_find_, mirror_replace_);
-            if (renamed == orig) {
-                renamed += "_mirrored";
-            }
-            return renamed;
-        };
-        const std::string link_preview = previewName(mirror_source_link_->link.name);
+        // Live rename preview using the exact same deduplication logic as mirrorSubtree().
+        std::set<std::string> existing_links;
+        std::set<std::string> existing_joints;
+        robot_->forEveryLink(
+            [&](const urdf::LinkNodePtr& l) { existing_links.insert(l->link.name); });
+        robot_->forEveryJoint(
+            [&](const urdf::JointNodePtr& j) { existing_joints.insert(j->joint.name); });
+
+        const std::string link_preview = urdf::uniqueMirrorName(
+            mirror_source_link_->link.name, mirror_find_, mirror_replace_, existing_links);
         ImGui::TextDisabled("Preview: %s -> %s", mirror_source_link_->link.name.c_str(),
                             link_preview.c_str());
         if (auto p_joint = mirror_source_link_->parent.lock()) {
-            const std::string joint_preview = previewName(p_joint->joint.name);
+            const std::string joint_preview = urdf::uniqueMirrorName(
+                p_joint->joint.name, mirror_find_, mirror_replace_, existing_joints);
             ImGui::TextDisabled("  joint: %s -> %s", p_joint->joint.name.c_str(),
                                 joint_preview.c_str());
         }
@@ -938,7 +1022,10 @@ void App::drawMirrorModal() {
             opts.replace_str = mirror_replace_;
             opts.mirror_mesh_scale = mirror_mesh_scale_;
             command_buffer_.add(
-                std::make_shared<MirrorSubtreeCommand>(mirror_source_link_, robot_, shader_, opts));
+                std::make_shared<MirrorSubtreeCommand>(mirror_source_link_, robot_, shader_, opts,
+                                                       [this](const urdf::JointNodePtr& detached) {
+                                                           clearSelectionIfInSubtree(detached);
+                                                       }));
             mirror_source_link_.reset();
             ImGui::CloseCurrentPopup();
         }

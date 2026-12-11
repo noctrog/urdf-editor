@@ -354,40 +354,57 @@ class RenameMaterialCommand : public Command {
     std::string new_name_;
 };
 
-// Clones a non-root link subtree and attaches the clone beside its source.
-class CloneSubtreeCommand : public Command {
+// Shared undo/redo lifecycle for commands that attach a newly created subtree beside a source link.
+class AttachSubtreeCommand : public Command {
    public:
-    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader);
-    ~CloneSubtreeCommand() override;
+    using DetachCallback = std::function<void(const urdf::JointNodePtr&)>;
+
+    AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
+                         DetachCallback on_detach = nullptr);
+    ~AttachSubtreeCommand() override;
     void execute() override;
     void undo() override;
+
+   protected:
+    virtual urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
+                                            const urdf::LinkNodePtr& attach_parent,
+                                            const urdf::RobotPtr& robot) = 0;
 
    private:
     urdf::LinkNodePtr source_;
     urdf::RobotPtr& robot_;
     Shader shader_;
-    urdf::JointNodePtr cloned_joint_;
+    DetachCallback on_detach_;
+    urdf::JointNodePtr created_joint_;
     urdf::LinkNodePtr attach_parent_;
     bool attached_ = false;
 };
 
+// Clones a non-root link subtree and attaches the clone beside its source.
+class CloneSubtreeCommand : public AttachSubtreeCommand {
+   public:
+    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
+                        DetachCallback on_detach = nullptr);
+
+   protected:
+    urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
+                                    const urdf::LinkNodePtr& attach_parent,
+                                    const urdf::RobotPtr& robot) override;
+};
+
 // Mirrors a non-root link subtree across a coordinate plane and attaches it beside its source.
-class MirrorSubtreeCommand : public Command {
+class MirrorSubtreeCommand : public AttachSubtreeCommand {
    public:
     MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
-                         urdf::MirrorOptions options = {});
-    ~MirrorSubtreeCommand() override;
-    void execute() override;
-    void undo() override;
+                         urdf::MirrorOptions options = {}, DetachCallback on_detach = nullptr);
+
+   protected:
+    urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
+                                    const urdf::LinkNodePtr& attach_parent,
+                                    const urdf::RobotPtr& robot) override;
 
    private:
-    urdf::LinkNodePtr source_;
-    urdf::RobotPtr& robot_;
-    Shader shader_;
     urdf::MirrorOptions options_;
-    urdf::JointNodePtr mirrored_joint_;
-    urdf::LinkNodePtr attach_parent_;
-    bool attached_ = false;
 };
 
 // Replaces a mesh file reference and reloads the render model.

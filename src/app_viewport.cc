@@ -86,20 +86,60 @@ void drawWorldAxes(float length) {
     DrawLine3D(Vector3Zero(), {0.0F, 0.0F, length}, BLUE);
 }
 
-// Pan the camera right and up by the given amounts, keeping the target in sync.
+// Pan the camera right and up in the camera's screen plane, keeping the target in sync.
 void cameraPan(Camera3D* camera, float dx, float dy) {
-    CameraMoveRight(camera, dx, true);
-    Vector3 right = GetCameraRight(camera);
-    Vector3 up = Vector3CrossProduct(Vector3Subtract(camera->position, camera->target), right);
-    up = Vector3Scale(Vector3Normalize(up), dy);
-    camera->position = Vector3Add(camera->position, up);
-    camera->target = Vector3Add(camera->target, up);
+    const Vector3 right = GetCameraRight(camera);
+    const Vector3 up = Vector3Normalize(
+        Vector3CrossProduct(Vector3Subtract(camera->position, camera->target), right));
+    const Vector3 delta = Vector3Add(Vector3Scale(right, dx), Vector3Scale(up, dy));
+    camera->position = Vector3Add(camera->position, delta);
+    camera->target = Vector3Add(camera->target, delta);
 }
 
 // Orbit the camera around its target by yaw and pitch deltas.
 void cameraOrbit(Camera3D* camera, float dx, float dy) {
     CameraYaw(camera, dx, true);
     CameraPitch(camera, dy, true, true, false);
+}
+
+// Keeps orthographic camera_.position far enough from target to avoid near-plane clipping.
+void syncOrthoStandoff(Camera3D* camera) {
+    if (camera->projection != CAMERA_ORTHOGRAPHIC) return;
+    const Vector3 offset = Vector3Subtract(camera->position, camera->target);
+    const Vector3 dir =
+        (Vector3Length(offset) > 1e-4F)
+            ? Vector3Normalize(offset)
+            : Vector3Normalize(Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget));
+    const float standoff = std::clamp(camera->fovy * 2.0F, 50.0F, 400.0F);
+    camera->position = Vector3Add(camera->target, Vector3Scale(dir, standoff));
+}
+
+// RAII guard for depth-test-disabled viewport overlays.
+struct ScopedNoDepthTest {
+    ScopedNoDepthTest() {
+        rlDrawRenderBatchActive();
+        rlDisableDepthTest();
+    }
+    ~ScopedNoDepthTest() {
+        rlDrawRenderBatchActive();
+        rlEnableDepthTest();
+    }
+    ScopedNoDepthTest(const ScopedNoDepthTest&) = delete;
+    ScopedNoDepthTest& operator=(const ScopedNoDepthTest&) = delete;
+};
+
+void drawModelWithCull(const Model& model, Color tint) {
+    if (model.meshCount <= 0) return;
+    const bool flipped = MatrixDeterminant(model.transform) < 0.0F;
+    if (flipped) {
+        rlDrawRenderBatchActive();
+        rlSetCullFace(RL_CULL_FACE_FRONT);
+    }
+    DrawModel(model, Vector3Zero(), 1.0F, tint);
+    if (flipped) {
+        rlDrawRenderBatchActive();
+        rlSetCullFace(RL_CULL_FACE_BACK);
+    }
 }
 
 // Compute the center of the combined bounding box of all meshes in a model.
@@ -122,13 +162,19 @@ Vector3 getModelBoundingBoxCenter(const Model& model) {
 
 void App::updateCamera() {
     Camera3D* camera = &camera_;
-    bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
-    bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    const bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
+    const bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     const float pan_scale =
         (camera->projection == CAMERA_ORTHOGRAPHIC) ? (camera->fovy * 0.25F) : 1.0F;
 
-    // MMB controls (mouse users)
-    if (is_mmb_down) {
+    if (!is_mmb_down) {
+        camera_mmb_dragging_ = false;
+    } else if (viewport_hovered_ && IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)) {
+        camera_mmb_dragging_ = true;
+    }
+
+    // MMB controls (keep active once started even if cursor crosses the viewport HUD)
+    if (camera_mmb_dragging_) {
         Vector2 mouse_delta = GetMouseDelta();
         if (mouse_delta.x != 0.0F || mouse_delta.y != 0.0F) {
             if (is_shift_down) {
@@ -141,6 +187,8 @@ void App::updateCamera() {
         }
     }
 
+    if (!viewport_hovered_) return;
+
     // Scroll-based controls (trackpad + mouse wheel)
     Vector2 wheel = Vector2Scale(GetMouseWheelMoveV(), 3.0F);
     if (wheel.x != 0.0F || wheel.y != 0.0F) {
@@ -149,6 +197,7 @@ void App::updateCamera() {
             if (camera->projection == CAMERA_ORTHOGRAPHIC) {
                 const float zoom_factor = std::pow(1.06F, -wheel.y);
                 camera->fovy = std::clamp(camera->fovy * zoom_factor, kMinOrthoSize, kMaxOrthoSize);
+                syncOrthoStandoff(camera);
             } else {
                 CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
             }
@@ -204,6 +253,7 @@ void App::setCameraPreset(CameraPreset preset) {
 
     camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
     camera_.up = kDefaultCameraUp;
+    syncOrthoStandoff(&camera_);
 }
 
 void App::toggleCameraProjection() {
@@ -212,13 +262,15 @@ void App::toggleCameraProjection() {
         const float dist = std::max(Vector3Distance(camera_.position, camera_.target), 0.1F);
         camera_.fovy = std::clamp(2.0F * dist * half_fov_tan, kMinOrthoSize, kMaxOrthoSize);
         camera_.projection = CAMERA_ORTHOGRAPHIC;
+        syncOrthoStandoff(&camera_);
     } else {
         Vector3 offset = Vector3Subtract(camera_.position, camera_.target);
         Vector3 dir =
             (Vector3Length(offset) > 1e-4F)
                 ? Vector3Normalize(offset)
                 : Vector3Normalize(Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget));
-        const float dist = std::clamp(camera_.fovy / (2.0F * half_fov_tan), 0.2F, kMaxOrthoSize);
+        const float max_persp_dist = kMaxOrthoSize / (2.0F * half_fov_tan);
+        const float dist = std::clamp(camera_.fovy / (2.0F * half_fov_tan), 0.2F, max_persp_dist);
         camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
         camera_.fovy = kCameraPerspFov;
         camera_.projection = CAMERA_PERSPECTIVE;
@@ -266,46 +318,66 @@ void App::drawViewport() {
                       -static_cast<float>(scene_texture_.texture.height)});
 
     // Compact camera projection & preset HUD in the top-right corner of the viewport.
-    bool hud_hovered = false;
+    bool hud_interacted = false;
     {
+        struct PresetButton {
+            const char* label;
+            CameraPreset preset;
+        };
+        static constexpr PresetButton kPresetButtons[] = {
+            {"Iso", CameraPreset::kIsometric},
+            {"Front", CameraPreset::kFront},
+            {"Right", CameraPreset::kRight},
+            {"Top", CameraPreset::kTop},
+        };
+
         const bool is_ortho = (camera_.projection == CAMERA_ORTHOGRAPHIC);
-        const char* proj_label = is_ortho ? "Ortho" : "Persp";
         constexpr float kHudMargin = 8.0F;
         constexpr float kBtnSpacing = 4.0F;
         const ImVec2 pad = ImGui::GetStyle().FramePadding;
         auto btnWidth = [&](const char* label) {
             return ImGui::CalcTextSize(label).x + pad.x * 2.0F;
         };
-        const float total_w = btnWidth(proj_label) + btnWidth("Iso") + btnWidth("Front") +
-                              btnWidth("Right") + btnWidth("Top") + kBtnSpacing * 4.0F;
+        // Fixed projection button width prevents the HUD from shifting when toggled.
+        const float proj_w = std::max(btnWidth("Persp"), btnWidth("Ortho"));
+        float total_w = proj_w;
+        for (const auto& b : kPresetButtons) {
+            total_w += kBtnSpacing + btnWidth(b.label);
+        }
+        const float hud_h = ImGui::GetTextLineHeight() + pad.y * 2.0F;
+        const float local_x = std::max(kHudMargin, vp.width - total_w - kHudMargin);
+        viewport_hud_rect_ = {vp.x + local_x, vp.y + kHudMargin, total_w, hud_h};
 
-        ImGui::SetCursorPos(
-            ImVec2(std::max(kHudMargin, vp.width - total_w - kHudMargin), kHudMargin));
+        ImGui::SetCursorPos(ImVec2(local_x, kHudMargin));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(kBtnSpacing, kBtnSpacing));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.14F, 0.16F, 0.72F));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26F, 0.36F, 0.52F, 0.88F));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.20F, 0.45F, 0.72F, 0.95F));
 
-        if (ImGui::SmallButton(proj_label)) toggleCameraProjection();
-        hud_hovered |= ImGui::IsItemHovered();
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Iso")) setCameraPreset(CameraPreset::kIsometric);
-        hud_hovered |= ImGui::IsItemHovered();
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Front")) setCameraPreset(CameraPreset::kFront);
-        hud_hovered |= ImGui::IsItemHovered();
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Right")) setCameraPreset(CameraPreset::kRight);
-        hud_hovered |= ImGui::IsItemHovered();
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Top")) setCameraPreset(CameraPreset::kTop);
-        hud_hovered |= ImGui::IsItemHovered();
+        if (ImGui::Button(is_ortho ? "Ortho###CamProj" : "Persp###CamProj",
+                          ImVec2(proj_w, hud_h))) {
+            toggleCameraProjection();
+        }
+        hud_interacted |= ImGui::IsItemHovered() || ImGui::IsItemActive();
+
+        for (const auto& b : kPresetButtons) {
+            ImGui::SameLine();
+            if (ImGui::Button(b.label, ImVec2(0.0F, hud_h))) {
+                setCameraPreset(b.preset);
+            }
+            hud_interacted |= ImGui::IsItemHovered() || ImGui::IsItemActive();
+        }
 
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
+
+        const ImVec2 hud_min(viewport_hud_rect_.x, viewport_hud_rect_.y);
+        const ImVec2 hud_max(viewport_hud_rect_.x + viewport_hud_rect_.width,
+                             viewport_hud_rect_.y + viewport_hud_rect_.height);
+        hud_interacted |= ImGui::IsMouseHoveringRect(hud_min, hud_max, false);
     }
 
-    viewport_hovered_ = ImGui::IsWindowHovered() && !hud_hovered;
+    viewport_hovered_ = ImGui::IsWindowHovered() && !hud_interacted;
 
     ImGui::End();
     ImGui::PopStyleVar();
@@ -327,17 +399,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
 
     rlDrawRenderBatchActive();
     for (const Model& vm : link->visual_models) {
-        if (vm.meshCount <= 0) continue;
-        const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
-        if (flipped) {
-            rlDrawRenderBatchActive();
-            rlSetCullFace(RL_CULL_FACE_FRONT);
-        }
-        DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
-        if (flipped) {
-            rlDrawRenderBatchActive();
-            rlSetCullFace(RL_CULL_FACE_BACK);
-        }
+        drawModelWithCull(vm, WHITE);
     }
     rlDrawRenderBatchActive();
 
@@ -366,16 +428,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
             vm.materials[i].shader = outline_shader_;
         }
 
-        const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
-        if (flipped) {
-            rlDrawRenderBatchActive();
-            rlSetCullFace(RL_CULL_FACE_FRONT);
-        }
-        DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
-        if (flipped) {
-            rlDrawRenderBatchActive();
-            rlSetCullFace(RL_CULL_FACE_BACK);
-        }
+        drawModelWithCull(vm, WHITE);
 
         for (int i = 0; i < vm.materialCount; i++) {
             vm.materials[i].shader = prev_shaders[static_cast<size_t>(i)];
@@ -414,8 +467,7 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     Vector3 world_axis = Vector3Normalize(Vector3Transform(local_axis, w_rot_j));
 
     // Draw on top of everything (like gizmos)
-    rlDrawRenderBatchActive();
-    rlDisableDepthTest();
+    ScopedNoDepthTest no_depth;
 
     switch (joint->joint.type) {
         case urdf::Joint::kRevolute:
@@ -482,16 +534,12 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
         default:
             break;
     }
-
-    rlDrawRenderBatchActive();
-    rlEnableDepthTest();
 }
 
 void App::drawLinkFrames() const {
     if (!robot_) return;
 
-    rlDrawRenderBatchActive();
-    rlDisableDepthTest();
+    ScopedNoDepthTest no_depth;
 
     robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
         const Vector3 origin = urdf::PosFromMatrix(link->w_T_l);
@@ -502,16 +550,12 @@ void App::drawLinkFrames() const {
         DrawLine3D(origin, y_end, GREEN);
         DrawLine3D(origin, z_end, BLUE);
     });
-
-    rlDrawRenderBatchActive();
-    rlEnableDepthTest();
 }
 
 void App::drawInertials() const {
     if (!robot_) return;
 
-    rlDrawRenderBatchActive();
-    rlDisableDepthTest();
+    ScopedNoDepthTest no_depth;
 
     static constexpr int kBoxEdges[12][2] = {
         {0, 1}, {1, 3}, {3, 2}, {2, 0},  // -z face
@@ -522,6 +566,7 @@ void App::drawInertials() const {
     robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
         if (!link->link.inertial) return;
         const urdf::Inertial& in = *link->link.inertial;
+        if (!(in.mass > 0.0F) || !std::isfinite(in.mass)) return;
         const Matrix w_t_c = MatrixMultiply(in.origin.toMatrix(), link->w_T_l);
         const Vector3 com = urdf::PosFromMatrix(w_t_c);
 
@@ -558,9 +603,6 @@ void App::drawInertials() const {
         DrawLine3D({ground.x, ground.y - kCrossSize, 0.0F}, {ground.x, ground.y + kCrossSize, 0.0F},
                    GOLD);
     }
-
-    rlDrawRenderBatchActive();
-    rlEnableDepthTest();
 }
 
 void App::drawScene(Rectangle viewport) {
@@ -571,60 +613,99 @@ void App::drawScene(Rectangle viewport) {
     float camera_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
     SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
 
-    // Skip the gizmo picking FBO readback unless the cursor is over the viewport or dragging.
-    const bool allow_gizmo_update = viewport_hovered_ || gizmo_.state >= RGIZMO_STATE_ACTIVE;
+    // Skip the gizmo picking FBO readback unless the cursor is over the viewport (and off the HUD)
+    // or a gizmo drag is already active.
+    const bool over_hud = CheckCollisionPointRec(GetMousePosition(), viewport_hud_rect_);
+    const bool allow_gizmo_update =
+        (viewport_hovered_ && !over_hud) || gizmo_.state >= RGIZMO_STATE_ACTIVE;
     if (!allow_gizmo_update) {
         gizmo_.state = RGIZMO_STATE_COLD;
     }
 
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
+    const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
     std::optional<urdf::Origin>* link_opt_origin =
         (selected_link && selected_optional_origin_resolver_) ? selected_optional_origin_resolver_()
                                                               : nullptr;
-    const bool has_link_gizmo =
-        selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr);
 
-    const bool gizmo_snap =
-        bGizmoSnap_ || IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-
-    std::optional<urdf::Origin> pre_gizmo_origin;
-    bool pre_gizmo_had_origin = false;
-    if (allow_gizmo_update && has_link_gizmo) {
-        pre_gizmo_had_origin =
+    // Resolve the single active gizmo target (either a link origin or a joint origin).
+    struct GizmoTarget {
+        bool valid = false;
+        Matrix parent_world = MatrixIdentity();
+        urdf::Origin current_origin;
+        bool had_origin = false;
+        std::function<void(const urdf::Origin&)> write_origin;
+        Vector3 worldPos(const urdf::Origin& local) const {
+            return urdf::PosFromMatrix(MatrixMultiply(local.toMatrix(), parent_world));
+        }
+    };
+    GizmoTarget gizmo_target;
+    if (selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr)) {
+        gizmo_target.valid = true;
+        gizmo_target.parent_world = selected_link->w_T_l;
+        gizmo_target.had_origin =
             link_opt_origin ? link_opt_origin->has_value() : (selected_link_origin_ != nullptr);
-        pre_gizmo_origin =
+        gizmo_target.current_origin =
             link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
-
-        // Compose world-frame origin transform: w_T_o = w_T_l * l_T_o
-        const Matrix& w_t_l = selected_link->w_T_l;
-        Matrix l_t_o = pre_gizmo_origin->toMatrix();
-        Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
-
-        const Vector3 position{urdf::PosFromMatrix(w_t_o)};
-        if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
-            if (!gizmo_unsnapped_origin_) {
-                gizmo_unsnapped_origin_ = *pre_gizmo_origin;
-            }
-            // Accumulate smooth deltas in gizmo_unsnapped_origin_ so snapping doesn't stall drags.
-            Matrix raw_w_t_o = MatrixMultiply(gizmo_unsnapped_origin_->toMatrix(), w_t_l);
-            const Vector3 raw_pos{urdf::PosFromMatrix(raw_w_t_o)};
-            raw_w_t_o = MatrixMultiply(raw_w_t_o, rgizmo_get_transform(gizmo_, raw_pos));
-            const Matrix raw_l_t_o = MatrixMultiply(raw_w_t_o, MatrixInvert(w_t_l));
-
-            gizmo_unsnapped_origin_ = urdf::Origin({raw_l_t_o.m12, raw_l_t_o.m13, raw_l_t_o.m14},
-                                                   urdf::MatrixToXYZ(raw_l_t_o));
-            const urdf::Origin updated =
-                gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, kGizmoSnapTranslation,
-                                                kGizmoSnapRotationRad)
-                           : *gizmo_unsnapped_origin_;
+        gizmo_target.write_origin = [this, link_opt_origin](const urdf::Origin& updated) {
             if (link_opt_origin) {
                 *link_opt_origin = updated;
                 selected_link_origin_ = &**link_opt_origin;
-            } else {
+            } else if (selected_link_origin_) {
                 *selected_link_origin_ = updated;
             }
+        };
+    } else if (selected_joint) {
+        if (auto parent_link = selected_joint->parent.lock()) {
+            gizmo_target.valid = true;
+            gizmo_target.parent_world = parent_link->w_T_l;
+            gizmo_target.had_origin = selected_joint->joint.origin.has_value();
+            gizmo_target.current_origin = selected_joint->joint.origin.value_or(urdf::Origin{});
+            gizmo_target.write_origin = [selected_joint](const urdf::Origin& updated) {
+                // Lazily create joint <origin> if it was previously omitted.
+                selected_joint->joint.origin = updated;
+            };
+        }
+    }
 
-            // Update the robot
+    const bool gizmo_snap =
+        bGizmoSnap_ || IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    const urdf::Origin pre_gizmo_origin = gizmo_target.current_origin;
+
+    if (allow_gizmo_update && gizmo_target.valid) {
+        // Use the unsnapped world position while dragging so ray/screen projections never skew.
+        const Vector3 update_pos = gizmo_unsnapped_origin_
+                                       ? gizmo_target.worldPos(*gizmo_unsnapped_origin_)
+                                       : gizmo_target.worldPos(gizmo_target.current_origin);
+        const bool moved = rgizmo_update(&gizmo_, camera_, update_pos, viewport);
+        const bool snap_toggled = (gizmo_.state >= RGIZMO_STATE_ACTIVE) &&
+                                  gizmo_unsnapped_origin_.has_value() &&
+                                  (gizmo_snap != prev_gizmo_snap_);
+        if (moved || snap_toggled) {
+            if (!gizmo_unsnapped_origin_) {
+                gizmo_unsnapped_origin_ = gizmo_target.current_origin;
+            }
+            if (moved) {
+                Matrix raw_w_t_o =
+                    MatrixMultiply(gizmo_unsnapped_origin_->toMatrix(), gizmo_target.parent_world);
+                const Vector3 raw_pos = urdf::PosFromMatrix(raw_w_t_o);
+                raw_w_t_o = MatrixMultiply(raw_w_t_o, rgizmo_get_transform(gizmo_, raw_pos));
+                const Matrix raw_local =
+                    MatrixMultiply(raw_w_t_o, MatrixInvert(gizmo_target.parent_world));
+                gizmo_unsnapped_origin_ =
+                    urdf::Origin(urdf::PosFromMatrix(raw_local), urdf::MatrixToXYZ(raw_local));
+            }
+
+            // Snap only the active channel (translation vs rotation) so drags never corrupt the
+            // other.
+            const bool is_rot = (gizmo_.state == RGIZMO_STATE_ACTIVE_ROT);
+            const float pos_step = is_rot ? 0.0F : kGizmoSnapTranslation;
+            const float rot_step = is_rot ? kGizmoSnapRotationRad : 0.0F;
+            const urdf::Origin updated =
+                gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, pos_step, rot_step)
+                           : *gizmo_unsnapped_origin_;
+            gizmo_target.write_origin(updated);
+            gizmo_target.current_origin = updated;
             robot_->forwardKinematics();
         }
         // Re-bind scene FBO after rgizmo_update's internal picking pass
@@ -632,69 +713,37 @@ void App::drawScene(Rectangle viewport) {
         rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
     }
 
-    const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
-    if (allow_gizmo_update && selected_joint) {
-        if (auto parent_link = selected_joint->parent.lock()) {
-            pre_gizmo_had_origin = selected_joint->joint.origin.has_value();
-            pre_gizmo_origin = selected_joint->joint.origin.value_or(urdf::Origin{});
+    const bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
+    const bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
 
-            // Compose world-frame joint transform: w_T_j = w_T_parent * p_T_j
-            const Matrix& w_t_p = parent_link->w_T_l;
-            Matrix p_t_j = pre_gizmo_origin->toMatrix();
-            Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
-
-            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
-            if (rgizmo_update(&gizmo_, camera_, position, viewport)) {
-                if (!gizmo_unsnapped_origin_) {
-                    gizmo_unsnapped_origin_ = *pre_gizmo_origin;
-                }
-                Matrix raw_w_t_j = MatrixMultiply(gizmo_unsnapped_origin_->toMatrix(), w_t_p);
-                const Vector3 raw_pos{urdf::PosFromMatrix(raw_w_t_j)};
-                raw_w_t_j = MatrixMultiply(raw_w_t_j, rgizmo_get_transform(gizmo_, raw_pos));
-                const Matrix raw_p_t_j = MatrixMultiply(raw_w_t_j, MatrixInvert(w_t_p));
-
-                gizmo_unsnapped_origin_ = urdf::Origin(
-                    {raw_p_t_j.m12, raw_p_t_j.m13, raw_p_t_j.m14}, urdf::MatrixToXYZ(raw_p_t_j));
-                // Lazily create joint <origin> if it was previously omitted.
-                selected_joint->joint.origin =
-                    gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, kGizmoSnapTranslation,
-                                                    kGizmoSnapRotationRad)
-                               : *gizmo_unsnapped_origin_;
-
-                // Update the robot
-                robot_->forwardKinematics();
-            }
-            // Re-bind scene FBO after rgizmo_update's internal picking pass
-            rlEnableFramebuffer(scene_texture_.id);
-            rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
-        }
-    }
-
-    bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
-    bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
-
-    if (!was_active && is_active) {
-        // Drag just started — snapshot the pre-update origin and a container-safe resolver
-        if (has_link_gizmo) {
+    if (!was_active && is_active && gizmo_target.valid) {
+        // Drag just started — snapshot the pre-update origin and a container-safe resolver.
+        if (selected_link) {
             if (link_opt_origin) {
+                gizmo_drag_link_ = selected_link;
                 gizmo_drag_opt_resolver_ = selected_optional_origin_resolver_;
                 gizmo_drag_resolver_ = nullptr;
-                snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+                snapshot_gizmo_opt_origin_ = gizmo_target.had_origin
+                                                 ? std::optional<urdf::Origin>(pre_gizmo_origin)
+                                                 : std::nullopt;
                 gizmo_drag_active_ = true;
             } else if (selected_link_origin_) {
-                gizmo_drag_origin_ = selected_link_origin_;
+                gizmo_drag_link_ = selected_link;
                 gizmo_drag_resolver_ = originResolverForSelection();
                 gizmo_drag_opt_resolver_ = nullptr;
-                snapshot_gizmo_origin_ = pre_gizmo_origin.value_or(*selected_link_origin_);
+                snapshot_gizmo_origin_ = pre_gizmo_origin;
                 gizmo_drag_active_ = true;
             }
         } else if (selected_joint) {
             auto joint = selected_joint;
+            gizmo_drag_link_.reset();
             gizmo_drag_opt_resolver_ = [joint]() -> std::optional<urdf::Origin>* {
                 return &joint->joint.origin;
             };
             gizmo_drag_resolver_ = nullptr;
-            snapshot_gizmo_opt_origin_ = pre_gizmo_had_origin ? pre_gizmo_origin : std::nullopt;
+            snapshot_gizmo_opt_origin_ = gizmo_target.had_origin
+                                             ? std::optional<urdf::Origin>(pre_gizmo_origin)
+                                             : std::nullopt;
             gizmo_drag_active_ = true;
         }
     }
@@ -707,9 +756,11 @@ void App::drawScene(Rectangle viewport) {
         if (gizmo_drag_opt_resolver_) {
             if (auto* cur_opt = gizmo_drag_opt_resolver_(); cur_opt && cur_opt->has_value()) {
                 auto opt_resolver = gizmo_drag_opt_resolver_;
-                auto post = [this, opt_resolver]() {
+                auto edited_link = gizmo_drag_link_;
+                auto post = [this, opt_resolver, edited_link]() {
                     if (auto* cur = opt_resolver ? opt_resolver() : nullptr) {
-                        if (std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+                        if (edited_link && selected_node_ == edited_link &&
+                            selected_optional_origin_resolver_) {
                             selected_link_origin_ = cur->has_value() ? &**cur : nullptr;
                         }
                     }
@@ -725,12 +776,11 @@ void App::drawScene(Rectangle viewport) {
                     gizmo_drag_resolver_, *snapshot_gizmo_origin_, *cur, fk));
             }
         }
-        gizmo_drag_origin_ = nullptr;
+        gizmo_drag_link_.reset();
         gizmo_drag_resolver_ = nullptr;
         gizmo_drag_opt_resolver_ = nullptr;
         snapshot_gizmo_origin_.reset();
         snapshot_gizmo_opt_origin_.reset();
-        gizmo_unsnapped_origin_.reset();
         gizmo_drag_active_ = false;
     }
 
@@ -739,6 +789,7 @@ void App::drawScene(Rectangle viewport) {
     }
 
     prev_gizmo_state_ = gizmo_.state;
+    prev_gizmo_snap_ = gizmo_snap;
 
     BeginMode3D(camera_);
 
@@ -749,7 +800,11 @@ void App::drawScene(Rectangle viewport) {
 
     if (robot_) {
         const auto hovered_node = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
-        robot_->draw(hovered_node, selected_link, bShowCollisions_, bShowVisuals_, bXRayVisuals_);
+        urdf::Robot::DrawOptions draw_opts;
+        draw_opts.show_visuals = bShowVisuals_;
+        draw_opts.xray_visuals = bXRayVisuals_;
+        draw_opts.show_collisions = bShowCollisions_;
+        robot_->draw(hovered_node, selected_link, draw_opts);
     }
 
     if (selected_link && bShowVisuals_) {
@@ -768,28 +823,8 @@ void App::drawScene(Rectangle viewport) {
         drawJointAxis(selected_joint);
     }
 
-    if (has_link_gizmo) {
-        const Matrix& w_t_l = selected_link->w_T_l;
-        const urdf::Origin cur_origin =
-            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
-        Matrix l_t_o = cur_origin.toMatrix();
-        Matrix w_t_o = MatrixMultiply(l_t_o, w_t_l);
-
-        const Vector3 position{urdf::PosFromMatrix(w_t_o)};
-        rgizmo_draw(gizmo_, camera_, position, viewport);
-    }
-
-    if (selected_joint) {
-        if (auto parent_link = selected_joint->parent.lock()) {
-            const Matrix& w_t_p = parent_link->w_T_l;
-            const Matrix p_t_j = selected_joint->joint.origin
-                                     ? selected_joint->joint.origin->toMatrix()
-                                     : MatrixIdentity();
-            const Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
-
-            const Vector3 position{urdf::PosFromMatrix(w_t_j)};
-            rgizmo_draw(gizmo_, camera_, position, viewport);
-        }
+    if (gizmo_target.valid) {
+        rgizmo_draw(gizmo_, camera_, gizmo_target.worldPos(gizmo_target.current_origin), viewport);
     }
 
     EndMode3D();

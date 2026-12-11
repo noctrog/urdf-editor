@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -27,12 +29,34 @@ constexpr float kMinGeometryDim = 0.001F;
 std::pair<float, float> jointSliderRange(const urdf::Joint& joint, float prismatic_default) {
     float min_val = (joint.type == urdf::Joint::kPrismatic) ? -prismatic_default : -PI;
     float max_val = (joint.type == urdf::Joint::kPrismatic) ? prismatic_default : PI;
-    if (joint.limit && joint.type != urdf::Joint::kContinuous &&
-        joint.limit->upper >= joint.limit->lower) {
-        min_val = joint.limit->lower;
-        max_val = joint.limit->upper;
+    if (joint.limit && joint.type != urdf::Joint::kContinuous) {
+        const float lo = joint.limit->lower;
+        const float hi = joint.limit->upper;
+        constexpr float kMaxSliderBound = FLT_MAX * 0.5F;
+        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo && lo >= -kMaxSliderBound &&
+            hi <= kMaxSliderBound && std::isfinite(hi - lo)) {
+            min_val = lo;
+            max_val = hi;
+        }
     }
     return {min_val, max_val};
+}
+
+const char* jointValueFormat(const urdf::Joint& joint) {
+    return (joint.type == urdf::Joint::kPrismatic) ? "%.3f m" : "%.3f rad";
+}
+
+// Draws a preview-only slider for an articulated joint (disabled when driven by <mimic>).
+void drawJointPoseSlider(const urdf::JointNodePtr& joint, const urdf::RobotPtr& robot,
+                         const char* label, float prismatic_default, bool full_width = false) {
+    const auto [min_val, max_val] = jointSliderRange(joint->joint, prismatic_default);
+    const bool is_mimic = joint->joint.isMimic();
+    if (is_mimic) ImGui::BeginDisabled();
+    if (full_width) ImGui::SetNextItemWidth(-1.0F);
+    if (ImGui::SliderFloat(label, &joint->q, min_val, max_val, jointValueFormat(joint->joint))) {
+        robot->forwardKinematics();
+    }
+    if (is_mimic) ImGui::EndDisabled();
 }
 
 template <typename T, typename Snapshot, typename DrawFn>
@@ -169,18 +193,12 @@ void App::drawRobotTree() {
                 }
 
                 if (ImGui::IsItemClicked() and selected_node_ != link) {
-                    selected_node_ = link;
-                    selected_link_origin_ = nullptr;
-                    selected_optional_origin_resolver_ = nullptr;
-                    rename_error_.clear();
+                    selectNode(link);
                 }
 
                 if (ImGui::BeginPopupContextItem()) {
                     if (selected_node_ != link) {
-                        selected_node_ = link;
-                        selected_link_origin_ = nullptr;
-                        selected_optional_origin_resolver_ = nullptr;
-                        rename_error_.clear();
+                        selectNode(link);
                     }
                     if (ImGui::MenuItem("Create Joint")) {
                         command_buffer_.add(
@@ -188,8 +206,7 @@ void App::drawRobotTree() {
                     }
                     if (!link->parent.expired()) {
                         if (ImGui::MenuItem("Duplicate")) {
-                            command_buffer_.add(
-                                std::make_shared<CloneSubtreeCommand>(link, robot_, shader_));
+                            duplicateSubtree(link);
                         }
                         if (ImGui::MenuItem("Mirror Subtree...")) {
                             openMirrorModal(link);
@@ -249,21 +266,16 @@ void App::drawRobotTree() {
                         }
 
                         if (ImGui::IsItemClicked()) {
-                            selected_node_ = joint;
-                            selected_link_origin_ = nullptr;
-                            selected_optional_origin_resolver_ = nullptr;
-                            rename_error_.clear();
+                            selectNode(joint);
                         }
 
                         if (ImGui::BeginPopupContextItem()) {
-                            selected_node_ = joint;
-                            selected_link_origin_ = nullptr;
-                            selected_optional_origin_resolver_ = nullptr;
-                            rename_error_.clear();
+                            if (selected_node_ != joint) {
+                                selectNode(joint);
+                            }
                             if (joint->child && !joint->child->parent.expired()) {
                                 if (ImGui::MenuItem("Duplicate")) {
-                                    command_buffer_.add(std::make_shared<CloneSubtreeCommand>(
-                                        joint->child, robot_, shader_));
+                                    duplicateSubtree(joint->child);
                                 }
                                 if (ImGui::MenuItem("Mirror Subtree...")) {
                                     openMirrorModal(joint->child);
@@ -571,8 +583,7 @@ void App::drawNodeProperties() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Duplicate link")) {
-                command_buffer_.add(
-                    std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
+                duplicateSubtree(link_node);
             }
         }
     } else if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
@@ -616,16 +627,8 @@ void App::drawNodeProperties() {
         }
 
         if (joint_node->joint.isArticulated()) {
-            const auto [min_val, max_val] =
-                jointSliderRange(joint_node->joint, kPrismaticDefaultRange);
-            bool is_mimic = joint_node->joint.mimic && !joint_node->joint.mimic->joint.empty();
-            if (is_mimic) ImGui::BeginDisabled();
-            // Preview-only pose slider (not serialized to URDF, so it does not mark dirty).
-            if (ImGui::SliderFloat("Position##joint_q", &joint_node->q, min_val, max_val, "%.3f")) {
-                robot_->forwardKinematics();
-            }
-            if (is_mimic) {
-                ImGui::EndDisabled();
+            drawJointPoseSlider(joint_node, robot_, "Position##joint_q", kPrismaticDefaultRange);
+            if (joint_node->joint.isMimic()) {
                 ImGui::TextDisabled("(driven by mimic '%s')",
                                     joint_node->joint.mimic->joint.c_str());
             }
@@ -1032,17 +1035,13 @@ void App::drawJointStatesPanel() {
             ImGui::TextDisabled("No articulated joints in robot.");
         } else {
             if (ImGui::Button("Reset All")) {
-                for (const auto& j : joints) {
-                    j->q = 0.0F;
-                }
-                robot_->forwardKinematics();
+                resetAllJoints();
             }
             ImGui::SameLine();
             if (ImGui::Button("Randomize")) {
                 static std::mt19937 rng{std::random_device{}()};
                 for (const auto& j : joints) {
-                    const bool is_mimic = j->joint.mimic && !j->joint.mimic->joint.empty();
-                    if (is_mimic) continue;
+                    if (j->joint.isMimic()) continue;
                     const auto [min_val, max_val] =
                         jointSliderRange(j->joint, kPrismaticDefaultRange);
                     std::uniform_real_distribution<float> dist(min_val, max_val);
@@ -1054,41 +1053,28 @@ void App::drawJointStatesPanel() {
             ImGui::Separator();
 
             if (ImGui::BeginChild("##JointStatesList", ImVec2(0, 0))) {
-                bool changed = false;
                 for (const auto& j : joints) {
                     ImGui::PushID(j.get());
-                    const auto [min_val, max_val] =
-                        jointSliderRange(j->joint, kPrismaticDefaultRange);
-                    const bool is_mimic = j->joint.mimic && !j->joint.mimic->joint.empty();
                     const bool is_selected = (selected_node_ == j);
+                    const char* display_name =
+                        j->joint.name.empty() ? "(unnamed)" : j->joint.name.c_str();
 
-                    if (ImGui::Selectable(j->joint.name.c_str(), is_selected)) {
-                        selected_node_ = j;
-                        selected_link_origin_ = nullptr;
-                        selected_optional_origin_resolver_ = nullptr;
-                        pending_tab_ = -1;
-                        rename_error_.clear();
+                    // Separate fixed ID from TextUnformatted so '##' in joint names never
+                    // truncates or collides with "##q".
+                    if (ImGui::Selectable("##select", is_selected,
+                                          ImGuiSelectableFlags_AllowOverlap)) {
+                        selectNode(j);
                     }
-                    if (is_mimic) {
+                    ImGui::SameLine(0.0F, 0.0F);
+                    ImGui::TextUnformatted(display_name);
+
+                    if (j->joint.isMimic()) {
                         ImGui::TextDisabled("  mimic: %s", j->joint.mimic->joint.c_str());
-                        ImGui::BeginDisabled();
                     }
 
-                    const char* fmt =
-                        (j->joint.type == urdf::Joint::kPrismatic) ? "%.3f m" : "%.3f rad";
-                    ImGui::SetNextItemWidth(-1.0F);
-                    if (ImGui::SliderFloat("##q", &j->q, min_val, max_val, fmt)) {
-                        changed = true;
-                    }
-
-                    if (is_mimic) {
-                        ImGui::EndDisabled();
-                    }
+                    drawJointPoseSlider(j, robot_, "##q", kPrismaticDefaultRange, true);
                     ImGui::Spacing();
                     ImGui::PopID();
-                }
-                if (changed) {
-                    robot_->forwardKinematics();
                 }
             }
             ImGui::EndChild();
