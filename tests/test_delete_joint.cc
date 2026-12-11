@@ -26,9 +26,9 @@ static auto makeTestRobot() {
 TEST_CASE("DeleteJointCommand removes joint and subtree") {
     auto [robot, root, joint1, child1, joint2, grandchild] = makeTestRobot();
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    DeleteJointCommand cmd(joint1, robot, selected, origin_ptr);
+    DeleteJointCommand cmd(joint1, robot, selected, origin_ref);
     cmd.execute();
 
     CHECK(root->children.empty());
@@ -38,9 +38,9 @@ TEST_CASE("DeleteJointCommand removes joint and subtree") {
 TEST_CASE("DeleteJointCommand undo restores subtree") {
     auto [robot, root, joint1, child1, joint2, grandchild] = makeTestRobot();
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    DeleteJointCommand cmd(joint1, robot, selected, origin_ptr);
+    DeleteJointCommand cmd(joint1, robot, selected, origin_ref);
     cmd.execute();
 
     CHECK(root->children.empty());
@@ -84,10 +84,10 @@ TEST_CASE("DeleteJointCommand preserves sibling order") {
 
     auto robot = std::make_shared<urdf::Robot>(root);
     urdf::TreeNodePtr selected = joint_b;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
     // Delete the middle joint
-    DeleteJointCommand cmd(joint_b, robot, selected, origin_ptr);
+    DeleteJointCommand cmd(joint_b, robot, selected, origin_ref);
     cmd.execute();
 
     REQUIRE(root->children.size() == 2);
@@ -103,26 +103,24 @@ TEST_CASE("DeleteJointCommand preserves sibling order") {
     CHECK(root->children[2] == joint_c);
 }
 
-TEST_CASE("DeleteJointCommand clears origin pointer") {
+TEST_CASE("DeleteJointCommand clears origin reference") {
     auto [robot, root, joint1, child1, joint2, grandchild] = makeTestRobot();
     urdf::TreeNodePtr selected = joint1;
 
-    // Simulate an origin pointer pointing into the subtree
-    urdf::Origin dummy_origin;
-    urdf::OriginRawPtr origin_ptr = &dummy_origin;
+    urdf::OriginRef origin_ref{urdf::OriginRef::Kind::kVisual, 0};
 
-    DeleteJointCommand cmd(joint1, robot, selected, origin_ptr);
+    DeleteJointCommand cmd(joint1, robot, selected, origin_ref);
     cmd.execute();
 
-    CHECK(origin_ptr == nullptr);
+    CHECK_FALSE(origin_ref.isValid());
 }
 
 TEST_CASE("DeleteJointCommand execute-undo-execute round-trip") {
     auto [robot, root, joint1, child1, joint2, grandchild] = makeTestRobot();
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    DeleteJointCommand cmd(joint1, robot, selected, origin_ptr);
+    DeleteJointCommand cmd(joint1, robot, selected, origin_ref);
 
     cmd.execute();
     CHECK(root->children.empty());

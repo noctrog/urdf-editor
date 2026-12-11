@@ -63,8 +63,6 @@ struct Origin {
     Vector3 rpy;
 };
 
-using OriginRawPtr = Origin*;
-
 // Defines the common interface for renderable URDF geometry primitives.
 struct GeometryType {
     virtual ~GeometryType() = default;
@@ -279,6 +277,26 @@ using LinkNodePtr = std::shared_ptr<LinkNode>;
 using JointNodePtr = std::shared_ptr<JointNode>;
 using LinkNodeWeakPtr = std::weak_ptr<LinkNode>;
 using JointNodeWeakPtr = std::weak_ptr<JointNode>;
+
+// Container-safe reference to a link's inertial, visual, or collision origin.
+// Avoids raw Origin* pointers that can dangle when std::vector<Visual/Collision> reallocates.
+struct OriginRef {
+    enum class Kind { kNone, kInertial, kVisual, kCollision };
+
+    Kind kind = Kind::kNone;
+    size_t index = 0;
+
+    bool isValid() const { return kind != Kind::kNone; }
+    void clear() {
+        kind = Kind::kNone;
+        index = 0;
+    }
+
+    // Resolves the underlying Origin* if it currently exists on link, else nullptr.
+    Origin* resolve(const LinkNodePtr& link) const;
+    // Resolves the std::optional<Origin>* for kVisual/kCollision when in bounds, else nullptr.
+    std::optional<Origin>* resolveOptional(const LinkNodePtr& link) const;
+};
 
 // Identifies the visual or collision element hit by a scene ray.
 struct HitResult {

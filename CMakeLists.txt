@@ -57,6 +57,18 @@ FetchContent_Declare(
 set(LOGURU_WITH_STREAMS TRUE)
 FetchContent_MakeAvailable(raylib imgui pugixml loguru nfd fmt assimp)
 
+# Mark third-party dependency headers as SYSTEM so -Wextra/-Wshadow stay strict on first-party code.
+foreach(dep_target IN ITEMS raylib pugixml loguru fmt assimp nfd)
+    if(TARGET ${dep_target})
+        get_target_property(dep_inc ${dep_target} INTERFACE_INCLUDE_DIRECTORIES)
+        if(dep_inc)
+            set_target_properties(${dep_target} PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${dep_inc}"
+            )
+        endif()
+    endif()
+endforeach()
+
 add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -92,35 +104,58 @@ configure_file(
     @ONLY
 )
 
-set(SRC_FILES
+set(FIRST_PARTY_WARNING_FLAGS)
+if(MSVC)
+    set(FIRST_PARTY_WARNING_FLAGS /W4)
+else()
+    set(FIRST_PARTY_WARNING_FLAGS -Wall -Wextra -Wshadow -Wfloat-conversion -pedantic)
+endif()
+
+# Vendored third-party wrappers (compiled separately from first-party warning flags).
+add_library(raygizmo STATIC third_party/src/raygizmo.cc)
+target_include_directories(raygizmo SYSTEM PUBLIC third_party/include)
+target_link_libraries(raygizmo PUBLIC raylib)
+
+add_library(rlimgui STATIC third_party/src/rlImGui.cc)
+target_include_directories(rlimgui SYSTEM PUBLIC third_party/include)
+target_link_libraries(rlimgui PUBLIC raylib imgui)
+
+# Core URDF data model, I/O, mesh import, validation, and undo/redo commands.
+add_library(urdf_core STATIC
+    src/command.cc
+    src/import_mesh.cc
+    src/robot.cc
+    src/robot_ops.cc
+    src/robot_validation.cc
+    src/urdf_export.cc
+    src/urdf_parse.cc
+)
+target_include_directories(urdf_core
+    PUBLIC include
+)
+target_include_directories(urdf_core SYSTEM PRIVATE
+    ${raylib_SOURCE_DIR}/src/external
+)
+target_link_libraries(urdf_core PUBLIC raylib raygizmo pugixml loguru fmt assimp)
+target_compile_options(urdf_core PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
+
+set(APP_SRC_FILES
     src/app.cc
     src/app_inspector.cc
     src/app_materials.cc
     src/app_viewport.cc
-    src/command.cc
-    src/import_mesh.cc
     src/main.cc
-    src/raygizmo.cc
-    src/rlImGui.cc
-    src/robot.cc
-    src/robot_validation.cc
-    src/urdf_io.cc
 )
-add_executable(${PROJECT_NAME} ${SRC_FILES})
+add_executable(${PROJECT_NAME} ${APP_SRC_FILES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE
-    include
-    ${raylib_SOURCE_DIR}/src/external
     ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
-
-target_link_libraries(${PROJECT_NAME} PRIVATE raylib imgui pugixml loguru nfd fmt assimp)
-
-if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4)
-else()
-    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wfloat-conversion -pedantic)
-endif()
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE
+    ${raylib_SOURCE_DIR}/src/external
+)
+target_link_libraries(${PROJECT_NAME} PRIVATE urdf_core rlimgui imgui nfd)
+target_compile_options(${PROJECT_NAME} PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
 
 # Tests
 option(BUILD_TESTING "Build unit tests" ON)
@@ -148,22 +183,11 @@ if(BUILD_TESTING)
         tests/test_import_mesh.cc
         tests/test_editor_utils.cc
         tests/test_mirror_subtree.cc
-        src/robot.cc
-        src/robot_validation.cc
-        src/urdf_io.cc
-        src/import_mesh.cc
-        src/command.cc
-        src/raygizmo.cc
     )
-    target_include_directories(unit_tests PRIVATE include ${raylib_SOURCE_DIR}/src/external)
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    target_link_libraries(unit_tests PRIVATE doctest::doctest raylib pugixml loguru fmt assimp)
-    if(MSVC)
-        target_compile_options(unit_tests PRIVATE /W4)
-    else()
-        target_compile_options(unit_tests PRIVATE -Wall -Wfloat-conversion -pedantic)
-    endif()
+    target_link_libraries(unit_tests PRIVATE urdf_core doctest::doctest)
+    target_compile_options(unit_tests PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
     add_test(NAME unit_tests COMMAND unit_tests)
 endif()

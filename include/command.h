@@ -186,7 +186,7 @@ class CreateJointCommand : public Command {
 class DeleteJointCommand : public Command {
    public:
     DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
-                       urdf::TreeNodePtr& selected_node, urdf::OriginRawPtr& selected_origin);
+                       urdf::TreeNodePtr& selected_node, urdf::OriginRef& selected_origin);
     ~DeleteJointCommand() override;
     void execute() override;
     void undo() override;
@@ -196,7 +196,7 @@ class DeleteJointCommand : public Command {
     urdf::LinkNodePtr parent_;
     urdf::RobotPtr& robot_;
     urdf::TreeNodePtr& selected_node_;
-    urdf::OriginRawPtr& selected_origin_;
+    urdf::OriginRef& selected_origin_;
     // Index used to restore the joint to its original sibling order on undo.
     int position_;
     bool deleted_ = false;
@@ -223,8 +223,8 @@ class ChangeGeometryCommand : public Command {
 // Appends a visual element to a link and creates its render model.
 class CreateVisualCommand : public Command {
    public:
-    CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot, const Shader& shader_,
-                        urdf::OriginRawPtr& selected_origin);
+    CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot, const Shader& shader,
+                        urdf::OriginRef& selected_origin);
     void execute() override;
     void undo() override;
 
@@ -232,14 +232,14 @@ class CreateVisualCommand : public Command {
     urdf::LinkNodePtr link_;
     const urdf::RobotPtr robot_;
     const Shader shader_;
-    urdf::OriginRawPtr& selected_origin_;
+    urdf::OriginRef& selected_origin_;
 };
 
 // Removes a visual element while retaining its data for undo.
 class DeleteVisualCommand : public Command {
    public:
     DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot,
-                        urdf::OriginRawPtr& selected_origin);
+                        urdf::OriginRef& selected_origin);
     void execute() override;
     void undo() override;
 
@@ -249,25 +249,25 @@ class DeleteVisualCommand : public Command {
     Shader shader_{};
     urdf::Visual old_visual_;
     const urdf::RobotPtr robot_;
-    urdf::OriginRawPtr& selected_origin_;
+    urdf::OriginRef& selected_origin_;
 };
 
 // Appends a collision element to a link.
 class AddCollisionCommand : public Command {
    public:
-    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRawPtr& selected_origin);
+    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
-    urdf::OriginRawPtr& selected_origin_;
+    urdf::OriginRef& selected_origin_;
 };
 
 // Removes a collision element while retaining its data for undo.
 class DeleteCollisionCommand : public Command {
    public:
-    DeleteCollisionCommand(urdf::LinkNodePtr& link, int i, urdf::OriginRawPtr& selected_origin);
+    DeleteCollisionCommand(urdf::LinkNodePtr& link, int i, urdf::OriginRef& selected_origin);
     void execute() override;
     void undo() override;
 
@@ -275,7 +275,7 @@ class DeleteCollisionCommand : public Command {
     urdf::LinkNodePtr link_;
     int i_;
     urdf::Collision old_collision_;
-    urdf::OriginRawPtr& selected_origin_;
+    urdf::OriginRef& selected_origin_;
 };
 
 // Adds a global material definition to the active robot.

@@ -281,8 +281,8 @@ void App::focusSelected() {
     if (!selected_node_) return;
     Vector3 target = Vector3Zero();
     if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-        if (selected_link_origin_) {
-            Matrix w_t_o = MatrixMultiply(selected_link_origin_->toMatrix(), link->w_T_l);
+        if (const urdf::Origin* link_origin = selected_origin_ref_.resolve(link)) {
+            Matrix w_t_o = MatrixMultiply(link_origin->toMatrix(), link->w_T_l);
             target = urdf::PosFromMatrix(w_t_o);
         } else {
             target = urdf::PosFromMatrix(link->w_T_l);
@@ -625,8 +625,9 @@ void App::drawScene(Rectangle viewport) {
     const auto selected_link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
     const auto selected_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_);
     std::optional<urdf::Origin>* link_opt_origin =
-        (selected_link && selected_optional_origin_resolver_) ? selected_optional_origin_resolver_()
-                                                              : nullptr;
+        selected_link ? selected_origin_ref_.resolveOptional(selected_link) : nullptr;
+    urdf::Origin* link_origin =
+        selected_link ? selected_origin_ref_.resolve(selected_link) : nullptr;
 
     // Resolve the single active gizmo target (either a link origin or a joint origin).
     struct GizmoTarget {
@@ -640,19 +641,18 @@ void App::drawScene(Rectangle viewport) {
         }
     };
     GizmoTarget gizmo_target;
-    if (selected_link && (selected_link_origin_ != nullptr || link_opt_origin != nullptr)) {
+    if (selected_link && (link_origin != nullptr || link_opt_origin != nullptr)) {
         gizmo_target.valid = true;
         gizmo_target.parent_world = selected_link->w_T_l;
         gizmo_target.had_origin =
-            link_opt_origin ? link_opt_origin->has_value() : (selected_link_origin_ != nullptr);
+            link_opt_origin ? link_opt_origin->has_value() : (link_origin != nullptr);
         gizmo_target.current_origin =
-            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *selected_link_origin_;
-        gizmo_target.write_origin = [this, link_opt_origin](const urdf::Origin& updated) {
+            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *link_origin;
+        gizmo_target.write_origin = [link_opt_origin, link_origin](const urdf::Origin& updated) {
             if (link_opt_origin) {
                 *link_opt_origin = updated;
-                selected_link_origin_ = &**link_opt_origin;
-            } else if (selected_link_origin_) {
-                *selected_link_origin_ = updated;
+            } else if (link_origin) {
+                *link_origin = updated;
             }
         };
     } else if (selected_joint) {
@@ -719,16 +719,17 @@ void App::drawScene(Rectangle viewport) {
     if (!was_active && is_active && gizmo_target.valid) {
         // Drag just started — snapshot the pre-update origin and a container-safe resolver.
         if (selected_link) {
+            const urdf::OriginRef ref = selected_origin_ref_;
             if (link_opt_origin) {
-                gizmo_drag_link_ = selected_link;
-                gizmo_drag_opt_resolver_ = selected_optional_origin_resolver_;
+                gizmo_drag_opt_resolver_ = [selected_link, ref]() -> std::optional<urdf::Origin>* {
+                    return ref.resolveOptional(selected_link);
+                };
                 gizmo_drag_resolver_ = nullptr;
                 snapshot_gizmo_opt_origin_ = gizmo_target.had_origin
                                                  ? std::optional<urdf::Origin>(pre_gizmo_origin)
                                                  : std::nullopt;
                 gizmo_drag_active_ = true;
-            } else if (selected_link_origin_) {
-                gizmo_drag_link_ = selected_link;
+            } else if (link_origin) {
                 gizmo_drag_resolver_ = originResolverForSelection();
                 gizmo_drag_opt_resolver_ = nullptr;
                 snapshot_gizmo_origin_ = pre_gizmo_origin;
@@ -736,7 +737,6 @@ void App::drawScene(Rectangle viewport) {
             }
         } else if (selected_joint) {
             auto joint = selected_joint;
-            gizmo_drag_link_.reset();
             gizmo_drag_opt_resolver_ = [joint]() -> std::optional<urdf::Origin>* {
                 return &joint->joint.origin;
             };
@@ -755,20 +755,9 @@ void App::drawScene(Rectangle viewport) {
         };
         if (gizmo_drag_opt_resolver_) {
             if (auto* cur_opt = gizmo_drag_opt_resolver_(); cur_opt && cur_opt->has_value()) {
-                auto opt_resolver = gizmo_drag_opt_resolver_;
-                auto edited_link = gizmo_drag_link_;
-                auto post = [this, opt_resolver, edited_link]() {
-                    if (auto* cur = opt_resolver ? opt_resolver() : nullptr) {
-                        if (edited_link && selected_node_ == edited_link &&
-                            selected_optional_origin_resolver_) {
-                            selected_link_origin_ = cur->has_value() ? &**cur : nullptr;
-                        }
-                    }
-                    if (robot_) robot_->forwardKinematics();
-                };
                 command_buffer_.add(
                     std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
-                        opt_resolver, snapshot_gizmo_opt_origin_, *cur_opt, post));
+                        gizmo_drag_opt_resolver_, snapshot_gizmo_opt_origin_, *cur_opt, fk));
             }
         } else if (gizmo_drag_resolver_ && snapshot_gizmo_origin_) {
             if (auto* cur = gizmo_drag_resolver_()) {
@@ -776,7 +765,6 @@ void App::drawScene(Rectangle viewport) {
                     gizmo_drag_resolver_, *snapshot_gizmo_origin_, *cur, fk));
             }
         }
-        gizmo_drag_link_.reset();
         gizmo_drag_resolver_ = nullptr;
         gizmo_drag_opt_resolver_ = nullptr;
         snapshot_gizmo_origin_.reset();

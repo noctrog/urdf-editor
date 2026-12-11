@@ -413,33 +413,35 @@ TEST_CASE("UpdatePropertyCommand with resolver survives vector reallocation and 
     }
 }
 
-TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_link_origin_") {
+TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_origin_ref_") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     attachMockVisual(root, "v0");
     attachMockCollision(root);
     auto robot = std::make_shared<urdf::Robot>(root);
 
-    urdf::OriginRawPtr selected_origin = &*root->link.visual[0].origin;
+    urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kVisual, 0};
+    CHECK(selected_origin.resolve(root) == &*root->link.visual[0].origin);
+    CHECK(selected_origin.resolveOptional(root) == &root->link.visual[0].origin);
     DeleteVisualCommand del_vis(root, 0, robot, selected_origin);
     del_vis.execute();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.empty());
 
-    selected_origin = &*root->link.collision[0].origin;
+    selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
     del_vis.undo();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.size() == 1);
 
-    selected_origin = &*root->link.collision[0].origin;
+    selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
+    CHECK(selected_origin.resolve(root) == &*root->link.collision[0].origin);
     DeleteCollisionCommand del_col(root, 0, selected_origin);
     del_col.execute();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.empty());
 
-    urdf::Origin dummy;
-    selected_origin = &dummy;
+    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     del_col.undo();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.size() == 1);
 }
 
@@ -559,7 +561,7 @@ TEST_CASE("CreateJointCommand and CloneSubtreeCommand undo guards handle invalid
     REQUIRE(root->children.size() == 3);
 }
 
-TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_link_origin_") {
+TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_origin_ref_") {
     // Note: CreateVisualCommand::execute() and AddCollisionCommand::execute() invoke
     // Box::generateGeometry() -> GenMeshCube() -> UploadMesh() -> glGenBuffers(), which requires an
     // active OpenGL context; test undo() with CPU-only mock models and null/empty guards.
@@ -569,28 +571,27 @@ TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_link_
     auto robot = std::make_shared<urdf::Robot>(root);
     Shader shader{};
 
-    urdf::OriginRawPtr selected_origin = &*root->link.visual[0].origin;
+    urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kVisual, 0};
     CreateVisualCommand vis_cmd(root, robot, shader, selected_origin);
     vis_cmd.undo();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.empty());
     CHECK(root->visual_models.empty());
 
     // Repeated undo on empty visual vector must be a safe no-op.
-    urdf::Origin dummy;
-    selected_origin = &dummy;
+    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     vis_cmd.undo();
     CHECK(root->link.visual.empty());
 
-    selected_origin = &*root->link.collision[0].origin;
+    selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
     AddCollisionCommand col_cmd(root, selected_origin);
     col_cmd.undo();
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.empty());
     CHECK(root->collision_models.empty());
 
     // Repeated undo on empty collision vector must be a safe no-op.
-    selected_origin = &dummy;
+    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     col_cmd.undo();
     CHECK(root->link.collision.empty());
 
@@ -637,8 +638,8 @@ TEST_CASE("CreateJointCommand preserves node identity on redo, deduplicates name
 
     // Deleting the first joint and adding another must not collide with remaining "new_joint_1".
     urdf::TreeNodePtr sel = root->children[0];
-    urdf::OriginRawPtr origin_ptr = nullptr;
-    cb.add(std::make_shared<DeleteJointCommand>(root->children[0], robot, sel, origin_ptr));
+    urdf::OriginRef origin_ref;
+    cb.add(std::make_shared<DeleteJointCommand>(root->children[0], robot, sel, origin_ref));
     cb.add(std::make_shared<CreateJointCommand>("new_joint", root, robot));
     cb.execute();
 
@@ -659,11 +660,11 @@ TEST_CASE("DeleteCollisionCommand undo updates restored collision transform via 
     root->collision_models.push_back(Model{});
     urdf::Robot::forwardKinematics(root);
 
-    urdf::OriginRawPtr selected_origin = &*root->link.collision[0].origin;
+    urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kCollision, 0};
     DeleteCollisionCommand cmd(root, 0, selected_origin);
     cmd.execute();
     CHECK(root->link.collision.empty());
-    CHECK(selected_origin == nullptr);
+    CHECK_FALSE(selected_origin.isValid());
 
     cmd.undo();
     REQUIRE(root->collision_models.size() == 1);
@@ -816,7 +817,7 @@ TEST_CASE("AddMaterialCommand, DeleteMaterialCommand, and RenameLinkCommand exec
 TEST_CASE("Optional property create/delete and rebuildPrimitiveModel execute and undo cleanly") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     auto robot = std::make_shared<urdf::Robot>(root);
-    urdf::OriginRawPtr selected_origin = nullptr;
+    urdf::Origin* selected_origin = nullptr;
 
     std::optional<std::string> opt_name;
     UpdatePropertyCommand<std::optional<std::string>> name_cmd(opt_name, std::nullopt,

@@ -112,9 +112,9 @@ TEST_CASE("DeleteJointCommand executed and destroyed unloads subtree models and 
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ptr);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
     joint1.reset();
     child1.reset();
     joint2.reset();
@@ -144,9 +144,9 @@ TEST_CASE("DeleteJointCommand executed, undone, and destroyed keeps subtree mode
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ptr);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
     cmd->execute();
     cmd->undo();
     cmd.reset();
@@ -181,9 +181,9 @@ TEST_CASE("DeleteJointCommand executed, undone, redone, and destroyed unloads su
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
     urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRawPtr origin_ptr = nullptr;
+    urdf::OriginRef origin_ref;
 
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ptr);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
     cmd->execute();
     cmd->undo();
     cmd->execute();

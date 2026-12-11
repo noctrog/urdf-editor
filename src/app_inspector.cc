@@ -258,8 +258,8 @@ void App::drawRobotTree() {
                             ImGui::SetNextItemOpen(true);
                         }
 
-                        bool open = ImGui::TreeNodeEx(joint.get(), joint_flags, "%s",
-                                                      joint->joint.name.c_str());
+                        bool joint_open = ImGui::TreeNodeEx(joint.get(), joint_flags, "%s",
+                                                            joint->joint.name.c_str());
 
                         if (ImGui::IsItemHovered()) {
                             hovered_node_ = nullptr;
@@ -299,7 +299,7 @@ void App::drawRobotTree() {
                         ImGui::TableNextColumn();
                         ImGui::Text("Joint");
 
-                        if (open) {
+                        if (joint_open) {
                             recursion(joint->child);
                             ImGui::TreePop();
                         }
@@ -369,10 +369,8 @@ void App::drawSideMenu() {
 }
 
 void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
-    selected_optional_origin_resolver_ = nullptr;
+    selected_origin_ref_ = {urdf::OriginRef::Kind::kInertial, 0};
     if (auto& inertial = link_node->link.inertial) {
-        selected_link_origin_ = &inertial->origin;
-
         inputFloatUndoable("Mass", inertial->mass);
 
         bool has_collision = !link_node->link.collision.empty();
@@ -415,27 +413,18 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
             auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
                 return &link_node->link.inertial;
             };
-            auto post = [this, link_node]() {
-                selected_link_origin_ =
-                    link_node->link.inertial ? &link_node->link.inertial->origin : nullptr;
-            };
             command_buffer_.add(
                 std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
-                    resolver, old_inertial, std::nullopt, post));
+                    resolver, old_inertial, std::nullopt));
         }
     } else {
-        selected_link_origin_ = nullptr;
         if (ImGui::Button("Create inertial component")) {
             auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
                 return &link_node->link.inertial;
             };
-            auto post = [this, link_node]() {
-                selected_link_origin_ =
-                    link_node->link.inertial ? &link_node->link.inertial->origin : nullptr;
-            };
             command_buffer_.add(
                 std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
-                    resolver, std::nullopt, urdf::Inertial(), post));
+                    resolver, std::nullopt, urdf::Inertial()));
         }
     }
 }
@@ -443,8 +432,7 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
 void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
     urdf::Collision& col = link_node->link.collision[i];
     const size_t idx = static_cast<size_t>(i);
-
-    selected_link_origin_ = col.origin.has_value() ? &col.origin.value() : nullptr;
+    selected_origin_ref_ = {urdf::OriginRef::Kind::kCollision, idx};
 
     auto name_resolver = [link_node, idx]() -> std::optional<std::string>* {
         return idx < link_node->link.collision.size() ? &link_node->link.collision[idx].name
@@ -454,7 +442,6 @@ void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
         return idx < link_node->link.collision.size() ? &link_node->link.collision[idx].origin
                                                       : nullptr;
     };
-    selected_optional_origin_resolver_ = origin_resolver;
 
     menuName(col.name, name_resolver);
     menuOrigin(col.origin, origin_resolver);
@@ -509,11 +496,11 @@ void App::drawNodeProperties() {
             if (ImGui::BeginPopup("AddVisColPopup")) {
                 if (ImGui::MenuItem("Add Visual")) {
                     command_buffer_.add(std::make_shared<CreateVisualCommand>(
-                        link_node, robot_, shader_, selected_link_origin_));
+                        link_node, robot_, shader_, selected_origin_ref_));
                 }
                 if (ImGui::MenuItem("Add Collision")) {
                     command_buffer_.add(
-                        std::make_shared<AddCollisionCommand>(link_node, selected_link_origin_));
+                        std::make_shared<AddCollisionCommand>(link_node, selected_origin_ref_));
                 }
                 ImGui::EndPopup();
             }
@@ -528,7 +515,7 @@ void App::drawNodeProperties() {
                 if (ImGui::BeginTabItem(name_buffer, &open, vis_flags)) {
                     urdf::Visual& vis = link_node->link.visual[i];
                     const size_t idx = static_cast<size_t>(i);
-                    selected_link_origin_ = vis.origin.has_value() ? &*vis.origin : nullptr;
+                    selected_origin_ref_ = {urdf::OriginRef::Kind::kVisual, idx};
                     auto name_resolver = [link_node, idx]() -> std::optional<std::string>* {
                         return idx < link_node->link.visual.size()
                                    ? &link_node->link.visual[idx].name
@@ -539,7 +526,6 @@ void App::drawNodeProperties() {
                                    ? &link_node->link.visual[idx].origin
                                    : nullptr;
                     };
-                    selected_optional_origin_resolver_ = origin_resolver;
                     menuName(vis.name, name_resolver);
                     menuOrigin(vis.origin, origin_resolver);
                     menuGeometry(ModelTarget{link_node, true, idx});
@@ -549,7 +535,7 @@ void App::drawNodeProperties() {
 
                 if (not open) {
                     command_buffer_.add(std::make_shared<DeleteVisualCommand>(
-                        link_node, i, robot_, selected_link_origin_));
+                        link_node, i, robot_, selected_origin_ref_));
                 }
             }
 
@@ -567,7 +553,7 @@ void App::drawNodeProperties() {
 
                 if (not open) {
                     command_buffer_.add(std::make_shared<DeleteCollisionCommand>(
-                        link_node, i, selected_link_origin_));
+                        link_node, i, selected_origin_ref_));
                 }
             }
 
@@ -711,10 +697,6 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
         originField("Position", origin.xyz);
         originField("Orientation", origin.rpy);
 
-        if (ImGui::IsItemClicked() && std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-            selected_link_origin_ = &origin;
-        }
-
         ImGui::TreePop();
     }
 }
@@ -742,9 +724,7 @@ void App::menuName(std::optional<std::string>& name,
 
 void App::menuOrigin(std::optional<urdf::Origin>& origin,
                      std::function<std::optional<urdf::Origin>*()> resolver) {
-    auto origin_post = [this, resolver]() {
-        auto* opt = resolver ? resolver() : nullptr;
-        selected_link_origin_ = (opt && opt->has_value()) ? &(**opt) : nullptr;
+    auto origin_post = [this]() {
         if (robot_) robot_->forwardKinematics();
     };
     if (origin) {

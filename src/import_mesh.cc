@@ -9,7 +9,7 @@
 #include <loguru.hpp>
 
 ::Mesh GenMeshCenteredCylinder(float radius, float height, int slices) {
-    ::Mesh mesh = {0};
+    ::Mesh mesh{};
 
     if (slices >= 3) {
         // par_shapes creates a unit cylinder along Z; scale it to the requested
@@ -73,7 +73,7 @@
 }
 
 Mesh LoadMeshFromAssimp(const aiMesh* mesh) {
-    Mesh result = {0};
+    Mesh result{};
     if (!mesh || mesh->mNumVertices == 0) {
         return result;
     }

@@ -330,7 +330,7 @@ void CreateJointCommand::undo() {
 
 DeleteJointCommand::DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
                                        urdf::TreeNodePtr& selected_node,
-                                       urdf::OriginRawPtr& selected_origin)
+                                       urdf::OriginRef& selected_origin)
     : joint_(std::move(joint)),
       parent_(joint_ ? joint_->parent.lock() : nullptr),
       robot_(robot),
@@ -354,7 +354,7 @@ void DeleteJointCommand::execute() {
     deleted_ = true;
 
     selected_node_ = nullptr;
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 
     robot_->forwardKinematics();
 }
@@ -366,7 +366,7 @@ void DeleteJointCommand::undo() {
     deleted_ = false;
 
     selected_node_ = joint_;
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 
     robot_->forwardKinematics();
 }
@@ -406,7 +406,7 @@ void ChangeGeometryCommand::execute() { applyGeometry(new_geometry_); }
 void ChangeGeometryCommand::undo() { applyGeometry(old_geometry_); }
 
 CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot,
-                                         const Shader& shader, urdf::OriginRawPtr& selected_origin)
+                                         const Shader& shader, urdf::OriginRef& selected_origin)
     : link_(link), robot_(robot), shader_(shader), selected_origin_(selected_origin) {}
 
 void CreateVisualCommand::execute() {
@@ -418,7 +418,7 @@ void CreateVisualCommand::execute() {
         model.materials[0].shader = shader_;
     }
     link_->visual_models.push_back(model);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
     if (robot_) {
         robot_->updateMaterial(link_);
         robot_->forwardKinematics();
@@ -428,11 +428,11 @@ void CreateVisualCommand::execute() {
 void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
     link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 }
 
 DeleteVisualCommand::DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot,
-                                         urdf::OriginRawPtr& selected_origin)
+                                         urdf::OriginRef& selected_origin)
     : link_(link), i_(i), robot_(robot), selected_origin_(selected_origin) {}
 
 void DeleteVisualCommand::execute() {
@@ -446,7 +446,7 @@ void DeleteVisualCommand::execute() {
         shader_ = Shader{};
     }
     link_->deleteVisual(i_);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 }
 
 void DeleteVisualCommand::undo() {
@@ -457,39 +457,38 @@ void DeleteVisualCommand::undo() {
         model.materials[0].shader = shader_;
     }
     link_->visual_models.insert(link_->visual_models.begin() + i_, model);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
     if (robot_) {
         robot_->forwardKinematics();
         robot_->updateMaterial(link_);
     }
 }
 
-AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link,
-                                         urdf::OriginRawPtr& selected_origin)
+AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin)
     : link_(link), selected_origin_(selected_origin) {}
 
 void AddCollisionCommand::execute() {
     if (!link_) return;
     link_->addCollision();
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
     urdf::Robot::forwardKinematics(link_);
 }
 
 void AddCollisionCommand::undo() {
     if (!link_ || link_->link.collision.empty()) return;
     link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 }
 
 DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr& link, int i,
-                                               urdf::OriginRawPtr& selected_origin)
+                                               urdf::OriginRef& selected_origin)
     : link_(link), i_(i), selected_origin_(selected_origin) {}
 
 void DeleteCollisionCommand::execute() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.collision.size()) return;
     old_collision_ = link_->link.collision[i_];
     link_->deleteCollision(i_);
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
 }
 
 void DeleteCollisionCommand::undo() {
@@ -497,7 +496,7 @@ void DeleteCollisionCommand::undo() {
     link_->link.collision.insert(link_->link.collision.begin() + i_, old_collision_);
     link_->collision_models.insert(link_->collision_models.begin() + i_,
                                    generateModelSafely(old_collision_.geometry.type));
-    selected_origin_ = nullptr;
+    selected_origin_.clear();
     urdf::Robot::forwardKinematics(link_);
 }
 

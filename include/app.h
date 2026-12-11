@@ -198,8 +198,7 @@ class App {
 
     urdf::TreeNodePtr hovered_node_;
     urdf::TreeNodePtr selected_node_;
-    urdf::OriginRawPtr selected_link_origin_;
-    std::function<std::optional<urdf::Origin>*()> selected_optional_origin_resolver_;
+    urdf::OriginRef selected_origin_ref_;
 
     // Encodes a requested properties tab: -1 is none, 0..N-1 are visuals,
     // and subsequent values are collision indices offset by the visual count.
@@ -242,7 +241,6 @@ class App {
 
     // Captures the origin once per gizmo drag so the complete drag is undoable.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
-    urdf::LinkNodePtr gizmo_drag_link_;
     std::function<urdf::Origin*()> gizmo_drag_resolver_;
     std::function<std::optional<urdf::Origin>*()> gizmo_drag_opt_resolver_;
     std::optional<urdf::Origin> snapshot_gizmo_origin_;

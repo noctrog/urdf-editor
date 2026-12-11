@@ -24,22 +24,21 @@ jobs:
       - name: Verify first-party formatting
         run: |
           find include src tests -type f \( -name '*.h' -o -name '*.cc' \) \
-            ! -path 'include/imgui_impl_raylib.h' \
-            ! -path 'include/rlImGui.h' \
-            ! -path 'include/rlImGuiColors.h' \
-            ! -path 'include/rlights.h' \
-            ! -path 'src/rlImGui.cc' \
-            ! -path 'src/raygizmo.cc' \
             -print0 | xargs -0 clang-format --dry-run --Werror
 
   build-and-test:
-    name: Build and test
-    runs-on: ubuntu-24.04
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - name: Check out the repository
         uses: actions/checkout@v6
 
-      - name: Install build dependencies
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
@@ -54,11 +53,52 @@ jobs:
             libxinerama-dev \
             libxrandr-dev
 
-      - name: Configure
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 
+      - name: Configure (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --config Debug --parallel
 
       - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build -C Debug --output-on-failure
+
+  sanitizers:
+    name: ASAN + UBSAN (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgl1-mesa-dev \
+            libgtk-3-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxinerama-dev \
+            libxrandr-dev
+
+      - name: Configure with ASAN + UBSAN
+        run: >
+          cmake -S . -B build-asan -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build unit tests
+        run: cmake --build build-asan --target unit_tests --parallel
+
+      - name: Run unit tests under ASAN + UBSAN
+        run: ctest --test-dir build-asan --output-on-failure

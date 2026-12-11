@@ -45,10 +45,20 @@ inline bool hasUrdfExtension(const std::string& path) {
 // Returns the platform-appropriate file path for persisting the recent-files list.
 inline std::filesystem::path defaultRecentFilesPath() {
 #ifdef _WIN32
-    if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
+    auto getWinEnv = [](const char* name) -> std::string {
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+            std::string val(buf);
+            std::free(buf);
+            return val;
+        }
+        return {};
+    };
+    if (const std::string appdata = getWinEnv("APPDATA"); !appdata.empty()) {
         return std::filesystem::path(appdata) / "urdf-editor" / "recent.txt";
     }
-    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile) {
+    if (const std::string profile = getWinEnv("USERPROFILE"); !profile.empty()) {
         return std::filesystem::path(profile) / "AppData" / "Roaming" / "urdf-editor" /
                "recent.txt";
     }

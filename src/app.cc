@@ -79,7 +79,7 @@ static bool subtreeContainsNode(const urdf::JointNodePtr& root_joint,
     return false;
 }
 
-App::App(int argc, char* argv[]) : bShowGrid_(true), selected_link_origin_{nullptr} {
+App::App(int argc, char* argv[]) : bShowGrid_(true) {
     loguru::init(argc, argv);
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -220,29 +220,14 @@ void App::update() {
             } else if (hit->type == urdf::HitResult::kVisual) {
                 selectNode(hit->link);
                 pending_tab_ = hit->index;
-                auto link_node = hit->link;
-                const size_t idx = static_cast<size_t>(hit->index);
-                auto& origin = link_node->link.visual[idx].origin;
-                selected_link_origin_ = origin ? &*origin : nullptr;
-                selected_optional_origin_resolver_ = [link_node,
-                                                      idx]() -> std::optional<urdf::Origin>* {
-                    return idx < link_node->link.visual.size() ? &link_node->link.visual[idx].origin
-                                                               : nullptr;
-                };
+                selected_origin_ref_ = {urdf::OriginRef::Kind::kVisual,
+                                        static_cast<size_t>(hit->index)};
             } else {
                 selectNode(hit->link);
                 int num_visuals = static_cast<int>(hit->link->link.visual.size());
                 pending_tab_ = num_visuals + hit->index;
-                auto link_node = hit->link;
-                const size_t idx = static_cast<size_t>(hit->index);
-                auto& origin = link_node->link.collision[idx].origin;
-                selected_link_origin_ = origin ? &*origin : nullptr;
-                selected_optional_origin_resolver_ = [link_node,
-                                                      idx]() -> std::optional<urdf::Origin>* {
-                    return idx < link_node->link.collision.size()
-                               ? &link_node->link.collision[idx].origin
-                               : nullptr;
-                };
+                selected_origin_ref_ = {urdf::OriginRef::Kind::kCollision,
+                                        static_cast<size_t>(hit->index)};
             }
         }
     }
@@ -431,9 +416,7 @@ void App::guardUnsavedChanges(std::function<void()> action) {
 
 void App::selectNode(const urdf::TreeNodePtr& node) {
     selected_node_ = node;
-    selected_link_origin_ = nullptr;
-    selected_optional_origin_resolver_ = nullptr;
-    gizmo_drag_link_.reset();
+    selected_origin_ref_.clear();
     gizmo_drag_resolver_ = nullptr;
     gizmo_drag_opt_resolver_ = nullptr;
     snapshot_gizmo_origin_.reset();
@@ -472,33 +455,9 @@ void App::clearSelectionIfInSubtree(const urdf::JointNodePtr& detached_root) {
 
 std::function<urdf::Origin*()> App::originResolverForSelection() const {
     if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-        if (!selected_link_origin_) return nullptr;
-        if (link->link.inertial && &link->link.inertial->origin == selected_link_origin_) {
-            return [link]() -> urdf::Origin* {
-                return link->link.inertial ? &link->link.inertial->origin : nullptr;
-            };
-        }
-        for (size_t i = 0; i < link->link.visual.size(); ++i) {
-            if (link->link.visual[i].origin &&
-                &*link->link.visual[i].origin == selected_link_origin_) {
-                return [link, i]() -> urdf::Origin* {
-                    return (i < link->link.visual.size() && link->link.visual[i].origin)
-                               ? &*link->link.visual[i].origin
-                               : nullptr;
-                };
-            }
-        }
-        for (size_t i = 0; i < link->link.collision.size(); ++i) {
-            if (link->link.collision[i].origin &&
-                &*link->link.collision[i].origin == selected_link_origin_) {
-                return [link, i]() -> urdf::Origin* {
-                    return (i < link->link.collision.size() && link->link.collision[i].origin)
-                               ? &*link->link.collision[i].origin
-                               : nullptr;
-                };
-            }
-        }
-        return nullptr;
+        if (!selected_origin_ref_.isValid()) return nullptr;
+        const urdf::OriginRef ref = selected_origin_ref_;
+        return [link, ref]() -> urdf::Origin* { return ref.resolve(link); };
     }
     if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
         if (joint->joint.origin) {
@@ -707,11 +666,11 @@ void App::duplicateSubtree(const urdf::LinkNodePtr& link) {
 void App::deleteSelectedJoint() {
     if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
         command_buffer_.add(std::make_shared<DeleteJointCommand>(joint_node, robot_, selected_node_,
-                                                                 selected_link_origin_));
+                                                                 selected_origin_ref_));
     } else if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
         if (auto parent_joint = link_node->parent.lock()) {
             command_buffer_.add(std::make_shared<DeleteJointCommand>(
-                parent_joint, robot_, selected_node_, selected_link_origin_));
+                parent_joint, robot_, selected_node_, selected_origin_ref_));
         }
     }
 }
