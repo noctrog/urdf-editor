@@ -584,6 +584,21 @@ void App::handleShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_Home)) {
         resetCamera();
     }
+    if (ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
+        setCameraPreset(CameraPreset::kIsometric);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Keypad1)) {
+        setCameraPreset(io.KeyCtrl ? CameraPreset::kBack : CameraPreset::kFront);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Keypad3)) {
+        setCameraPreset(io.KeyCtrl ? CameraPreset::kLeft : CameraPreset::kRight);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Keypad7)) {
+        setCameraPreset(io.KeyCtrl ? CameraPreset::kBottom : CameraPreset::kTop);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Keypad5)) {
+        toggleCameraProjection();
+    }
 }
 
 void App::deleteSelectedJoint() {
@@ -668,11 +683,41 @@ void App::drawToolbar() {
             ImGui::MenuItem("Show Link Frames", nullptr, &bShowLinkFrames_);
             ImGui::MenuItem("Show Inertials / CoM", nullptr, &bShowInertials_);
             ImGui::Separator();
-            if (ImGui::MenuItem("Focus Selected", "F", false, selected_node_ != nullptr)) {
-                focusSelected();
-            }
-            if (ImGui::MenuItem("Reset Camera", "Home")) {
-                resetCamera();
+            if (ImGui::BeginMenu("Camera")) {
+                const bool is_ortho = (camera_.projection == CAMERA_ORTHOGRAPHIC);
+                if (ImGui::MenuItem("Orthographic", "Num 5", is_ortho)) {
+                    toggleCameraProjection();
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Isometric", "Num 0")) {
+                    setCameraPreset(CameraPreset::kIsometric);
+                }
+                if (ImGui::MenuItem("Front (+X)", "Num 1")) {
+                    setCameraPreset(CameraPreset::kFront);
+                }
+                if (ImGui::MenuItem("Back (-X)", "Ctrl+Num 1")) {
+                    setCameraPreset(CameraPreset::kBack);
+                }
+                if (ImGui::MenuItem("Right (-Y)", "Num 3")) {
+                    setCameraPreset(CameraPreset::kRight);
+                }
+                if (ImGui::MenuItem("Left (+Y)", "Ctrl+Num 3")) {
+                    setCameraPreset(CameraPreset::kLeft);
+                }
+                if (ImGui::MenuItem("Top (+Z)", "Num 7")) {
+                    setCameraPreset(CameraPreset::kTop);
+                }
+                if (ImGui::MenuItem("Bottom (-Z)", "Ctrl+Num 7")) {
+                    setCameraPreset(CameraPreset::kBottom);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Focus Selected", "F", false, selected_node_ != nullptr)) {
+                    focusSelected();
+                }
+                if (ImGui::MenuItem("Reset Camera", "Home")) {
+                    resetCamera();
+                }
+                ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Reset All Joints", nullptr, false, robot_ != nullptr)) {
                 robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0f; });

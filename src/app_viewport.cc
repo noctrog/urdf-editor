@@ -17,6 +17,9 @@ namespace {
 constexpr float kCameraRotSpeed = 0.003F;
 constexpr float kCameraMoveSpeed = 0.01F;
 constexpr float kCameraZoomSpeed = 1.0F;
+constexpr float kCameraPerspFov = 45.0F;
+constexpr float kMinOrthoSize = 0.1F;
+constexpr float kMaxOrthoSize = 100.0F;
 const Vector3 kDefaultCameraPosition = {0.0F, 1.5F, 2.5F};
 const Vector3 kDefaultCameraTarget = {0.0F, 0.0F, 0.0F};
 const Vector3 kDefaultCameraUp = {0.0F, 0.0F, 1.0F};
@@ -116,14 +119,16 @@ void App::updateCamera() {
     Camera3D* camera = &camera_;
     bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
     bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    const float pan_scale =
+        (camera->projection == CAMERA_ORTHOGRAPHIC) ? (camera->fovy * 0.25F) : 1.0F;
 
     // MMB controls (mouse users)
     if (is_mmb_down) {
         Vector2 mouse_delta = GetMouseDelta();
         if (mouse_delta.x != 0.0F || mouse_delta.y != 0.0F) {
             if (is_shift_down) {
-                cameraPan(camera, -kCameraMoveSpeed * mouse_delta.x,
-                          -kCameraMoveSpeed * mouse_delta.y);
+                cameraPan(camera, -kCameraMoveSpeed * pan_scale * mouse_delta.x,
+                          -kCameraMoveSpeed * pan_scale * mouse_delta.y);
             } else {
                 cameraOrbit(camera, -kCameraRotSpeed * mouse_delta.x,
                             -kCameraRotSpeed * mouse_delta.y);
@@ -136,9 +141,15 @@ void App::updateCamera() {
     if (wheel.x != 0.0F || wheel.y != 0.0F) {
         bool is_ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
         if (is_ctrl_down) {
-            CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
+            if (camera->projection == CAMERA_ORTHOGRAPHIC) {
+                const float zoom_factor = std::pow(1.06F, -wheel.y);
+                camera->fovy = std::clamp(camera->fovy * zoom_factor, kMinOrthoSize, kMaxOrthoSize);
+            } else {
+                CameraMoveToTarget(camera, -wheel.y * kCameraZoomSpeed);
+            }
         } else if (is_shift_down) {
-            cameraPan(camera, -wheel.x * kCameraMoveSpeed, wheel.y * kCameraMoveSpeed);
+            cameraPan(camera, -wheel.x * kCameraMoveSpeed * pan_scale,
+                      wheel.y * kCameraMoveSpeed * pan_scale);
         } else {
             cameraOrbit(camera, -wheel.x * kCameraRotSpeed, -wheel.y * kCameraRotSpeed);
         }
@@ -149,6 +160,64 @@ void App::resetCamera() {
     camera_.position = kDefaultCameraPosition;
     camera_.target = kDefaultCameraTarget;
     camera_.up = kDefaultCameraUp;
+    camera_.fovy = kCameraPerspFov;
+    camera_.projection = CAMERA_PERSPECTIVE;
+}
+
+void App::setCameraPreset(CameraPreset preset) {
+    float dist = Vector3Distance(camera_.position, camera_.target);
+    if (dist < 0.2F) {
+        dist = Vector3Distance(kDefaultCameraPosition, kDefaultCameraTarget);
+    }
+
+    // Slight horizontal offset for top/bottom avoids gimbal lock with Z-up while keeping +X right.
+    constexpr float kPoleEps = 0.001F;
+    Vector3 dir = {0.0F, 1.0F, 0.0F};
+    switch (preset) {
+        case CameraPreset::kIsometric:
+            dir = Vector3Normalize({1.0F, -1.0F, 1.0F});
+            break;
+        case CameraPreset::kFront:
+            dir = {1.0F, 0.0F, 0.0F};
+            break;
+        case CameraPreset::kBack:
+            dir = {-1.0F, 0.0F, 0.0F};
+            break;
+        case CameraPreset::kRight:
+            dir = {0.0F, -1.0F, 0.0F};
+            break;
+        case CameraPreset::kLeft:
+            dir = {0.0F, 1.0F, 0.0F};
+            break;
+        case CameraPreset::kTop:
+            dir = Vector3Normalize({0.0F, -kPoleEps, 1.0F});
+            break;
+        case CameraPreset::kBottom:
+            dir = Vector3Normalize({0.0F, -kPoleEps, -1.0F});
+            break;
+    }
+
+    camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
+    camera_.up = kDefaultCameraUp;
+}
+
+void App::toggleCameraProjection() {
+    const float half_fov_tan = std::tan(kCameraPerspFov * DEG2RAD * 0.5F);
+    if (camera_.projection == CAMERA_PERSPECTIVE) {
+        const float dist = std::max(Vector3Distance(camera_.position, camera_.target), 0.1F);
+        camera_.fovy = std::clamp(2.0F * dist * half_fov_tan, kMinOrthoSize, kMaxOrthoSize);
+        camera_.projection = CAMERA_ORTHOGRAPHIC;
+    } else {
+        Vector3 offset = Vector3Subtract(camera_.position, camera_.target);
+        Vector3 dir =
+            (Vector3Length(offset) > 1e-4F)
+                ? Vector3Normalize(offset)
+                : Vector3Normalize(Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget));
+        const float dist = std::clamp(camera_.fovy / (2.0F * half_fov_tan), 0.2F, kMaxOrthoSize);
+        camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
+        camera_.fovy = kCameraPerspFov;
+        camera_.projection = CAMERA_PERSPECTIVE;
+    }
 }
 
 void App::focusSelected() {
@@ -190,7 +259,48 @@ void App::drawViewport() {
                      static_cast<int>(vp.height),
                      {0, 0, static_cast<float>(scene_texture_.texture.width),
                       -static_cast<float>(scene_texture_.texture.height)});
-    viewport_hovered_ = ImGui::IsWindowHovered();
+
+    // Compact camera projection & preset HUD in the top-right corner of the viewport.
+    bool hud_hovered = false;
+    {
+        const bool is_ortho = (camera_.projection == CAMERA_ORTHOGRAPHIC);
+        const char* proj_label = is_ortho ? "Ortho" : "Persp";
+        constexpr float kHudMargin = 8.0F;
+        constexpr float kBtnSpacing = 4.0F;
+        const ImVec2 pad = ImGui::GetStyle().FramePadding;
+        auto btnWidth = [&](const char* label) {
+            return ImGui::CalcTextSize(label).x + pad.x * 2.0F;
+        };
+        const float total_w = btnWidth(proj_label) + btnWidth("Iso") + btnWidth("Front") +
+                              btnWidth("Right") + btnWidth("Top") + kBtnSpacing * 4.0F;
+
+        ImGui::SetCursorPos(
+            ImVec2(std::max(kHudMargin, vp.width - total_w - kHudMargin), kHudMargin));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(kBtnSpacing, kBtnSpacing));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.14F, 0.16F, 0.72F));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26F, 0.36F, 0.52F, 0.88F));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.20F, 0.45F, 0.72F, 0.95F));
+
+        if (ImGui::SmallButton(proj_label)) toggleCameraProjection();
+        hud_hovered |= ImGui::IsItemHovered();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Iso")) setCameraPreset(CameraPreset::kIsometric);
+        hud_hovered |= ImGui::IsItemHovered();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Front")) setCameraPreset(CameraPreset::kFront);
+        hud_hovered |= ImGui::IsItemHovered();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Right")) setCameraPreset(CameraPreset::kRight);
+        hud_hovered |= ImGui::IsItemHovered();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Top")) setCameraPreset(CameraPreset::kTop);
+        hud_hovered |= ImGui::IsItemHovered();
+
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+    }
+
+    viewport_hovered_ = ImGui::IsWindowHovered() && !hud_hovered;
 
     ImGui::End();
     ImGui::PopStyleVar();

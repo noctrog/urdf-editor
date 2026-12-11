@@ -14,6 +14,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - 3D gizmo to visually position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
 - Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
+- Camera presets (Isometric, Front/Back/Left/Right/Top/Bottom) and Perspective/Orthographic toggle
 - Edit joint properties: type, axis, dynamics, limits
 - Edit link properties: inertial (mass, inertia tensor), visual, collision
 - Multiple collision geometries per link
@@ -62,9 +63,14 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 |------------------------------------------------|-----------------|
 | Middle mouse drag / two-finger scroll          | Orbit           |
 | Shift + middle mouse drag / Shift + scroll     | Pan             |
-| Ctrl + scroll                                  | Zoom            |
-| F                                              | Focus selected  |
-| Home                                           | Reset camera    |
+| Ctrl + scroll                                  | Zoom                               |
+| F                                              | Focus selected                     |
+| Home                                           | Reset camera                       |
+| Numpad 0                                       | Isometric view                     |
+| Numpad 1 / Ctrl + Numpad 1                     | Front (+X) / Back (-X) view        |
+| Numpad 3 / Ctrl + Numpad 3                     | Right (-Y) / Left (+Y) view        |
+| Numpad 7 / Ctrl + Numpad 7                     | Top (+Z) / Bottom (-Z) view        |
+| Numpad 5                                       | Toggle Perspective / Orthographic  |
 
 ## Keyboard Shortcuts
 

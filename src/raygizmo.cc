@@ -160,7 +160,9 @@ static void draw_gizmo(
     RGizmo gizmo, Camera3D camera, Vector3 position, HandleColors colors,
     Rectangle viewport
 ) {
-    float radius = gizmo.view.size * Vector3Distance(camera.position, position);
+    float radius = (camera.projection == CAMERA_ORTHOGRAPHIC)
+                       ? gizmo.view.size * (camera.fovy * 1.2071068f)
+                       : gizmo.view.size * Vector3Distance(camera.position, position);
 
     BeginMode3D(camera);
     float previous_line_width = rlGetLineWidth();
@@ -507,7 +509,7 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
             Ray r = GetScreenToWorldRayEx(p, camera, (int)viewport.width, (int)viewport.height);
 
             // Get two lines nearest point
-            Vector3 line0point0 = camera.position;
+            Vector3 line0point0 = r.position;
             Vector3 line0point1 = Vector3Add(line0point0, r.direction);
             Vector3 line1point0 = position;
             Vector3 line1point1 = Vector3Add(line1point0, gizmo->update.axis);
@@ -546,7 +548,7 @@ bool rgizmo_update(RGizmo *gizmo, Camera3D camera, Vector3 position, Rectangle v
                            + (position.z - r.position.z) * gizmo->update.axis.z)
                           / denominator;
 
-                if (t > 0) {
+                if (camera.projection == CAMERA_ORTHOGRAPHIC || t > 0) {
                     Vector3 c = Vector3Add(
                         r.position, Vector3Scale(r.direction, t)
                     );

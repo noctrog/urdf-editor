@@ -81,10 +81,16 @@ class App {
     //   A post-edit callback suitable for an undoable property widget.
     std::function<void()> materialUpdateAction(const std::string& material_name);
 
+    enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
+
     // Updates camera orbit, pan, and zoom from viewport mouse/trackpad input.
     void updateCamera();
-    // Resets the camera to its default isometric position and target.
+    // Resets the camera to its default perspective position and target.
     void resetCamera();
+    // Moves the camera to a standard orthographic-friendly viewing angle around the current target.
+    void setCameraPreset(CameraPreset preset);
+    // Toggles between perspective and orthographic camera projections.
+    void toggleCameraProjection();
     // Centers the camera target on the currently selected link or joint.
     void focusSelected();
     // Handles application-wide keyboard shortcuts.
