@@ -12,7 +12,9 @@
 #include <functional>
 #include <loguru.hpp>
 #include <nfd.hpp>
+#include <random>
 #include <set>
+#include <utility>
 
 namespace {
 
@@ -21,6 +23,17 @@ constexpr float kRobotTableHeight = 300.0F;
 constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
 constexpr float kMinGeometryDim = 0.001F;
+
+std::pair<float, float> jointSliderRange(const urdf::Joint& joint, float prismatic_default) {
+    float min_val = (joint.type == urdf::Joint::kPrismatic) ? -prismatic_default : -PI;
+    float max_val = (joint.type == urdf::Joint::kPrismatic) ? prismatic_default : PI;
+    if (joint.limit && joint.type != urdf::Joint::kContinuous &&
+        joint.limit->upper >= joint.limit->lower) {
+        min_val = joint.limit->lower;
+        max_val = joint.limit->upper;
+    }
+    return {min_val, max_val};
+}
 
 template <typename T, typename Snapshot, typename DrawFn>
 void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
@@ -555,18 +568,8 @@ void App::drawNodeProperties() {
         }
 
         if (joint_node->joint.isArticulated()) {
-            float min_val, max_val;
-            if (joint_node->joint.type == urdf::Joint::kPrismatic) {
-                min_val = -kPrismaticDefaultRange;
-                max_val = kPrismaticDefaultRange;
-            } else {
-                min_val = -PI;
-                max_val = PI;
-            }
-            if (joint_node->joint.limit && joint_node->joint.type != urdf::Joint::kContinuous) {
-                min_val = joint_node->joint.limit->lower;
-                max_val = joint_node->joint.limit->upper;
-            }
+            const auto [min_val, max_val] =
+                jointSliderRange(joint_node->joint, kPrismaticDefaultRange);
             bool is_mimic = joint_node->joint.mimic && !joint_node->joint.mimic->joint.empty();
             if (is_mimic) ImGui::BeginDisabled();
             // Preview-only pose slider (not serialized to URDF, so it does not mark dirty).
@@ -965,4 +968,83 @@ void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
             }
         },
         post_action);
+}
+
+void App::drawJointStatesPanel() {
+    if (!bShowJointStates_ || !robot_) return;
+
+    ImGui::SetNextWindowSize(ImVec2(320, 360), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Joint States", &bShowJointStates_)) {
+        std::vector<urdf::JointNodePtr> joints;
+        robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+            if (j->joint.isArticulated()) joints.push_back(j);
+        });
+
+        if (joints.empty()) {
+            ImGui::TextDisabled("No articulated joints in robot.");
+        } else {
+            if (ImGui::Button("Reset All")) {
+                for (const auto& j : joints) {
+                    j->q = 0.0F;
+                }
+                robot_->forwardKinematics();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Randomize")) {
+                static std::mt19937 rng{std::random_device{}()};
+                for (const auto& j : joints) {
+                    const bool is_mimic = j->joint.mimic && !j->joint.mimic->joint.empty();
+                    if (is_mimic) continue;
+                    const auto [min_val, max_val] =
+                        jointSliderRange(j->joint, kPrismaticDefaultRange);
+                    std::uniform_real_distribution<float> dist(min_val, max_val);
+                    j->q = dist(rng);
+                }
+                robot_->forwardKinematics();
+            }
+
+            ImGui::Separator();
+
+            if (ImGui::BeginChild("##JointStatesList", ImVec2(0, 0))) {
+                bool changed = false;
+                for (const auto& j : joints) {
+                    ImGui::PushID(j.get());
+                    const auto [min_val, max_val] =
+                        jointSliderRange(j->joint, kPrismaticDefaultRange);
+                    const bool is_mimic = j->joint.mimic && !j->joint.mimic->joint.empty();
+                    const bool is_selected = (selected_node_ == j);
+
+                    if (ImGui::Selectable(j->joint.name.c_str(), is_selected)) {
+                        selected_node_ = j;
+                        selected_link_origin_ = nullptr;
+                        selected_optional_origin_resolver_ = nullptr;
+                        pending_tab_ = -1;
+                        rename_error_.clear();
+                    }
+                    if (is_mimic) {
+                        ImGui::TextDisabled("  mimic: %s", j->joint.mimic->joint.c_str());
+                        ImGui::BeginDisabled();
+                    }
+
+                    const char* fmt =
+                        (j->joint.type == urdf::Joint::kPrismatic) ? "%.3f m" : "%.3f rad";
+                    ImGui::SetNextItemWidth(-1.0F);
+                    if (ImGui::SliderFloat("##q", &j->q, min_val, max_val, fmt)) {
+                        changed = true;
+                    }
+
+                    if (is_mimic) {
+                        ImGui::EndDisabled();
+                    }
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                }
+                if (changed) {
+                    robot_->forwardKinematics();
+                }
+            }
+            ImGui::EndChild();
+        }
+    }
+    ImGui::End();
 }

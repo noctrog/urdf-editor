@@ -224,6 +224,7 @@ void App::drawMenu() {
     drawSideMenu();
     drawViewport();
     drawValidationPanel();
+    drawJointStatesPanel();
 
     // Validation popup (triggered by saveFile)
     if (pending_save_) {
@@ -679,6 +680,7 @@ void App::drawToolbar() {
             }
             ImGui::Separator();
             ImGui::MenuItem("Validation Panel", nullptr, &bShowValidation_);
+            ImGui::MenuItem("Joint States Panel", nullptr, &bShowJointStates_);
             ImGui::EndMenu();
         }
 

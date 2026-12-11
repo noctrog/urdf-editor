@@ -64,6 +64,8 @@ class App {
     void drawMaterialEditor();
     // Draws validation results before a pending save.
     void drawValidationPanel();
+    // Draws a floating pose panel with sliders for every articulated joint.
+    void drawJointStatesPanel();
 
     // Updates visual materials on links that reference a material.
     //
@@ -155,6 +157,7 @@ class App {
     bool bShowLinkFrames_{false};
     bool bShowInertials_{false};
     bool bShowValidation_{false};
+    bool bShowJointStates_{false};
     bool bWindowShouldClose_;
     int menubar_height_{0};
     float side_panel_width_{350.0F};

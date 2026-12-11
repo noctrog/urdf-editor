@@ -13,6 +13,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Interactive robot tree with drag-and-drop to reparent joints
 - 3D gizmo to visually position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
+- Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
 - Edit joint properties: type, axis, dynamics, limits
 - Edit link properties: inertial (mass, inertia tensor), visual, collision
 - Multiple collision geometries per link
