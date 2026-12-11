@@ -328,7 +328,16 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
     rlDrawRenderBatchActive();
     for (const Model& vm : link->visual_models) {
         if (vm.meshCount <= 0) continue;
+        const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
+        if (flipped) {
+            rlDrawRenderBatchActive();
+            rlSetCullFace(RL_CULL_FACE_FRONT);
+        }
         DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
+        if (flipped) {
+            rlDrawRenderBatchActive();
+            rlSetCullFace(RL_CULL_FACE_BACK);
+        }
     }
     rlDrawRenderBatchActive();
 
@@ -357,7 +366,16 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
             vm.materials[i].shader = outline_shader_;
         }
 
+        const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
+        if (flipped) {
+            rlDrawRenderBatchActive();
+            rlSetCullFace(RL_CULL_FACE_FRONT);
+        }
         DrawModel(vm, Vector3Zero(), 1.0F, WHITE);
+        if (flipped) {
+            rlDrawRenderBatchActive();
+            rlSetCullFace(RL_CULL_FACE_BACK);
+        }
 
         for (int i = 0; i < vm.materialCount; i++) {
             vm.materials[i].shader = prev_shaders[static_cast<size_t>(i)];

@@ -10,7 +10,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 # Features
 
 - Create new robots or load existing URDF files (File dialog, drag-and-drop, or Open Recent)
-- Interactive robot tree with drag-and-drop to reparent joints
+- Interactive robot tree with drag-and-drop to reparent joints, subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
 - Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
@@ -83,6 +83,7 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 | Ctrl/Cmd + Shift + S | Save URDF file as...                  |
 | Ctrl/Cmd + J         | Create joint (when a link is selected)|
 | Ctrl/Cmd + D         | Duplicate selected link subtree       |
+| Ctrl/Cmd + M         | Mirror selected link/joint subtree    |
 | Delete / Backspace   | Delete selected joint or link         |
 | Ctrl/Cmd + Z         | Undo                                  |
 | Ctrl/Cmd + Y         | Redo                                  |

@@ -175,6 +175,33 @@ void App::drawRobotTree() {
                     rename_error_.clear();
                 }
 
+                if (ImGui::BeginPopupContextItem()) {
+                    if (selected_node_ != link) {
+                        selected_node_ = link;
+                        selected_link_origin_ = nullptr;
+                        selected_optional_origin_resolver_ = nullptr;
+                        rename_error_.clear();
+                    }
+                    if (ImGui::MenuItem("Create Joint")) {
+                        command_buffer_.add(
+                            std::make_shared<CreateJointCommand>("new_joint", link, robot_));
+                    }
+                    if (!link->parent.expired()) {
+                        if (ImGui::MenuItem("Duplicate")) {
+                            command_buffer_.add(
+                                std::make_shared<CloneSubtreeCommand>(link, robot_, shader_));
+                        }
+                        if (ImGui::MenuItem("Mirror Subtree...")) {
+                            openMirrorModal(link);
+                        }
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Delete")) {
+                            deleteSelectedJoint();
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
                 // Drop target for joint node
                 if (ImGui::BeginDragDropTarget()) {
                     if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("JOINT_NODE")) {
@@ -226,6 +253,27 @@ void App::drawRobotTree() {
                             selected_link_origin_ = nullptr;
                             selected_optional_origin_resolver_ = nullptr;
                             rename_error_.clear();
+                        }
+
+                        if (ImGui::BeginPopupContextItem()) {
+                            selected_node_ = joint;
+                            selected_link_origin_ = nullptr;
+                            selected_optional_origin_resolver_ = nullptr;
+                            rename_error_.clear();
+                            if (joint->child && !joint->child->parent.expired()) {
+                                if (ImGui::MenuItem("Duplicate")) {
+                                    command_buffer_.add(std::make_shared<CloneSubtreeCommand>(
+                                        joint->child, robot_, shader_));
+                                }
+                                if (ImGui::MenuItem("Mirror Subtree...")) {
+                                    openMirrorModal(joint->child);
+                                }
+                                ImGui::Separator();
+                            }
+                            if (ImGui::MenuItem("Delete")) {
+                                deleteSelectedJoint();
+                            }
+                            ImGui::EndPopup();
                         }
 
                         // Drag source for joint node

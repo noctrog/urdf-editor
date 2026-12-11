@@ -371,6 +371,25 @@ class CloneSubtreeCommand : public Command {
     bool attached_ = false;
 };
 
+// Mirrors a non-root link subtree across a coordinate plane and attaches it beside its source.
+class MirrorSubtreeCommand : public Command {
+   public:
+    MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
+                         urdf::MirrorOptions options = {});
+    ~MirrorSubtreeCommand() override;
+    void execute() override;
+    void undo() override;
+
+   private:
+    urdf::LinkNodePtr source_;
+    urdf::RobotPtr& robot_;
+    Shader shader_;
+    urdf::MirrorOptions options_;
+    urdf::JointNodePtr mirrored_joint_;
+    urdf::LinkNodePtr attach_parent_;
+    bool attached_ = false;
+};
+
 // Replaces a mesh file reference and reloads the render model.
 // Keeps the existing model and metadata intact if the replacement file cannot be loaded.
 class UpdateGeometryMeshCommand : public Command {

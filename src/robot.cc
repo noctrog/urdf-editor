@@ -360,14 +360,169 @@ GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) {
     return nullptr;
 }
 
-static std::string deduplicateName(const std::string& base, const std::set<std::string>& existing) {
+static std::string deduplicateName(const std::string& base, const std::set<std::string>& existing,
+                                   const std::string& suffix = "_copy") {
     if (existing.count(base) == 0) return base;
-    std::string candidate = base + "_copy";
+    std::string candidate = base + suffix;
     if (existing.count(candidate) == 0) return candidate;
     for (int i = 2;; ++i) {
-        candidate = base + "_copy" + std::to_string(i);
+        candidate = base + suffix + std::to_string(i);
         if (existing.count(candidate) == 0) return candidate;
     }
+}
+
+namespace {
+
+Vector3 mirrorSigns(MirrorAxis axis) {
+    switch (axis) {
+        case MirrorAxis::kX:
+            return {-1.0F, 1.0F, 1.0F};
+        case MirrorAxis::kY:
+            return {1.0F, -1.0F, 1.0F};
+        case MirrorAxis::kZ:
+            return {1.0F, 1.0F, -1.0F};
+    }
+    return {1.0F, -1.0F, 1.0F};
+}
+
+float cleanZero(float v) { return (std::fabs(v) < 1e-7F) ? 0.0F : v; }
+
+bool isShortPrefixMarker(const std::string& s) { return s.size() == 2 && s[1] == '_'; }
+
+bool isShortSuffixMarker(const std::string& s) { return s.size() == 2 && s[0] == '_'; }
+
+// Checks whether a token-bounded occurrence of needle exists in haystack.
+bool containsMirrorToken(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return false;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        bool ok = true;
+        if (isShortPrefixMarker(needle)) {
+            ok = (pos == 0 || haystack[pos - 1] == '_');
+        } else if (isShortSuffixMarker(needle)) {
+            const size_t end = pos + needle.size();
+            ok = (end == haystack.size() || haystack[end] == '_');
+        }
+        if (ok) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+}  // namespace
+
+Origin mirrorOrigin(const Origin& origin, MirrorAxis axis) {
+    const Vector3 s = mirrorSigns(axis);
+    const Vector3 pos{cleanZero(origin.xyz.x * s.x), cleanZero(origin.xyz.y * s.y),
+                      cleanZero(origin.xyz.z * s.z)};
+    const Matrix r = origin.toMatrix();
+
+    // R' = S * R * S preserves right-handedness (det(R') = det(S)^2 * det(R) = +1).
+    Matrix r_mirrored = MatrixIdentity();
+    r_mirrored.m0 = r.m0 * s.x * s.x;
+    r_mirrored.m4 = r.m4 * s.x * s.y;
+    r_mirrored.m8 = r.m8 * s.x * s.z;
+    r_mirrored.m1 = r.m1 * s.y * s.x;
+    r_mirrored.m5 = r.m5 * s.y * s.y;
+    r_mirrored.m9 = r.m9 * s.y * s.z;
+    r_mirrored.m2 = r.m2 * s.z * s.x;
+    r_mirrored.m6 = r.m6 * s.z * s.y;
+    r_mirrored.m10 = r.m10 * s.z * s.z;
+
+    Vector3 rpy = MatrixToXYZ(r_mirrored);
+    rpy.x = cleanZero(rpy.x);
+    rpy.y = cleanZero(rpy.y);
+    rpy.z = cleanZero(rpy.z);
+    return Origin(pos, rpy);
+}
+
+Vector3 mirrorJointAxis(const Vector3& axis_vec, Joint::Type type, MirrorAxis plane) {
+    const Vector3 s = mirrorSigns(plane);
+    // Rotation axes are pseudovectors: S * R(u, q) * S = R(-S*u, q).
+    // Prismatic translation axes are polar vectors: S * (q*u) = q * (S*u).
+    const float sign = (type == Joint::kRevolute || type == Joint::kContinuous) ? -1.0F : 1.0F;
+    return {cleanZero(sign * s.x * axis_vec.x), cleanZero(sign * s.y * axis_vec.y),
+            cleanZero(sign * s.z * axis_vec.z)};
+}
+
+Inertia mirrorInertia(const Inertia& inertia, MirrorAxis axis) {
+    const Vector3 s = mirrorSigns(axis);
+    return Inertia(inertia.ixx, inertia.iyy, inertia.izz, cleanZero(inertia.ixy * s.x * s.y),
+                   cleanZero(inertia.ixz * s.x * s.z), cleanZero(inertia.iyz * s.y * s.z));
+}
+
+std::pair<std::string, std::string> suggestMirrorNaming(const std::string& name, MirrorAxis axis) {
+    static const std::pair<const char*, const char*> kYPairs[] = {
+        {"left", "right"}, {"right", "left"}, {"Left", "Right"}, {"Right", "Left"},
+        {"LEFT", "RIGHT"}, {"RIGHT", "LEFT"}, {"l_", "r_"},      {"r_", "l_"},
+        {"L_", "R_"},      {"R_", "L_"},      {"_l", "_r"},      {"_r", "_l"},
+        {"_L", "_R"},      {"_R", "_L"},
+    };
+    static const std::pair<const char*, const char*> kXPairs[] = {
+        {"front", "back"}, {"back", "front"}, {"Front", "Back"}, {"Back", "Front"},
+        {"FRONT", "BACK"}, {"BACK", "FRONT"}, {"rear", "front"}, {"Rear", "Front"},
+        {"REAR", "FRONT"}, {"f_", "b_"},      {"b_", "f_"},      {"F_", "B_"},
+        {"B_", "F_"},      {"_f", "_b"},      {"_b", "_f"},      {"_F", "_B"},
+        {"_B", "_F"},
+    };
+    static const std::pair<const char*, const char*> kZPairs[] = {
+        {"top", "bottom"},  {"bottom", "top"},  {"Top", "Bottom"},  {"Bottom", "Top"},
+        {"TOP", "BOTTOM"},  {"BOTTOM", "TOP"},  {"upper", "lower"}, {"lower", "upper"},
+        {"Upper", "Lower"}, {"Lower", "Upper"}, {"UPPER", "LOWER"}, {"LOWER", "UPPER"},
+    };
+
+    auto matchFirst = [&](const auto& pairs) -> std::pair<std::string, std::string> {
+        for (const auto& [find_tok, replace_tok] : pairs) {
+            if (containsMirrorToken(name, find_tok)) {
+                return {find_tok, replace_tok};
+            }
+        }
+        return {"", ""};
+    };
+
+    switch (axis) {
+        case MirrorAxis::kX:
+            return matchFirst(kXPairs);
+        case MirrorAxis::kY:
+            return matchFirst(kYPairs);
+        case MirrorAxis::kZ:
+            return matchFirst(kZPairs);
+    }
+    return {"", ""};
+}
+
+std::string applyMirrorName(const std::string& name, const std::string& find_str,
+                            const std::string& replace_str) {
+    if (find_str.empty()) return name;
+    const bool prefix_marker = isShortPrefixMarker(find_str);
+    const bool suffix_marker = isShortSuffixMarker(find_str);
+
+    std::string out;
+    out.reserve(name.size());
+    size_t pos = 0;
+    while (pos < name.size()) {
+        size_t found = name.find(find_str, pos);
+        if (found == std::string::npos) {
+            out.append(name, pos, std::string::npos);
+            break;
+        }
+        bool valid_match = true;
+        if (prefix_marker) {
+            valid_match = (found == 0 || name[found - 1] == '_');
+        } else if (suffix_marker) {
+            const size_t end = found + find_str.size();
+            valid_match = (end == name.size() || name[end] == '_');
+        }
+        if (valid_match) {
+            out.append(name, pos, found - pos);
+            out.append(replace_str);
+            pos = found + find_str.size();
+        } else {
+            out.append(name, pos, found - pos + 1);
+            pos = found + 1;
+        }
+    }
+    return out;
 }
 
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
@@ -436,6 +591,138 @@ JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_p
     auto parent_joint = source->parent.lock();
     if (!parent_joint) return nullptr;
     return recurse(parent_joint, attach_parent);
+}
+
+JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
+                           const RobotPtr& robot, const MirrorOptions& options) {
+    if (!source || !attach_parent || !robot) return nullptr;
+    auto parent_joint = source->parent.lock();
+    if (!parent_joint) return nullptr;
+
+    std::set<std::string> link_names;
+    std::set<std::string> joint_names;
+    robot->forEveryLink([&](const LinkNodePtr& l) { link_names.insert(l->link.name); });
+    robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
+
+    const Vector3 s = mirrorSigns(options.axis);
+    std::map<std::string, std::string> joint_name_map;
+    std::vector<JointNodePtr> created_joints;
+
+    auto mirrorGeom = [&](const GeometryTypePtr& src_geom) -> GeometryTypePtr {
+        GeometryTypePtr cloned = cloneGeometry(src_geom);
+        if (options.mirror_mesh_scale) {
+            if (auto mesh = std::dynamic_pointer_cast<Mesh>(cloned)) {
+                mesh->scale.x = cleanZero(mesh->scale.x * s.x);
+                mesh->scale.y = cleanZero(mesh->scale.y * s.y);
+                mesh->scale.z = cleanZero(mesh->scale.z * s.z);
+            }
+        }
+        return cloned;
+    };
+
+    std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =
+        [&](const JointNodePtr& src_joint, const LinkNodePtr& new_parent) -> JointNodePtr {
+        const LinkNodePtr& src_link = src_joint->child;
+
+        Link new_link;
+        const std::string raw_link_name =
+            applyMirrorName(src_link->link.name, options.find_str, options.replace_str);
+        const std::string link_name = deduplicateName(raw_link_name, link_names, "_mirrored");
+        link_names.insert(link_name);
+        new_link.name = link_name;
+
+        if (src_link->link.inertial) {
+            Inertial in = *src_link->link.inertial;
+            in.origin = mirrorOrigin(in.origin, options.axis);
+            in.inertia = mirrorInertia(in.inertia, options.axis);
+            new_link.inertial = in;
+        }
+
+        for (const Visual& vis : src_link->link.visual) {
+            Visual new_vis = vis;
+            if (new_vis.name) {
+                new_vis.name =
+                    applyMirrorName(*new_vis.name, options.find_str, options.replace_str);
+            }
+            if (new_vis.origin) {
+                new_vis.origin = mirrorOrigin(*new_vis.origin, options.axis);
+            }
+            new_vis.geometry.type = mirrorGeom(vis.geometry.type);
+            new_link.visual.push_back(std::move(new_vis));
+        }
+
+        for (const Collision& col : src_link->link.collision) {
+            Collision new_col = col;
+            if (new_col.name) {
+                new_col.name =
+                    applyMirrorName(*new_col.name, options.find_str, options.replace_str);
+            }
+            if (new_col.origin) {
+                new_col.origin = mirrorOrigin(*new_col.origin, options.axis);
+            }
+            new_col.geometry.type = mirrorGeom(col.geometry.type);
+            new_link.collision.push_back(std::move(new_col));
+        }
+
+        auto new_link_node = std::make_shared<LinkNode>(std::move(new_link), nullptr);
+
+        const std::string raw_joint_name =
+            applyMirrorName(src_joint->joint.name, options.find_str, options.replace_str);
+        const std::string jname = deduplicateName(raw_joint_name, joint_names, "_mirrored");
+        joint_names.insert(jname);
+        joint_name_map[src_joint->joint.name] = jname;
+
+        Joint new_joint(jname.c_str(), new_parent->link.name.c_str(),
+                        new_link_node->link.name.c_str(), "fixed");
+        new_joint.type = src_joint->joint.type;
+        if (src_joint->joint.origin) {
+            new_joint.origin = mirrorOrigin(*src_joint->joint.origin, options.axis);
+        }
+        if (src_joint->joint.axis) {
+            new_joint.axis =
+                Axis(mirrorJointAxis(src_joint->joint.axis->xyz, new_joint.type, options.axis));
+        } else if (new_joint.isArticulated()) {
+            // URDF default axis is (1, 0, 0); materialize it if mirroring flips its direction.
+            const Vector3 mirrored_default =
+                mirrorJointAxis({1.0F, 0.0F, 0.0F}, new_joint.type, options.axis);
+            if (std::fabs(mirrored_default.x - 1.0F) > 1e-5F ||
+                std::fabs(mirrored_default.y) > 1e-5F || std::fabs(mirrored_default.z) > 1e-5F) {
+                new_joint.axis = Axis(mirrored_default);
+            }
+        }
+        new_joint.dynamics = src_joint->joint.dynamics;
+        new_joint.limit = src_joint->joint.limit;
+        new_joint.mimic = src_joint->joint.mimic;
+        new_joint.calibration = src_joint->joint.calibration;
+        new_joint.safety_controller = src_joint->joint.safety_controller;
+
+        auto new_joint_node =
+            std::make_shared<JointNode>(std::move(new_joint), new_parent, new_link_node);
+        new_joint_node->q = src_joint->q;
+        new_link_node->parent = new_joint_node;
+        created_joints.push_back(new_joint_node);
+
+        for (const auto& child_joint : src_link->children) {
+            auto mirrored_child = recurse(child_joint, new_link_node);
+            new_link_node->children.push_back(mirrored_child);
+        }
+
+        return new_joint_node;
+    };
+
+    JointNodePtr root_mirrored = recurse(parent_joint, attach_parent);
+
+    // Remap any <mimic> references that pointed to another joint inside the mirrored subtree.
+    for (const auto& jn : created_joints) {
+        if (jn->joint.mimic) {
+            auto it = joint_name_map.find(jn->joint.mimic->joint);
+            if (it != joint_name_map.end()) {
+                jn->joint.mimic->joint = it->second;
+            }
+        }
+    }
+
+    return root_mirrored;
 }
 
 Robot::Robot(LinkNodePtr root, const std::map<std::string, Material>& materials)
@@ -711,7 +998,16 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected, bo
                              : (is_hovered ? RED : WHITE);
             for (const Model& vm : link->visual_models) {
                 if (vm.meshCount > 0) {
+                    const bool flipped = MatrixDeterminant(vm.transform) < 0.0F;
+                    if (flipped) {
+                        rlDrawRenderBatchActive();
+                        rlSetCullFace(RL_CULL_FACE_FRONT);
+                    }
                     DrawModel(vm, Vector3Zero(), 1.0F, tint);
+                    if (flipped) {
+                        rlDrawRenderBatchActive();
+                        rlSetCullFace(RL_CULL_FACE_BACK);
+                    }
                 }
             }
         };

@@ -10,6 +10,7 @@
 #include <ostream>
 #include <pugixml.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace urdf {
@@ -467,6 +468,33 @@ GeometryTypePtr cloneGeometry(const GeometryTypePtr& src);
 // Clones source and every descendant, attaching the clone below attach_parent.
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
                           const RobotPtr& robot);
+
+// Coordinate plane across which a subtree is mirrored (in the attach parent's frame).
+enum class MirrorAxis { kX, kY, kZ };
+
+// Configuration for mirrorSubtree().
+struct MirrorOptions {
+    MirrorAxis axis = MirrorAxis::kY;
+    std::string find_str;
+    std::string replace_str;
+    bool mirror_mesh_scale = true;
+};
+
+// Mirrors a URDF origin across the given coordinate plane while preserving right-handedness.
+Origin mirrorOrigin(const Origin& origin, MirrorAxis axis);
+// Mirrors a joint axis vector (axial vector for revolute/continuous, polar for prismatic).
+Vector3 mirrorJointAxis(const Vector3& axis_vec, Joint::Type type, MirrorAxis plane);
+// Mirrors an inertia tensor (I' = S * I * S) across the given coordinate plane.
+Inertia mirrorInertia(const Inertia& inertia, MirrorAxis axis);
+// Suggests a (find, replace) naming pair for a mirrored link/joint based on common conventions.
+std::pair<std::string, std::string> suggestMirrorNaming(const std::string& name, MirrorAxis axis);
+// Applies find/replace renaming for mirrored nodes, respecting token boundaries for short markers.
+std::string applyMirrorName(const std::string& name, const std::string& find_str,
+                            const std::string& replace_str);
+// Deep-clones and mirrors source and every descendant across the given plane, attaching below
+// attach_parent. Returns nullptr if source is a root link or inputs are invalid.
+JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
+                           const RobotPtr& robot, const MirrorOptions& options = {});
 
 // Resolves an absolute, relative, or package:// mesh path from a URDF directory.
 std::string resolveFilePath(const std::string& filename, const std::string& urdf_dir);

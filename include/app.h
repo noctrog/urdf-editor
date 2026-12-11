@@ -68,6 +68,12 @@ class App {
     void drawValidationPanel();
     // Draws a floating pose panel with sliders for every articulated joint.
     void drawJointStatesPanel();
+    // Draws the Mirror Subtree modal dialog.
+    void drawMirrorModal();
+    // Opens the Mirror Subtree dialog targeting the supplied non-root link.
+    void openMirrorModal(const urdf::LinkNodePtr& link);
+    // Returns the non-root link targeted by Mirror Subtree for the current selection, if any.
+    urdf::LinkNodePtr mirrorableLinkForSelection() const;
 
     // Updates visual materials on links that reference a material.
     //
@@ -203,6 +209,15 @@ class App {
     // Tracks a URDF save failure to display in the Save Error modal.
     bool pending_save_error_ = false;
     std::string save_error_message_;
+
+    // Mirror Subtree modal state.
+    bool pending_mirror_ = false;
+    urdf::LinkNodePtr mirror_source_link_;
+    urdf::MirrorAxis mirror_axis_ = urdf::MirrorAxis::kY;
+    std::string mirror_find_;
+    std::string mirror_replace_;
+    bool mirror_mesh_scale_ = true;
+    bool mirror_custom_naming_ = false;
 
     // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
     std::string initial_file_path_;

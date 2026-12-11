@@ -1,0 +1,287 @@
+#include <command.h>
+#include <doctest/doctest.h>
+#include <raylib.h>
+#include <raymath.h>
+#include <robot.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace {
+
+Matrix mirrorMatrix(urdf::MirrorAxis axis) {
+    Matrix s = MatrixIdentity();
+    if (axis == urdf::MirrorAxis::kX) s.m0 = -1.0F;
+    if (axis == urdf::MirrorAxis::kY) s.m5 = -1.0F;
+    if (axis == urdf::MirrorAxis::kZ) s.m10 = -1.0F;
+    return s;
+}
+
+Vector3 mirrorVec(const Vector3& v, urdf::MirrorAxis axis) {
+    return {axis == urdf::MirrorAxis::kX ? -v.x : v.x, axis == urdf::MirrorAxis::kY ? -v.y : v.y,
+            axis == urdf::MirrorAxis::kZ ? -v.z : v.z};
+}
+
+}  // namespace
+
+TEST_CASE("mirrorOrigin: satisfies T' = S * T * S and involution across X/Y/Z") {
+    const urdf::Origin src({0.3F, 0.5F, -0.2F}, {0.35F, -0.55F, 0.9F});
+
+    for (urdf::MirrorAxis axis :
+         {urdf::MirrorAxis::kX, urdf::MirrorAxis::kY, urdf::MirrorAxis::kZ}) {
+        const urdf::Origin m = urdf::mirrorOrigin(src, axis);
+        const Vector3 expected_pos = mirrorVec(src.xyz, axis);
+        CHECK(m.xyz.x == doctest::Approx(expected_pos.x).epsilon(1e-5));
+        CHECK(m.xyz.y == doctest::Approx(expected_pos.y).epsilon(1e-5));
+        CHECK(m.xyz.z == doctest::Approx(expected_pos.z).epsilon(1e-5));
+
+        const Matrix s = mirrorMatrix(axis);
+        const Matrix t_src = src.toMatrix();
+        const Matrix t_mir = m.toMatrix();
+        // Verify det(R') == +1 (proper right-handed rotation).
+        CHECK(MatrixDeterminant(t_mir) == doctest::Approx(1.0F).epsilon(1e-5));
+
+        // Verify R' == S * R * S on an arbitrary test vector.
+        const Vector3 probe{0.7F, -0.4F, 1.2F};
+        const Vector3 lhs = Vector3Transform(mirrorVec(probe, axis), t_mir);
+        const Vector3 rhs = mirrorVec(Vector3Transform(probe, t_src), axis);
+        CHECK(lhs.x == doctest::Approx(rhs.x).epsilon(1e-4));
+        CHECK(lhs.y == doctest::Approx(rhs.y).epsilon(1e-4));
+        CHECK(lhs.z == doctest::Approx(rhs.z).epsilon(1e-4));
+
+        // Mirroring twice recovers the original transform.
+        const urdf::Origin mm = urdf::mirrorOrigin(m, axis);
+        const Vector3 orig = Vector3Transform(probe, t_src);
+        const Vector3 roundtrip = Vector3Transform(probe, mm.toMatrix());
+        CHECK(roundtrip.x == doctest::Approx(orig.x).epsilon(1e-4));
+        CHECK(roundtrip.y == doctest::Approx(orig.y).epsilon(1e-4));
+        CHECK(roundtrip.z == doctest::Approx(orig.z).epsilon(1e-4));
+        (void)s;
+    }
+}
+
+TEST_CASE("mirrorJointAxis: satisfies S * R(u, q) * S == R(u', q) for revolute joints") {
+    const Vector3 axis_vec = Vector3Normalize({0.3F, 0.8F, -0.5F});
+    const float q = 0.65F;
+    const Vector3 probe{1.1F, -0.6F, 0.4F};
+
+    for (urdf::MirrorAxis plane :
+         {urdf::MirrorAxis::kX, urdf::MirrorAxis::kY, urdf::MirrorAxis::kZ}) {
+        const Vector3 u_mir = urdf::mirrorJointAxis(axis_vec, urdf::Joint::kRevolute, plane);
+        const Matrix r_src = MatrixRotate(axis_vec, q);
+        const Matrix r_mir = MatrixRotate(u_mir, q);
+
+        const Vector3 lhs = Vector3Transform(mirrorVec(probe, plane), r_mir);
+        const Vector3 rhs = mirrorVec(Vector3Transform(probe, r_src), plane);
+        CHECK(lhs.x == doctest::Approx(rhs.x).epsilon(1e-4));
+        CHECK(lhs.y == doctest::Approx(rhs.y).epsilon(1e-4));
+        CHECK(lhs.z == doctest::Approx(rhs.z).epsilon(1e-4));
+    }
+
+    // Standard Y-mirror sanity checks: pitch (+Y) stays +Y; roll (+X) and yaw (+Z) flip.
+    const Vector3 pitch =
+        urdf::mirrorJointAxis({0.0F, 1.0F, 0.0F}, urdf::Joint::kRevolute, urdf::MirrorAxis::kY);
+    CHECK(pitch.y == doctest::Approx(1.0F));
+    const Vector3 roll =
+        urdf::mirrorJointAxis({1.0F, 0.0F, 0.0F}, urdf::Joint::kRevolute, urdf::MirrorAxis::kY);
+    CHECK(roll.x == doctest::Approx(-1.0F));
+    const Vector3 yaw =
+        urdf::mirrorJointAxis({0.0F, 0.0F, 1.0F}, urdf::Joint::kRevolute, urdf::MirrorAxis::kY);
+    CHECK(yaw.z == doctest::Approx(-1.0F));
+
+    // Prismatic axis mirrors as polar vector S * u.
+    const Vector3 slide =
+        urdf::mirrorJointAxis({0.0F, 1.0F, 0.0F}, urdf::Joint::kPrismatic, urdf::MirrorAxis::kY);
+    CHECK(slide.y == doctest::Approx(-1.0F));
+}
+
+TEST_CASE("mirrorInertia: preserves principal inertia box dimensions and flips off-diagonals") {
+    const urdf::Inertia in(1.2F, 2.3F, 3.1F, 0.15F, -0.22F, 0.31F);
+    const urdf::Inertia my = urdf::mirrorInertia(in, urdf::MirrorAxis::kY);
+    CHECK(my.ixx == doctest::Approx(in.ixx));
+    CHECK(my.iyy == doctest::Approx(in.iyy));
+    CHECK(my.izz == doctest::Approx(in.izz));
+    CHECK(my.ixy == doctest::Approx(-in.ixy));
+    CHECK(my.ixz == doctest::Approx(in.ixz));
+    CHECK(my.iyz == doctest::Approx(-in.iyz));
+
+    const urdf::PrincipalInertiaBox b1 = urdf::computeInertiaBox(5.0F, in);
+    const urdf::PrincipalInertiaBox b2 = urdf::computeInertiaBox(5.0F, my);
+    REQUIRE(b1.valid);
+    REQUIRE(b2.valid);
+    std::array<float, 3> d1 = {b1.dimensions.x, b1.dimensions.y, b1.dimensions.z};
+    std::array<float, 3> d2 = {b2.dimensions.x, b2.dimensions.y, b2.dimensions.z};
+    std::sort(d1.begin(), d1.end());
+    std::sort(d2.begin(), d2.end());
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(d1[i] == doctest::Approx(d2[i]).epsilon(1e-4));
+    }
+}
+
+TEST_CASE("suggestMirrorNaming and applyMirrorName handle common ROS naming patterns safely") {
+    CHECK(urdf::suggestMirrorNaming("left_hip_link", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("left"), std::string("right")));
+    CHECK(urdf::suggestMirrorNaming("right_arm", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("right"), std::string("left")));
+    CHECK(urdf::suggestMirrorNaming("l_wheel_link", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("l_"), std::string("r_")));
+    CHECK(urdf::suggestMirrorNaming("foot_r", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string("_r"), std::string("_l")));
+    CHECK(urdf::suggestMirrorNaming("front_bumper", urdf::MirrorAxis::kX) ==
+          std::make_pair(std::string("front"), std::string("back")));
+    CHECK(urdf::suggestMirrorNaming("top_plate", urdf::MirrorAxis::kZ) ==
+          std::make_pair(std::string("top"), std::string("bottom")));
+    // Must not falsely match 'l_' inside 'wheel_link'.
+    CHECK(urdf::suggestMirrorNaming("wheel_link", urdf::MirrorAxis::kY) ==
+          std::make_pair(std::string(""), std::string("")));
+
+    // Short prefix/suffix markers respect token boundaries so 'l_wheel_link' -> 'r_wheel_link'.
+    CHECK(urdf::applyMirrorName("l_wheel_link", "l_", "r_") == "r_wheel_link");
+    CHECK(urdf::applyMirrorName("base_link", "_l", "_r") == "base_link");
+    CHECK(urdf::applyMirrorName("wheel_l_joint", "_l", "_r") == "wheel_r_joint");
+    CHECK(urdf::applyMirrorName("front_left_leg", "left", "right") == "front_right_leg");
+}
+
+TEST_CASE("mirrorSubtree: mirrors multi-level kinematic chain, mimics, inertia, and mesh scale") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    // Build left leg: base_link -> left_hip_joint (revolute, omitted default axis +X) -> left_thigh
+    // -> left_knee_joint (revolute, +Y pitch, mimics left_hip_joint) -> left_shin
+    urdf::Link thigh("left_thigh");
+    urdf::Inertial thigh_in;
+    thigh_in.mass = 2.0F;
+    thigh_in.origin = urdf::Origin({0.05F, 0.1F, -0.2F}, {0.1F, 0.2F, 0.3F});
+    thigh_in.inertia = urdf::Inertia(0.1F, 0.2F, 0.3F, 0.01F, 0.02F, 0.03F);
+    thigh.inertial = thigh_in;
+    urdf::Visual thigh_vis;
+    thigh_vis.name = "left_thigh_vis";
+    thigh_vis.origin = urdf::Origin({0.0F, 0.05F, -0.15F}, {0.2F, 0.0F, 0.1F});
+    thigh_vis.geometry.type =
+        std::make_shared<urdf::Mesh>("leg.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+    thigh.visual.push_back(thigh_vis);
+
+    urdf::Joint hip("left_hip_joint", "base_link", "left_thigh", "revolute");
+    hip.origin = urdf::Origin({0.1F, 0.25F, -0.05F}, {0.2F, -0.1F, 0.3F});
+    // Intentionally omit hip.axis so URDF default (1, 0, 0) must be materialized as (-1, 0, 0).
+    hip.limit = urdf::Limit(-1.5F, 1.5F, 10.0F, 2.0F);
+
+    auto hip_node = std::make_shared<urdf::JointNode>(hip, root, nullptr);
+    auto thigh_node = std::make_shared<urdf::LinkNode>(thigh, hip_node);
+    hip_node->child = thigh_node;
+    root->children.push_back(hip_node);
+
+    urdf::Link shin("left_shin");
+    urdf::Joint knee("left_knee_joint", "left_thigh", "left_shin", "revolute");
+    knee.origin = urdf::Origin({0.0F, 0.02F, -0.4F}, {0.0F, 0.25F, 0.0F});
+    knee.axis = urdf::Axis({0.0F, 1.0F, 0.0F});
+    knee.limit = urdf::Limit(-2.0F, 0.0F, 10.0F, 2.0F);
+    knee.mimic = urdf::Mimic{"left_hip_joint", 0.5F, 0.0F};
+
+    auto knee_node = std::make_shared<urdf::JointNode>(knee, thigh_node, nullptr);
+    auto shin_node = std::make_shared<urdf::LinkNode>(shin, knee_node);
+    knee_node->child = shin_node;
+    thigh_node->children.push_back(knee_node);
+
+    // Set a non-zero joint pose before mirroring.
+    hip_node->q = 0.45F;
+
+    urdf::MirrorOptions opts;
+    opts.axis = urdf::MirrorAxis::kY;
+    opts.find_str = "left";
+    opts.replace_str = "right";
+    opts.mirror_mesh_scale = true;
+
+    urdf::JointNodePtr right_hip = urdf::mirrorSubtree(thigh_node, root, robot, opts);
+    REQUIRE(right_hip != nullptr);
+    root->children.push_back(right_hip);
+    robot->forwardKinematics();
+
+    // Verify names and intra-subtree mimic remapping.
+    CHECK(right_hip->joint.name == "right_hip_joint");
+    CHECK(right_hip->child->link.name == "right_thigh");
+    REQUIRE(right_hip->child->children.size() == 1);
+    auto right_knee = right_hip->child->children[0];
+    CHECK(right_knee->joint.name == "right_knee_joint");
+    CHECK(right_knee->child->link.name == "right_shin");
+    REQUIRE(right_knee->joint.mimic.has_value());
+    CHECK(right_knee->joint.mimic->joint == "right_hip_joint");
+
+    // Omitted revolute default axis (1, 0, 0) mirrored across Y becomes (-1, 0, 0).
+    REQUIRE(right_hip->joint.axis.has_value());
+    CHECK(right_hip->joint.axis->xyz.x == doctest::Approx(-1.0F));
+    CHECK(right_hip->joint.axis->xyz.y == doctest::Approx(0.0F));
+    CHECK(right_hip->joint.axis->xyz.z == doctest::Approx(0.0F));
+
+    // Visual name and mesh scale mirrored across Y.
+    REQUIRE(right_hip->child->link.visual.size() == 1);
+    REQUIRE(right_hip->child->link.visual[0].name.has_value());
+    CHECK(*right_hip->child->link.visual[0].name == "right_thigh_vis");
+    auto right_mesh =
+        std::dynamic_pointer_cast<urdf::Mesh>(right_hip->child->link.visual[0].geometry.type);
+    REQUIRE(right_mesh != nullptr);
+    CHECK(right_mesh->scale.x == doctest::Approx(1.0F));
+    CHECK(right_mesh->scale.y == doctest::Approx(-1.0F));
+    CHECK(right_mesh->scale.z == doctest::Approx(1.0F));
+
+    // Verify FK produces exact Y-mirrored world positions for every link at posed q = 0.45.
+    const Vector3 left_thigh_pos = urdf::PosFromMatrix(thigh_node->w_T_l);
+    const Vector3 right_thigh_pos = urdf::PosFromMatrix(right_hip->child->w_T_l);
+    CHECK(right_thigh_pos.x == doctest::Approx(left_thigh_pos.x).epsilon(1e-4));
+    CHECK(right_thigh_pos.y == doctest::Approx(-left_thigh_pos.y).epsilon(1e-4));
+    CHECK(right_thigh_pos.z == doctest::Approx(left_thigh_pos.z).epsilon(1e-4));
+
+    const Vector3 left_shin_pos = urdf::PosFromMatrix(shin_node->w_T_l);
+    const Vector3 right_shin_pos = urdf::PosFromMatrix(right_knee->child->w_T_l);
+    CHECK(right_shin_pos.x == doctest::Approx(left_shin_pos.x).epsilon(1e-4));
+    CHECK(right_shin_pos.y == doctest::Approx(-left_shin_pos.y).epsilon(1e-4));
+    CHECK(right_shin_pos.z == doctest::Approx(left_shin_pos.z).epsilon(1e-4));
+
+    // Verify root link cannot be mirrored.
+    CHECK(urdf::mirrorSubtree(root, root, robot, opts) == nullptr);
+}
+
+TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=false") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::Link arm("left_arm");
+    urdf::Visual vis;
+    vis.geometry.type = std::make_shared<urdf::Mesh>("arm.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+    arm.visual.push_back(vis);
+
+    urdf::Joint j("left_shoulder", "base_link", "left_arm", "fixed");
+    j.origin = urdf::Origin({0.0F, 0.5F, 0.2F}, {0.0F, 0.0F, 0.0F});
+
+    auto j_node = std::make_shared<urdf::JointNode>(j, root, nullptr);
+    auto arm_node = std::make_shared<urdf::LinkNode>(arm, j_node);
+    j_node->child = arm_node;
+    root->children.push_back(j_node);
+
+    urdf::MirrorOptions opts;
+    opts.axis = urdf::MirrorAxis::kY;
+    opts.find_str = "left";
+    opts.replace_str = "right";
+    opts.mirror_mesh_scale = false;
+
+    CommandBuffer buf;
+    Shader shader{};
+    buf.add(std::make_shared<MirrorSubtreeCommand>(arm_node, robot, shader, opts));
+    buf.execute();
+
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[1]->joint.name == "right_shoulder");
+    CHECK(root->children[1]->child->link.name == "right_arm");
+    auto mesh = std::dynamic_pointer_cast<urdf::Mesh>(
+        root->children[1]->child->link.visual[0].geometry.type);
+    REQUIRE(mesh != nullptr);
+    CHECK(mesh->scale.y == doctest::Approx(1.0F));  // Unchanged when mirror_mesh_scale == false.
+
+    buf.undo();
+    CHECK(root->children.size() == 1);
+
+    buf.redo();
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[1]->child->link.name == "right_arm");
+}

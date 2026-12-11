@@ -3,6 +3,7 @@
 #include <embedded_shaders.h>
 #include <fmt/format.h>
 #include <imgui.h>
+#include <misc/cpp/imgui_stdlib.h>
 #include <raygizmo.h>
 #include <raymath.h>
 #include <rlImGui.h>
@@ -245,6 +246,7 @@ void App::drawMenu() {
     drawViewport();
     drawValidationPanel();
     drawJointStatesPanel();
+    drawMirrorModal();
 
     // Validation popup (triggered by saveFile)
     if (pending_save_) {
@@ -414,6 +416,8 @@ void App::clearSelection() {
     snapshot_gizmo_opt_origin_.reset();
     gizmo_unsnapped_origin_.reset();
     gizmo_drag_active_ = false;
+    mirror_source_link_.reset();
+    pending_mirror_ = false;
     rename_error_.clear();
     material_rename_error_.clear();
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
@@ -604,6 +608,11 @@ void App::handleShortcuts() {
             command_buffer_.add(std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
         }
     }
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_M)) {
+        if (auto mirror_link = mirrorableLinkForSelection()) {
+            openMirrorModal(mirror_link);
+        }
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
         deleteSelectedJoint();
     }
@@ -717,6 +726,11 @@ void App::drawToolbar() {
                 command_buffer_.add(
                     std::make_shared<CloneSubtreeCommand>(link_node, robot_, shader_));
             }
+            auto mirror_link = mirrorableLinkForSelection();
+            if (ImGui::MenuItem("Mirror Subtree...", fmt::format("{}+M", kModName).c_str(), false,
+                                mirror_link != nullptr)) {
+                openMirrorModal(mirror_link);
+            }
             // Enable delete when a joint is selected, or a non-root link
             bool is_joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_) != nullptr;
             bool can_delete = is_joint || (link_node && !link_node->parent.expired());
@@ -811,6 +825,130 @@ void App::drawValidationPanel() {
         }
     }
     ImGui::End();
+}
+
+urdf::LinkNodePtr App::mirrorableLinkForSelection() const {
+    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+        return !link->parent.expired() ? link : nullptr;
+    }
+    if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+        return joint->child;
+    }
+    return nullptr;
+}
+
+void App::openMirrorModal(const urdf::LinkNodePtr& link) {
+    if (!link || link->parent.expired()) return;
+    mirror_source_link_ = link;
+    mirror_axis_ = urdf::MirrorAxis::kY;
+    mirror_mesh_scale_ = true;
+    mirror_custom_naming_ = false;
+
+    auto suggested = urdf::suggestMirrorNaming(link->link.name, mirror_axis_);
+    if (suggested.first.empty()) {
+        if (auto p_joint = link->parent.lock()) {
+            suggested = urdf::suggestMirrorNaming(p_joint->joint.name, mirror_axis_);
+        }
+    }
+    mirror_find_ = suggested.first;
+    mirror_replace_ = suggested.second;
+    pending_mirror_ = true;
+}
+
+void App::drawMirrorModal() {
+    if (pending_mirror_) {
+        ImGui::OpenPopup("Mirror Subtree");
+        pending_mirror_ = false;
+    }
+
+    if (ImGui::BeginPopupModal("Mirror Subtree", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!mirror_source_link_ || mirror_source_link_->parent.expired() || !robot_) {
+            mirror_source_link_.reset();
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+
+        ImGui::Text("Source subtree: %s", mirror_source_link_->link.name.c_str());
+        ImGui::Separator();
+
+        ImGui::Text("Mirror plane (in parent link frame):");
+        int axis_idx = static_cast<int>(mirror_axis_);
+        bool axis_changed = false;
+        axis_changed |= ImGui::RadioButton("Y (Left <-> Right)", &axis_idx,
+                                           static_cast<int>(urdf::MirrorAxis::kY));
+        axis_changed |= ImGui::RadioButton("X (Front <-> Back)", &axis_idx,
+                                           static_cast<int>(urdf::MirrorAxis::kX));
+        axis_changed |= ImGui::RadioButton("Z (Top <-> Bottom)", &axis_idx,
+                                           static_cast<int>(urdf::MirrorAxis::kZ));
+        if (axis_changed) {
+            mirror_axis_ = static_cast<urdf::MirrorAxis>(axis_idx);
+            if (!mirror_custom_naming_) {
+                auto suggested =
+                    urdf::suggestMirrorNaming(mirror_source_link_->link.name, mirror_axis_);
+                if (suggested.first.empty()) {
+                    if (auto p_joint = mirror_source_link_->parent.lock()) {
+                        suggested = urdf::suggestMirrorNaming(p_joint->joint.name, mirror_axis_);
+                    }
+                }
+                mirror_find_ = suggested.first;
+                mirror_replace_ = suggested.second;
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Name replacement (applied to all mirrored links & joints):");
+        if (ImGui::InputText("Find##mirror_find", &mirror_find_)) {
+            mirror_custom_naming_ = true;
+        }
+        if (ImGui::InputText("Replace##mirror_replace", &mirror_replace_)) {
+            mirror_custom_naming_ = true;
+        }
+
+        // Live rename preview for the subtree root link and its incoming joint.
+        auto previewName = [&](const std::string& orig) {
+            std::string renamed = urdf::applyMirrorName(orig, mirror_find_, mirror_replace_);
+            if (renamed == orig) {
+                renamed += "_mirrored";
+            }
+            return renamed;
+        };
+        const std::string link_preview = previewName(mirror_source_link_->link.name);
+        ImGui::TextDisabled("Preview: %s -> %s", mirror_source_link_->link.name.c_str(),
+                            link_preview.c_str());
+        if (auto p_joint = mirror_source_link_->parent.lock()) {
+            const std::string joint_preview = previewName(p_joint->joint.name);
+            ImGui::TextDisabled("  joint: %s -> %s", p_joint->joint.name.c_str(),
+                                joint_preview.c_str());
+        }
+
+        ImGui::Spacing();
+        ImGui::Checkbox("Mirror mesh scale", &mirror_mesh_scale_);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Negates mesh scale along the mirror axis.\n"
+                "Uncheck if you plan to assign a separate mirrored mesh file.");
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button("Mirror")) {
+            urdf::MirrorOptions opts;
+            opts.axis = mirror_axis_;
+            opts.find_str = mirror_find_;
+            opts.replace_str = mirror_replace_;
+            opts.mirror_mesh_scale = mirror_mesh_scale_;
+            command_buffer_.add(
+                std::make_shared<MirrorSubtreeCommand>(mirror_source_link_, robot_, shader_, opts));
+            mirror_source_link_.reset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            mirror_source_link_.reset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void App::cleanup() {
