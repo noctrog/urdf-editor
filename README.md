@@ -1,5 +1,11 @@
 # URDF Editor
 
+[![CI](https://github.com/noctrog/urdf-editor/actions/workflows/ci.yml/badge.svg)](https://github.com/noctrog/urdf-editor/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/noctrog/urdf-editor/actions/workflows/codeql.yml/badge.svg)](https://github.com/noctrog/urdf-editor/actions/workflows/codeql.yml)
+[![Release](https://img.shields.io/github/v/release/noctrog/urdf-editor)](https://github.com/noctrog/urdf-editor/releases/latest)
+[![License](https://img.shields.io/github/license/noctrog/urdf-editor)](LICENSE)
+![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
+
 This is a WYSIWYG editor that allows you to create, modify and
 visualize robots defined with [URDF](http://wiki.ros.org/urdf). The main goal of
 this project is to create an editor that does not depend on the ROS software

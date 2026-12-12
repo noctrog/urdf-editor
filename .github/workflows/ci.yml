@@ -102,3 +102,38 @@ jobs:
 
       - name: Run unit tests under ASAN + UBSAN
         run: ctest --test-dir build-asan --output-on-failure
+
+  clang-tidy:
+    name: Static analysis (clang-tidy)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Install clang and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            clang \
+            clang-tidy \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgl1-mesa-dev \
+            libgtk-3-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxinerama-dev \
+            libxrandr-dev
+
+      - name: Configure compile_commands.json
+        run: >
+          cmake -S . -B build-tidy -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DBUILD_TESTING=OFF
+
+      - name: Run clang-tidy on first-party sources
+        run: |
+          find src -type f -name '*.cc' -print0 | xargs -0 -n 1 -P "$(nproc)" clang-tidy -p build-tidy
