@@ -104,8 +104,9 @@ void drawOptionalSection(CommandBuffer& cmd_buf, const char* section_label,
 void App::drawRobotTree() {
     if (robot_) {
         auto robot = robot_;
-        inputTextUndoableWithResolver("Robot##robot_name", robot->getMutableName(),
-                                      [robot]() { return &robot->getMutableName(); });
+        inputTextUndoableWithResolver(
+            "Robot##robot_name", robot->getMutableName(),
+            [robot]() { return &robot->getMutableName(); }, nullptr, "Robot name...");
     }
     ImGui::InputTextWithHint("##tree_filter", "Search...", tree_filter_, sizeof(tree_filter_));
 
@@ -980,10 +981,17 @@ void App::inputTextUndoable(const char* label, std::string& str,
 
 void App::inputTextUndoableWithResolver(const char* label, std::string& str,
                                         std::function<std::string*()> resolver,
-                                        std::function<void()> post_action) {
+                                        std::function<void()> post_action, const char* hint) {
     editUndoable<std::string>(
         command_buffer_, widget_snapshot_, str, std::move(resolver),
-        [&]() { ImGui::InputText(label, &str); }, std::move(post_action));
+        [&]() {
+            if (hint) {
+                ImGui::InputTextWithHint(label, hint, &str);
+            } else {
+                ImGui::InputText(label, &str);
+            }
+        },
+        std::move(post_action));
 }
 
 void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,

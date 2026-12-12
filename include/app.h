@@ -269,7 +269,8 @@ class App {
                            std::function<void()> post_action = nullptr);
     void inputTextUndoableWithResolver(const char* label, std::string& str,
                                        std::function<std::string*()> resolver,
-                                       std::function<void()> post_action = nullptr);
+                                       std::function<void()> post_action = nullptr,
+                                       const char* hint = nullptr);
     // Draws an undoable RGBA color editor.
     void inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
                                              std::function<Vector4*()> resolver,
