@@ -28,7 +28,9 @@ struct ModelTarget {
     bool is_visual = true;
     size_t index = 0;
 
+    // Resolves the targeted URDF Geometry pointer, or nullptr if out of bounds.
     urdf::Geometry* geometry() const;
+    // Resolves the targeted raylib Model pointer, or nullptr if out of bounds.
     Model* model() const;
 };
 
@@ -45,6 +47,7 @@ class UpdatePropertyCommand : public Command {
    public:
     using TargetResolver = std::function<T*()>;
 
+    // Constructs a command using a dynamic resolver safe across container reallocations.
     UpdatePropertyCommand(TargetResolver resolve_target, T old_value, T new_value,
                           std::function<void()> post_action = nullptr)
         : resolve_target_(std::move(resolve_target)),
@@ -52,6 +55,7 @@ class UpdatePropertyCommand : public Command {
           new_value_(std::move(new_value)),
           post_action_(std::move(post_action)) {}
 
+    // Constructs a command binding directly to a stable target reference.
     UpdatePropertyCommand(T& target, T old_value, T new_value,
                           std::function<void()> post_action = nullptr)
         : UpdatePropertyCommand([&target]() { return &target; }, std::move(old_value),
@@ -121,6 +125,7 @@ class CommandBuffer {
 class CreateRobotCommand : public Command {
    public:
     CreateRobotCommand(std::shared_ptr<urdf::Robot>& robot, const Shader& shader);
+    // Registers a callback invoked whenever execute() or undo() swaps the active robot.
     void setOnRobotChanged(std::function<void()> on_robot_changed);
     void execute() override;
     void undo() override;
@@ -136,8 +141,11 @@ class CreateRobotCommand : public Command {
 class LoadRobotCommand : public Command {
    public:
     LoadRobotCommand(std::string filename, std::shared_ptr<urdf::Robot>& robot, Shader& shader);
+    // Registers a callback invoked with the error string if parsing fails.
     void setOnError(std::function<void(const std::string&)> on_error);
+    // Returns the most recent load error message, or an empty string on success.
     const std::string& error() const;
+    // Registers a callback invoked whenever execute() or undo() swaps the active robot.
     void setOnRobotChanged(std::function<void()> on_robot_changed);
     void execute() override;
     void undo() override;
@@ -175,6 +183,7 @@ class JointChangeParentCommand : public Command {
 class CreateJointCommand : public Command {
    public:
     CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent, urdf::RobotPtr& robot);
+    // Releases GPU models for the created subtree if it is detached when the command is destroyed.
     ~CreateJointCommand() override;
     void execute() override;
     void undo() override;
@@ -192,6 +201,7 @@ class DeleteJointCommand : public Command {
    public:
     DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
                        urdf::TreeNodePtr& selected_node, urdf::OriginRef& selected_origin);
+    // Releases GPU models for the deleted subtree if it remains detached at destruction time.
     ~DeleteJointCommand() override;
     void execute() override;
     void undo() override;
@@ -216,6 +226,7 @@ class ChangeGeometryCommand : public Command {
     void undo() override;
 
    private:
+    // Generates and swaps the render model for geom, refreshing materials and FK.
     void applyGeometry(const urdf::GeometryTypePtr& geom);
 
     urdf::GeometryTypePtr old_geometry_;
@@ -320,6 +331,7 @@ class RenameLinkCommand : public Command {
     void undo() override;
 
    private:
+    // Applies the link rename from -> to and updates all incident joint parent/child references.
     void renameLink(const std::string& from, const std::string& to);
 
     urdf::RobotPtr& robot_;
@@ -337,6 +349,7 @@ class RenameJointCommand : public Command {
     void undo() override;
 
    private:
+    // Applies the joint rename from -> to and cascades it to any <mimic> references.
     void renameJoint(const std::string& from, const std::string& to);
 
     urdf::RobotPtr& robot_;
@@ -354,6 +367,7 @@ class RenameMaterialCommand : public Command {
     void undo() override;
 
    private:
+    // Applies the material rename from -> to across global materials, textures, and link visuals.
     void renameMaterial(const std::string& from, const std::string& to);
 
     urdf::RobotPtr& robot_;
@@ -368,11 +382,13 @@ class AttachSubtreeCommand : public Command {
 
     AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
                          DetachCallback on_detach = nullptr);
+    // Releases GPU models for the created subtree if it is detached when the command is destroyed.
     ~AttachSubtreeCommand() override;
     void execute() override;
     void undo() override;
 
    protected:
+    // Builds and attaches the new subtree beneath attach_parent; implemented by subclasses.
     virtual urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
                                             const urdf::LinkNodePtr& attach_parent,
                                             const urdf::RobotPtr& robot) = 0;
@@ -415,7 +431,8 @@ class MirrorSubtreeCommand : public AttachSubtreeCommand {
 };
 
 // Replaces a mesh file reference and reloads the render model.
-// Keeps the existing model and metadata intact if the replacement file cannot be loaded.
+// Keeps the existing model and metadata intact if the initial replacement file cannot be loaded,
+// and restores target metadata symmetrically during undo/redo even if a mesh file disappears.
 class UpdateGeometryMeshCommand : public Command {
    public:
     using ModelLoader =
@@ -428,7 +445,10 @@ class UpdateGeometryMeshCommand : public Command {
     void undo() override;
 
    private:
+    // Loads and swaps the render model for resolved_path; returns false without mutating on error.
     bool replaceMesh(const std::string& filename, const std::string& resolved_path);
+    // Unloads the current model and writes filename/resolved_path when replay cannot load from
+    // disk.
     void restoreMetadataAndClearModel(const std::string& filename,
                                       const std::string& resolved_path);
 

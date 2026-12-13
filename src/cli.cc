@@ -19,6 +19,7 @@ namespace cli {
 
 namespace {
 
+// Escapes input for safe embedding inside a JSON string literal.
 std::string jsonEscape(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
@@ -58,6 +59,7 @@ std::string jsonEscape(const std::string& input) {
     return out;
 }
 
+// Returns v widened to double, or 0.0 when v is NaN or infinite (for valid JSON/text output).
 double finiteOrZero(float v) { return std::isfinite(v) ? static_cast<double>(v) : 0.0; }
 
 // Parses a loguru verbosity token such as "INFO", "WARNING", "OFF", or an integer ("2", "-1").
@@ -76,6 +78,7 @@ std::optional<loguru::Verbosity> parseVerbosityToken(const std::string& token) {
     return std::nullopt;
 }
 
+// Returns true if paths a and b refer to the same file on disk (including symlinks/hardlinks).
 bool pathsResolveToSameFile(const std::string& a, const std::string& b) {
     std::error_code ec;
     const std::filesystem::path pa(a);
@@ -93,6 +96,7 @@ bool pathsResolveToSameFile(const std::string& a, const std::string& b) {
     return pa.lexically_normal() == pb.lexically_normal();
 }
 
+// Parsed headless CLI flags and file operands.
 struct Options {
     bool help = false;
     std::optional<loguru::Verbosity> verbosity;
@@ -107,6 +111,7 @@ struct Options {
     std::vector<std::pair<std::string, std::string>> xacro_args;
 };
 
+// Aggregated validation, statistics, and self-collision results for one headless run.
 struct ReportData {
     std::vector<urdf::ValidationMessage> validation_msgs;
     size_t error_count = 0;
@@ -115,21 +120,25 @@ struct ReportData {
     urdf::Robot::CenterOfMass com;
     urdf::SelfCollisionReport collision_report;
 
+    // Returns true when validation found no errors (and no warnings when strict is enabled).
     bool validationOk(bool strict) const {
         return error_count == 0 && (!strict || warning_count == 0);
     }
 
+    // Returns true when no self-collisions occurred and no collision geometries were skipped.
     bool selfCollisionOk() const {
         return collision_report.pairs.empty() && collision_report.skipped_geometries.empty();
     }
 };
 
+// Returns true when val is empty or looks like another flag instead of an option operand.
 bool isMissingOptionOperand(const std::string& val, bool allow_dash) {
     if (val.empty()) return true;
     if (allow_dash && val == "-") return false;
     return val[0] == '-';
 }
 
+// Parses headless CLI flags from args into opt. Returns 0 on success or 2 on usage error.
 int parseOptions(const std::vector<std::string>& args, Options& opt, std::ostream& err) {
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& arg = args[i];
@@ -233,6 +242,7 @@ int parseOptions(const std::vector<std::string>& args, Options& opt, std::ostrea
     return 0;
 }
 
+// Writes a runtime error to err and, when --json is active, emits a structured JSON error payload.
 void reportRuntimeError(const Options& opt, const std::string& message, std::ostream& out,
                         std::ostream& err) {
     err << "Error: " << message << '\n';
@@ -245,6 +255,7 @@ void reportRuntimeError(const Options& opt, const std::string& message, std::ost
     }
 }
 
+// Loads a URDF or expands a .xacro input file for headless inspection; returns nullptr on failure.
 urdf::RobotPtr loadRobotForCli(const Options& opt, std::string& error_out) {
     if (editor::isXacroPath(opt.input_file)) {
         const urdf::XacroResult xres = urdf::expandXacroFile(opt.input_file, opt.xacro_args);
@@ -269,6 +280,7 @@ urdf::RobotPtr loadRobotForCli(const Options& opt, std::string& error_out) {
     return *res.value;
 }
 
+// Reads joint positions from a YAML file and applies them to robot; returns false on error.
 bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string& error_out) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(pose_file, ec)) {
@@ -298,6 +310,7 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
     return true;
 }
 
+// Serializes the requested validation, stats, and self-collision results to out as JSON.
 void writeJsonReport(const Options& opt, const urdf::Robot& robot, const ReportData& data, bool ok,
                      std::ostream& out) {
     out << "{\n"
@@ -370,6 +383,7 @@ void writeJsonReport(const Options& opt, const urdf::Robot& robot, const ReportD
     out << "\n}\n";
 }
 
+// Writes human-readable validation, stats, and self-collision results to out.
 void writeTextReport(const Options& opt, const urdf::Robot& robot, const ReportData& data,
                      std::ostream& out) {
     if (opt.validate) {

@@ -41,6 +41,7 @@ constexpr const char* kModName = "Cmd";
 constexpr const char* kModName = "Ctrl";
 #endif
 
+// Returns true if target matches root_joint or any link/joint inside its child subtree.
 static bool subtreeContainsNode(const urdf::JointNodePtr& root_joint,
                                 const urdf::TreeNodePtr& target) {
     if (!root_joint || !target) return false;

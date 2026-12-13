@@ -25,12 +25,14 @@ using std::string;
 constexpr float kDefaultGeometrySize = 1.0F;
 constexpr int kMeshSubdivisions = 32;
 
+// Multiplies matrices in standard mathematical order (left * right).
 static inline Matrix MatMul(const Matrix& left, const Matrix& right) {
     // raylib's MatrixMultiply arguments are reversed relative to the
     // mathematical expression: MatrixMultiply(a, b) computes b * a.
     return MatrixMultiply(right, left);
 }
 
+// Returns the local scale transform for a Mesh geometry, or identity for primitives.
 static Matrix geometryLocalTransform(const Geometry& geometry) {
     const auto mesh = std::dynamic_pointer_cast<Mesh>(geometry.type);
     if (!mesh) return MatrixIdentity();
@@ -255,6 +257,7 @@ Robot::Robot(LinkNodePtr root, const std::map<std::string, Material>& materials)
 
 namespace {
 
+// Recursively unloads all visual and collision GPU models rooted at link.
 void unloadLinkTree(const LinkNodePtr& link, Robot& robot) {
     if (!link) return;
     for (Model& mod : link->visual_models) {
@@ -498,11 +501,13 @@ void Robot::loadTextureForMaterial(const std::string& name, const Material& mat)
 
 namespace {
 
+// Returns true if model was loaded with embedded mesh materials (tagged via kEmbeddedMaterialFlag).
 bool hasEmbeddedMaterials(const Model& model) {
     return model.materialCount > 0 && model.materials != nullptr &&
            model.materials[0].params[0] == kEmbeddedMaterialFlag;
 }
 
+// Applies color and texture to the diffuse map of every material slot on model.
 void applyDiffuseToModel(Model& model, Color color, Texture2D texture) {
     for (int m = 0; m < model.materialCount; ++m) {
         if (model.materials[m].maps == nullptr) continue;
@@ -511,6 +516,7 @@ void applyDiffuseToModel(Model& model, Color color, Texture2D texture) {
     }
 }
 
+// Restores previously snapshotted per-material diffuse maps onto model.
 void restoreDiffuseMaps(Model& model, const std::vector<MaterialMap>& saved) {
     const size_t count = std::min(static_cast<size_t>(model.materialCount), saved.size());
     for (size_t m = 0; m < count; ++m) {
@@ -626,6 +632,7 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
 
 namespace {
 
+// Draws model (solid or wireframe), flipping backface culling for negatively scaled transforms.
 void drawModelWithCull(const Model& model, Color tint, bool wires) {
     if (model.meshCount <= 0) return;
     const bool flipped = MatrixDeterminant(model.transform) < 0.0F;

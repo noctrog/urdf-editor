@@ -15,6 +15,7 @@
 
 namespace {
 
+// Suggests a (find, replace) naming pair from link's name, falling back to its parent joint name.
 std::pair<std::string, std::string> suggestMirrorNamingForLink(const urdf::LinkNodePtr& link,
                                                                urdf::MirrorAxis axis) {
     auto suggested = urdf::suggestMirrorNaming(link->link.name, axis);
@@ -26,11 +27,13 @@ std::pair<std::string, std::string> suggestMirrorNamingForLink(const urdf::LinkN
     return suggested;
 }
 
+// Returns the printf-style slider format string for joint using the active unit display setting.
 const char* jointValueFormat(const urdf::Joint& joint, bool display_degrees) {
     if (joint.type == urdf::Joint::kPrismatic) return "%.3f m";
     return display_degrees ? "%.1f deg" : "%.3f rad";
 }
 
+// Formats a multi-line tooltip listing skipped collision geometries (capped at 8 entries).
 std::string formatSkippedCollisionTooltip(const std::vector<std::string>& skipped) {
     std::string tip = "Skipped collision geometries (could not be evaluated):";
     constexpr size_t kMaxShown = 8;

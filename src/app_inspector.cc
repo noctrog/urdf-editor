@@ -28,6 +28,7 @@ constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
 constexpr float kMinGeometryDim = 0.001F;
 
+// Wraps an ImGui widget with snapshot-on-activate / commit-on-deactivate undo command recording.
 template <typename T, typename Snapshot, typename DrawFn>
 void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
                   std::function<T*()> resolver, DrawFn&& draw,
@@ -46,6 +47,7 @@ void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
     }
 }
 
+// Draws a collapsible optional URDF section with undoable create and delete buttons.
 template <typename T, typename DrawFieldsFn>
 void drawOptionalSection(CommandBuffer& cmd_buf, const char* section_label,
                          const char* create_label, const char* delete_label, std::optional<T>& opt,

@@ -10,6 +10,7 @@
 #include <set>
 #include <utility>
 
+// Releases a visual or collision model via the owning Robot when available, then zeroes mod.
 static void unloadTargetModel(bool is_visual, urdf::Robot* robot, Model& mod) {
     if (is_visual && robot) {
         robot->unloadVisualModel(mod);
@@ -21,6 +22,7 @@ static void unloadTargetModel(bool is_visual, urdf::Robot* robot, Model& mod) {
     }
 }
 
+// Recursively releases all visual and collision GPU models in subtree_root.
 static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
                                 urdf::Robot* robot = nullptr) {
     if (!subtree_root) return;
@@ -37,6 +39,7 @@ static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
     }
 }
 
+// Returns true if geom can be instantiated into a render model (verifying mesh files exist).
 static bool canGenerateModel(const urdf::GeometryType* geom) {
     if (!geom) return false;
     if (const auto* mesh = dynamic_cast<const urdf::Mesh*>(geom)) {
@@ -46,11 +49,13 @@ static bool canGenerateModel(const urdf::GeometryType* geom) {
     return true;
 }
 
+// Generates a visual or collision model for geom, returning an empty Model if unavailable.
 static Model generateModelSafely(const urdf::GeometryTypePtr& geom, bool is_visual = true) {
     if (!canGenerateModel(geom.get())) return Model{};
     return is_visual ? geom->generateGeometry() : geom->generateCollisionGeometry();
 }
 
+// Assigns shader to every material slot on model.
 static void applyShaderToModel(Model& model, const Shader& shader) {
     if (model.materials == nullptr) return;
     for (int m = 0; m < model.materialCount; ++m) {
@@ -84,6 +89,7 @@ void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
     mod->transform = t;
 }
 
+// Returns true if reparenting joint beneath new_parent would introduce a cycle in the tree.
 static bool createsCycle(const urdf::JointNodePtr& joint, const urdf::LinkNodePtr& new_parent) {
     if (!joint || !new_parent) return false;
     urdf::LinkNodePtr cur = new_parent;
@@ -296,6 +302,7 @@ void JointChangeParentCommand::undo() {
     if (robot_) robot_->forwardKinematics();
 }
 
+// Returns base or a numbered "base_N" variant not present in existing.
 static std::string makeUniqueName(const std::string& base, const std::set<std::string>& existing) {
     if (existing.count(base) == 0) return base;
     for (int i = 1;; ++i) {
@@ -664,6 +671,7 @@ void RenameMaterialCommand::undo() { renameMaterial(new_name_, old_name_); }
 
 namespace {
 
+// Generates visual/collision GPU models and applies shader/materials across a newly built subtree.
 void buildSubtreeModels(const urdf::LinkNodePtr& root_link, const urdf::RobotPtr& robot,
                         const Shader& shader) {
     std::deque<urdf::LinkNodePtr> deq{root_link};

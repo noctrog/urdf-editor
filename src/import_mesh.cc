@@ -134,6 +134,8 @@ Mesh LoadMeshFromAssimp(const aiMesh* mesh) {
 
 namespace {
 
+// Extracts an embedded or file-backed diffuse/base-color texture reference from mat into out.
+// Returns true if a usable texture payload or existing file path was found.
 bool extractDiffuseTexture(const aiScene* scene, const aiMaterial* mat,
                            const std::filesystem::path& mesh_dir, ImportedMaterialData& out) {
     aiString tex_path;
@@ -203,6 +205,7 @@ bool extractDiffuseTexture(const aiScene* scene, const aiMaterial* mat,
     return false;
 }
 
+// Uploads the diffuse texture described by mat to the GPU, returning an empty Texture2D if none.
 Texture2D loadImportedTexture(const ImportedMaterialData& mat) {
     if (!mat.texture_path.empty()) {
         return LoadTexture(mat.texture_path.c_str());

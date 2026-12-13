@@ -57,6 +57,7 @@ bool tryParseVec4(const char* s, Vector4& vec) {
     return true;
 }
 
+// Strips leading and trailing ASCII whitespace from raw (returning "" for null).
 static std::string trimAscii(const char* raw) {
     if (!raw) return "";
     std::string s(raw);
@@ -67,6 +68,7 @@ static std::string trimAscii(const char* raw) {
     return s.substr(start, end - start);
 }
 
+// Returns true if dir contains a ROS package.xml whose <name> matches package_name.
 static bool isRequestedPackage(const std::filesystem::path& dir, const std::string& package_name) {
     if (package_name.empty()) return false;
     std::error_code ec;
@@ -78,6 +80,7 @@ static bool isRequestedPackage(const std::filesystem::path& dir, const std::stri
     return trimAscii(manifest.child("package").child("name").text().as_string()) == package_name;
 }
 
+// Splits a platform PATH-style environment variable and invokes fn until it returns true.
 template <typename Fn>
 static void forEachEnvPathEntry(const char* env_var, Fn&& fn) {
     const char* raw = std::getenv(env_var);
@@ -168,11 +171,14 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
     return (fs::path(urdf_dir) / mesh_filename).string();
 }
 
+// Parses <color> and <texture> child elements of mat_node into mat; returns an error string or "".
 static std::string parseMaterialFields(const pugi::xml_node& mat_node, Material& mat);
+// Internal link parser supporting promoted anonymous inline materials via anonymous_material_names.
 static ParseResult<Link> parseLinkInternal(
     const pugi::xml_node& xml_node, const std::string& urdf_dir,
     const std::map<const void*, std::string>* anonymous_material_names);
 
+// Generates a unique synthetic material name for an unnamed inline <visual><material> element.
 static std::string makeAnonymousInlineMaterialName(const std::map<std::string, Material>& materials,
                                                    size_t& counter) {
     std::string name;
@@ -182,6 +188,7 @@ static std::string makeAnonymousInlineMaterialName(const std::map<std::string, M
     return name;
 }
 
+// Builds a validated Robot tree and global material table from a parsed URDF XML document.
 static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
                                                const std::string& urdf_dir) {
     pugi::xml_node robot_el = doc.document_element();

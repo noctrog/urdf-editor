@@ -68,50 +68,65 @@ struct Origin {
 // Defines the common interface for renderable URDF geometry primitives.
 struct GeometryType {
     virtual ~GeometryType() = default;
+    // Generates the GPU-backed raylib render model for this geometry.
     virtual Model generateGeometry() = 0;
     // Generates geometry suitable for collision wireframes (skips embedded visual materials).
     virtual Model generateCollisionGeometry() { return generateGeometry(); }
+    // Returns a deep copy of this geometry, or nullptr when cloning is delegated to
+    // cloneGeometry().
     virtual std::shared_ptr<GeometryType> clone() const { return nullptr; }
 };
 
 // Represents a URDF box with dimensions along the local X, Y, and Z axes.
 struct Box : public GeometryType {
+    // Creates a unit cube (1 x 1 x 1 m).
     Box();
+    // Parses space-separated "x y z" box dimensions in meters.
     Box(const char* size);
+    // Creates a box with the given X, Y, and Z dimensions in meters.
     Box(const Vector3& size);
     virtual ~Box() = default;
 
     Vector3 size;
 
+    // Generates a raylib cube model with this box's dimensions.
     virtual Model generateGeometry() override;
 };
 
 // Represents a URDF cylinder aligned with its local Z axis.
 struct Cylinder : public GeometryType {
+    // Creates a default cylinder (radius 0.5 m, length 1.0 m).
     Cylinder();
+    // Parses string radius and length attributes in meters.
     Cylinder(const char* radius, const char* length);
     virtual ~Cylinder() = default;
 
     float radius;
     float length;
 
+    // Generates a centered Z-aligned raylib cylinder model.
     virtual Model generateGeometry() override;
 };
 
 // Represents a URDF sphere centered at its local origin.
 struct Sphere : public GeometryType {
+    // Creates a default sphere (radius 0.5 m).
     Sphere();
+    // Parses a string radius attribute in meters.
     Sphere(const char* radius);
+    // Creates a sphere with the given radius in meters.
     Sphere(float radius);
     virtual ~Sphere() = default;
 
     float radius;
 
+    // Generates a raylib sphere model with this sphere's radius.
     virtual Model generateGeometry() override;
 };
 
 // Represents externally stored mesh geometry and its URDF scale.
 struct Mesh : public GeometryType {
+    // Creates a mesh reference with its URDF filename, resolved filesystem path, and scale.
     Mesh(const char* filename, const std::string& resolved_path = "",
          const Vector3& scale = {1.0f, 1.0f, 1.0f});
     virtual ~Mesh() = default;
@@ -120,7 +135,9 @@ struct Mesh : public GeometryType {
     std::string resolved_path;
     Vector3 scale{1.0f, 1.0f, 1.0f};
 
+    // Loads the mesh with embedded materials/textures for visual rendering.
     virtual Model generateGeometry() override;
+    // Loads mesh geometry only (skipping embedded materials/textures) for collision wireframes.
     virtual Model generateCollisionGeometry() override;
 };
 
@@ -291,7 +308,9 @@ struct OriginRef {
     Kind kind = Kind::kNone;
     size_t index = 0;
 
+    // Returns true if this reference targets an inertial, visual, or collision slot.
     bool isValid() const { return kind != Kind::kNone; }
+    // Resets this reference to kNone.
     void clear() {
         kind = Kind::kNone;
         index = 0;
@@ -614,7 +633,9 @@ struct ParseResult {
     std::optional<T> value;
     std::string error;
 
+    // Returns true when parsing succeeded and value is populated.
     bool ok() const { return value.has_value(); }
+    // Contextual boolean conversion equivalent to ok().
     explicit operator bool() const { return ok(); }
 };
 
@@ -633,35 +654,46 @@ bool exportRobot(const Robot& robot, const std::string& out_filename);
 // Returns the document's <robot> root node, including namespace-tolerant matches.
 pugi::xml_node findRoot(const pugi::xml_document& doc);
 
-// Parses XML nodes into editor data structures, returning descriptive errors on failure.
-//
-// File-relative geometry references are resolved against urdf_dir.
+// Parses a <link> XML element into a Link, resolving relative geometry paths against urdf_dir.
 ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
+// Parses a <joint> XML element into a Joint, validating required attributes and joint type.
 ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node);
+// Parses an optional <inertial> XML element into an Inertial value.
 ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_node);
+// Parses an optional <origin> XML element into an Origin value.
 ParseResult<std::optional<Origin>> parseOrigin(const pugi::xml_node& xml_node);
+// Parses a <geometry> XML element, resolving relative mesh paths against urdf_dir.
 ParseResult<Geometry> parseGeometry(const pugi::xml_node& xml_node,
                                     const std::string& urdf_dir = "");
+// Parses an optional <material> XML element into a Material value.
 ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& xml_node);
 
-// Converts XML nodes to editor data structures.
-//
-// File-relative geometry references are resolved against urdf_dir.
+// Converts a <link> XML node into a Link (best-effort wrapper around parseLink()).
 Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
+// Converts a <joint> XML node into a Joint (best-effort wrapper around parseJoint()).
 Joint xmlNodeToJoint(const pugi::xml_node& xml_node);
 
+// Converts an <inertial> XML node into an optional Inertial.
 std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node);
+// Converts an <origin> XML node into an optional Origin.
 std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node);
+// Converts a <geometry> XML node into a Geometry, resolving relative mesh paths against urdf_dir.
 Geometry xmlNodeToGeometry(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
+// Converts a <material> XML node into an optional Material.
 std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& xml_node);
 
-// Serializes editor data structures into existing XML nodes.
+// Serializes a Link into an existing <link> XML node.
 void linkToXmlNode(pugi::xml_node& xml_node, const Link& link);
+// Serializes a Joint into an existing <joint> XML node.
 void jointToXmlNode(pugi::xml_node& xml_node, const Joint& joint);
 
+// Serializes an Inertial into an existing <inertial> XML node.
 void inertialToXmlNode(pugi::xml_node& xml_node, const Inertial& inertial);
+// Serializes an Origin into an existing <origin> XML node.
 void originToXmlNode(pugi::xml_node& xml_node, const Origin& origin);
+// Serializes a Geometry into an existing <geometry> XML node.
 void geometryToXmlNode(pugi::xml_node& xml_node, const Geometry& geometry);
+// Serializes a Material into an existing <material> XML node.
 void materialToXmlNode(pugi::xml_node& xml_node, const Material& material);
 
 }  // namespace urdf

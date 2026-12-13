@@ -35,6 +35,7 @@ namespace {
 constexpr int kXacroTimeoutMs = 15000;
 constexpr size_t kMaxOutputBytes = 64U * 1024U * 1024U;
 
+// Outcome of running an external subprocess with captured stdout/stderr and timeout handling.
 struct ProcessResult {
     bool not_found = false;
     bool timed_out = false;
@@ -45,6 +46,7 @@ struct ProcessResult {
     std::string spawn_error_msg;
 };
 
+// Strips leading and trailing ASCII whitespace characters from s.
 std::string trimWhitespace(std::string s) {
     auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
     while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
@@ -52,6 +54,7 @@ std::string trimWhitespace(std::string s) {
     return s;
 }
 
+// Recursively walks node collecting distinct <xacro:arg> declarations in document order.
 void collectXacroArgs(const pugi::xml_node& node, std::set<std::string>& seen,
                       std::vector<XacroArg>& out) {
     for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
@@ -69,6 +72,7 @@ void collectXacroArgs(const pugi::xml_node& node, std::set<std::string>& seen,
 
 #ifdef _WIN32
 
+// Converts a UTF-8 string into a Windows UTF-16 std::wstring.
 std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     const int needed =
@@ -79,10 +83,12 @@ std::wstring utf8ToWide(const std::string& s) {
     return out;
 }
 
+// Converts a UTF-8 path string to a std::filesystem::path using wide characters on Windows.
 std::filesystem::path toFsPath(const std::string& utf8_path) {
     return std::filesystem::path(utf8ToWide(utf8_path));
 }
 
+// Move-disabled RAII wrapper around a Win32 HANDLE that closes valid handles on destruction.
 struct ScopedHandle {
     HANDLE h = nullptr;
 
@@ -92,12 +98,14 @@ struct ScopedHandle {
     ScopedHandle& operator=(const ScopedHandle&) = delete;
     ~ScopedHandle() { reset(); }
 
+    // Closes any currently held handle and replaces it with next.
     void reset(HANDLE next = nullptr) {
         if (h != nullptr && h != INVALID_HANDLE_VALUE) {
             CloseHandle(h);
         }
         h = next;
     }
+    // Returns true if the stored handle is neither null nor INVALID_HANDLE_VALUE.
     bool valid() const { return h != nullptr && h != INVALID_HANDLE_VALUE; }
 };
 
@@ -126,6 +134,7 @@ std::wstring quoteWinArg(const std::wstring& arg) {
     return quoted;
 }
 
+// Drains a Win32 pipe handle into out until EOF, capping stored bytes at kMaxOutputBytes.
 void readWinPipe(HANDLE handle, std::string& out) {
     std::array<char, 4096> buf{};
     DWORD bytes_read = 0;
@@ -139,6 +148,7 @@ void readWinPipe(HANDLE handle, std::string& out) {
     }
 }
 
+// Spawns argv directly via CreateProcessW (no shell), capturing stdout/stderr with a timeout.
 ProcessResult runProcess(const std::vector<std::string>& argv) {
     ProcessResult res;
     if (argv.empty()) {
@@ -251,10 +261,12 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
 
 #else
 
+// Converts a UTF-8 path string to a std::filesystem::path on POSIX platforms.
 std::filesystem::path toFsPath(const std::string& utf8_path) {
     return std::filesystem::path(utf8_path);
 }
 
+// Move-disabled RAII wrapper around a POSIX file descriptor.
 struct ScopedFd {
     int fd = -1;
 
@@ -264,6 +276,7 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
     ~ScopedFd() { reset(); }
 
+    // Closes any open descriptor and replaces it with next.
     void reset(int next = -1) {
         if (fd >= 0) close(fd);
         fd = next;
@@ -279,6 +292,7 @@ bool makePipe(ScopedFd& read_end, ScopedFd& write_end) {
     return true;
 }
 
+// Spawns argv directly via fork/execvp (no shell), capturing stdout/stderr with a timeout.
 ProcessResult runProcess(const std::vector<std::string>& argv) {
     ProcessResult res;
     if (argv.empty()) {
@@ -488,6 +502,7 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
 
 #endif
 
+// Returns true when a fallback Python xacro invocation failed because python/xacro is absent.
 bool isMissingXacroFallback(const ProcessResult& proc) {
     if (proc.not_found) return true;
     if (proc.exit_code == 0) return false;

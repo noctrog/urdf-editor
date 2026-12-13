@@ -105,6 +105,7 @@ class App {
     //   A post-edit callback suitable for an undoable property widget.
     std::function<void()> materialUpdateAction(const std::string& material_name);
 
+    // Standard camera viewpoints selectable via menu or numpad shortcuts.
     enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
 
     // Updates camera orbit, pan, zoom, and trackpad gestures from viewport input.
@@ -186,15 +187,20 @@ class App {
     // Draws position and Euler-angle controls for an origin.
     void originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolver);
 
-    // Draws controls for optional URDF properties and creates/removes them on demand.
+    // Draws create/edit/delete controls for an optional visual or collision name.
     void menuName(std::optional<std::string>& name,
                   const std::function<std::optional<std::string>*()>& resolver);
+    // Draws create/edit/delete controls for an optional visual or collision origin.
     void menuOrigin(std::optional<urdf::Origin>& origin,
                     const std::function<std::optional<urdf::Origin>*()>& resolver);
+    // Draws material assignment controls for one visual element on link.
     void menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index);
+    // Draws geometry type selector and dimension/mesh controls for a visual or collision slot.
     void menuGeometry(const ModelTarget& target);
 
+    // Draws inertial mass, origin, inertia tensor, and geometry-based auto-compute controls.
     void menuPropertiesInertial(const urdf::LinkNodePtr& link_node);
+    // Draws inspector controls for collision element i on link_node.
     void menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i);
 
     static constexpr float kMinSidePanelWidth = 220.0F;
@@ -361,16 +367,19 @@ class App {
     void inputAngleUndoable(const char* base_label, const char* id, float& rad_value,
                             bool is_angular, const char* deg_suffix = "deg", float step = 0,
                             float step_fast = 0, std::function<void()> post_action = nullptr);
-    // Draws an undoable three-component floating-point input.
+    // Draws an undoable three-component floating-point input bound to a stable Vector3 reference.
     void inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt = "%.3f",
                              std::function<void()> post_action = nullptr);
+    // Draws an undoable three-component input backed by a container-safe Vector3* resolver.
     void inputFloat3UndoableWithResolver(const char* label, Vector3& vec,
                                          std::function<Vector3*()> resolver,
                                          const char* fmt = "%.3f",
                                          std::function<void()> post_action = nullptr);
-    // Draws an undoable text input.
+    // Draws an undoable text input bound to a stable std::string reference.
     void inputTextUndoable(const char* label, std::string& str,
                            std::function<void()> post_action = nullptr);
+    // Draws an undoable text input backed by a container-safe std::string* resolver and optional
+    // hint.
     void inputTextUndoableWithResolver(const char* label, std::string& str,
                                        std::function<std::string*()> resolver,
                                        std::function<void()> post_action = nullptr,

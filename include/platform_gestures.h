@@ -19,11 +19,14 @@ PlatformGestureDelta consumePlatformGestures(void);
 // Unregisters the native gesture monitors.
 void removePlatformGestures(void);
 #else
+// No-op trackpad gesture stubs on platforms without native AppKit gesture monitors.
 static inline void installPlatformGestures(void) {}
+// Returns a zeroed PlatformGestureDelta on platforms without native gesture monitors.
 static inline PlatformGestureDelta consumePlatformGestures(void) {
     PlatformGestureDelta zero = {0.0F, 0.0F, 0};
     return zero;
 }
+// No-op monitor teardown stub on platforms without native gesture monitors.
 static inline void removePlatformGestures(void) {}
 #endif
 

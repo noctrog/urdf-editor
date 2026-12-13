@@ -41,8 +41,10 @@ Inertia computeInertia(float mass, const GeometryTypePtr& geometry) {
 
 namespace {
 
+// Returns true if v is strictly positive and finite.
 bool isPositiveFinite(float v) { return std::isfinite(v) && v > 0.0F; }
 
+// Returns true if all three components of v are finite.
 bool isFiniteVec3(Vector3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
@@ -73,6 +75,7 @@ struct ScopedMeshList {
 
     ~ScopedMeshList() { release(); }
 
+    // Frees heap-allocated raylib mesh buffers when owned by this ScopedMeshList.
     void release() {
         if (!owned) return;
         for (::Mesh& m : meshes) {
@@ -86,6 +89,7 @@ struct ScopedMeshList {
         owned = false;
     }
 
+    // Borrows meshes from loaded_model when provided, or loads CPU meshes from mesh_geom's file.
     static ScopedMeshList fromGeometry(const Mesh& mesh_geom, const Model* loaded_model) {
         ScopedMeshList list;
         if (loaded_model != nullptr) {
@@ -158,12 +162,14 @@ Inertia rotateInertia(const Inertia& inertia, const Matrix& rot) {
                    cleanOff(out[1][2]));
 }
 
+// Axis-aligned bounding box in a geometry's local coordinate frame.
 struct LocalBounds {
     bool valid = false;
     Vector3 min_pt{};
     Vector3 max_pt{};
 };
 
+// Computes the axis-aligned local bounding box over all finite scaled vertices in meshes.
 LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 scale) {
     LocalBounds out;
     out.min_pt = {FLT_MAX, FLT_MAX, FLT_MAX};
@@ -180,6 +186,7 @@ LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 
     return out;
 }
 
+// Computes the local axis-aligned bounding box for any URDF primitive or mesh geometry.
 LocalBounds computeGeometryLocalBounds(const GeometryTypePtr& geometry, const Model* loaded_model) {
     LocalBounds out;
     if (!geometry) return out;
@@ -497,6 +504,7 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
 
 namespace {
 
+// World-space oriented bounding box or sphere used for pairwise self-collision SAT checks.
 struct WorldCollisionShape {
     Vector3 center{};
     Vector3 axes[3]{};
@@ -505,6 +513,7 @@ struct WorldCollisionShape {
     bool is_sphere = false;
 };
 
+// Transforms the 8 corners of local by world_mat and expands stats's world bounding box.
 void expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotStats& stats) {
     if (!local.valid) return;
     const float xs[2] = {local.min_pt.x, local.max_pt.x};
@@ -532,6 +541,7 @@ void expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotS
     }
 }
 
+// Tests whether sphere sph strictly penetrates oriented box obb beyond contact tolerance eps.
 bool testSphereVsObb(const WorldCollisionShape& sph, const WorldCollisionShape& obb, float eps) {
     const Vector3 d = Vector3Subtract(sph.center, obb.center);
     Vector3 closest = obb.center;
@@ -543,6 +553,7 @@ bool testSphereVsObb(const WorldCollisionShape& sph, const WorldCollisionShape& 
     return dist + eps < sph.bound_radius;
 }
 
+// Performs the 15-axis Separating Axis Theorem overlap test between OBBs a and b with margin eps.
 bool testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, float eps) {
     float r[3][3];
     float abs_r[3][3];
@@ -596,6 +607,7 @@ bool testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, fl
     return true;
 }
 
+// Broad-phase sphere check followed by narrow-phase sphere/OBB overlap test between a and b.
 bool shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShape& b) {
     constexpr float kContactEps = 1e-4F;
     const float center_dist = Vector3Distance(a.center, b.center);

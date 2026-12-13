@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+// Entry point: dispatches to the headless CLI when CLI flags are present, otherwise runs the GUI.
 auto main(int argc, char* argv[]) -> int {
     try {
         if (cli::shouldRunHeadless(argc, argv)) {

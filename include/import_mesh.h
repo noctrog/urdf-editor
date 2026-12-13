@@ -35,26 +35,57 @@ struct ImportedScene {
 // Generates a closed cylinder centered at the origin.
 //
 // Args:
-//   radius: Radius of the cylinder's circular cross-section.
-//   height: Extent along the Z axis.
+//   radius: Radius of the cylinder's circular cross-section in meters.
+//   height: Extent along the Z axis in meters.
 //   slices: Number of radial segments.
+//
+// Returns:
+//   CPU-side raylib Mesh ready for UploadMesh() or CPU bounds analysis.
 Mesh GenMeshCenteredCylinder(float radius, float height, int slices);
 
-// Converts one Assimp mesh into raylib's mesh representation.
+// Converts one Assimp mesh into raylib's CPU-side mesh representation.
+//
+// Args:
+//   mesh: Non-null Assimp mesh to convert.
+//
+// Returns:
+//   Raylib Mesh with heap-allocated vertex/normal/texcoord/index buffers.
 Mesh LoadMeshFromAssimp(const aiMesh* mesh);
 
 // Imports all meshes and, when load_materials is true, embedded material/texture metadata.
+//
+// Args:
+//   filename: Path to a mesh asset supported by Assimp (e.g. .stl, .obj, .dae).
+//   load_materials: Whether to extract per-material diffuse colors and texture references.
+//
+// Returns:
+//   CPU-side meshes, material indices, and extracted material data.
 ImportedScene LoadSceneFromFile(const std::string& filename, bool load_materials = true);
 
 // Imports every mesh (geometry only, no materials or textures) from a supported model file.
+//
+// Args:
+//   filename: Path to a mesh asset supported by Assimp.
+//
+// Returns:
+//   Vector of CPU-side raylib meshes.
 std::vector<Mesh> LoadMeshesFromFile(const std::string& filename);
 
 // Imports a model file, optionally loading embedded materials/textures onto its submeshes.
+//
+// Args:
+//   filename: Path to a mesh asset supported by Assimp.
+//   load_materials: Whether to load embedded colors/textures and tag the model with
+//     kEmbeddedMaterialFlag.
+//
+// Returns:
+//   GPU-uploaded raylib Model. Release visuals owned by a Robot via Robot::unloadVisualModel().
 Model LoadModelFromFile(const std::string& filename, bool load_materials = true);
 
-// Unloads any non-default diffuse GPU textures currently bound to model (e.g. imported mesh
-// textures) and then calls raylib's UnloadModel(), without unloading the shared shader.
-// Call Robot::restoreModelMaterials(model) first if model may reference shared URDF textures.
+// Releases imported diffuse GPU textures owned by model (when tagged with kEmbeddedMaterialFlag),
+// unloads the raylib Model without freeing any shared shader, and zeroes model.
+// For visuals owned by a Robot, prefer Robot::unloadVisualModel() so backed-up embedded materials
+// are restored and borrowed URDF textures are detached first.
 void UnloadModelWithImportedTextures(Model& model);
 
 #endif  // IMPORT_MESH_H

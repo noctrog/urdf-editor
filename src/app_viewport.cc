@@ -53,6 +53,7 @@ const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
 constexpr float kGizmoSnapTranslation = 0.05F;
 constexpr float kGizmoSnapRotationRad = 15.0F * DEG2RAD;
 
+// Draws a Z-up ground reference grid on the XY plane centered at the origin.
 void drawGridZUp(int slices, float spacing) {
     int half_slices = slices / 2;
 
@@ -83,13 +84,14 @@ void drawGridZUp(int slices, float spacing) {
     rlEnd();
 }
 
+// Draws RGB world coordinate axes of the given length from the origin (+X red, +Y green, +Z blue).
 void drawWorldAxes(float length) {
     DrawLine3D(Vector3Zero(), {length, 0.0F, 0.0F}, RED);
     DrawLine3D(Vector3Zero(), {0.0F, length, 0.0F}, GREEN);
     DrawLine3D(Vector3Zero(), {0.0F, 0.0F, length}, BLUE);
 }
 
-// Pan the camera right and up in the camera's screen plane, keeping the target in sync.
+// Pans the camera right and up in the camera's screen plane, keeping the target in sync.
 void cameraPan(Camera3D* camera, float dx, float dy) {
     const Vector3 right = GetCameraRight(camera);
     const Vector3 up = Vector3Normalize(
@@ -99,7 +101,7 @@ void cameraPan(Camera3D* camera, float dx, float dy) {
     camera->target = Vector3Add(camera->target, delta);
 }
 
-// Orbit the camera around its target by yaw and pitch deltas.
+// Orbits the camera around its target by yaw and pitch deltas in radians.
 void cameraOrbit(Camera3D* camera, float dx, float dy) {
     CameraYaw(camera, dx, true);
     CameraPitch(camera, dy, true, true, false);
@@ -131,6 +133,7 @@ struct ScopedNoDepthTest {
     ScopedNoDepthTest& operator=(const ScopedNoDepthTest&) = delete;
 };
 
+// Draws model solid, temporarily flipping backface culling when its transform has negative det.
 void drawModelWithCull(const Model& model, Color tint) {
     if (model.meshCount <= 0) return;
     const bool flipped = MatrixDeterminant(model.transform) < 0.0F;
@@ -145,7 +148,7 @@ void drawModelWithCull(const Model& model, Color tint) {
     }
 }
 
-// Compute the center of the combined bounding box of all meshes in a model.
+// Computes the center of the combined local bounding box across all meshes in model.
 Vector3 getModelBoundingBoxCenter(const Model& model) {
     BoundingBox bbox = GetMeshBoundingBox(model.meshes[0]);
     for (int i = 1; i < model.meshCount; i++) {

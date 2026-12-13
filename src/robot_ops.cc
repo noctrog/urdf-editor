@@ -34,6 +34,7 @@ GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) {
     return nullptr;
 }
 
+// Returns base or a uniquely numbered suffix variant not present in existing.
 static std::string deduplicateName(const std::string& base, const std::set<std::string>& existing,
                                    const std::string& suffix = "_copy") {
     if (existing.count(base) == 0) return base;
@@ -47,6 +48,7 @@ static std::string deduplicateName(const std::string& base, const std::set<std::
 
 namespace {
 
+// Returns the per-axis reflection sign vector (+1 or -1) for mirroring across axis.
 Vector3 mirrorSigns(MirrorAxis axis) {
     switch (axis) {
         case MirrorAxis::kX:
@@ -59,16 +61,18 @@ Vector3 mirrorSigns(MirrorAxis axis) {
     return {1.0F, -1.0F, 1.0F};
 }
 
+// Snaps near-zero floating-point noise to positive 0.0f.
 float cleanZero(float v) { return (std::fabs(v) < 1e-7F) ? 0.0F : v; }
 
+// Returns true if s is a two-character prefix marker such as "l_" or "r_".
 bool isShortPrefixMarker(const std::string& s) { return s.size() == 2 && s[1] == '_'; }
 
+// Returns true if s is a two-character suffix marker such as "_l" or "_r".
 bool isShortSuffixMarker(const std::string& s) { return s.size() == 2 && s[0] == '_'; }
 
+// Locale-independent ASCII character classification helpers for token boundary matching.
 bool isAsciiAlpha(char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; }
-
 bool isAsciiLower(char c) { return std::islower(static_cast<unsigned char>(c)) != 0; }
-
 bool isAsciiUpper(char c) { return std::isupper(static_cast<unsigned char>(c)) != 0; }
 
 // Checks whether haystack[pos..pos+needle.size()) sits on clean token boundaries (underscore,
@@ -102,6 +106,7 @@ bool containsMirrorToken(const std::string& haystack, const std::string& needle)
     return false;
 }
 
+// Shared implementation for cloneSubtree() and mirrorSubtree() (mirrors when mirror_opts != null).
 JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
                               const RobotPtr& robot, const MirrorOptions* mirror_opts) {
     if (!source || !attach_parent || !robot) return nullptr;

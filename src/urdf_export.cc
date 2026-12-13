@@ -10,6 +10,7 @@
 
 namespace urdf {
 
+// Populates out_doc with the <robot> XML tree (links, joints, materials, and preserved extensions).
 static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc) {
     const LinkNodePtr root_node = robot.getRoot();
 
