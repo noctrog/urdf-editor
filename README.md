@@ -16,7 +16,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 # Features
 
 - Create new robots or load existing URDF files (File dialog, drag-and-drop, or Open Recent)
-- Interactive robot tree with drag-and-drop to reparent joints, subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
+- Interactive robot tree with drag-and-drop to reparent joints, right-click context menu (`Create Joint`, `Duplicate`, `Mirror Subtree...`, `Delete`), subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
 - Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
@@ -63,21 +63,27 @@ cmake --build build -j$(sysctl -n hw.ncpu)
 
 # Usage
 
-## Camera Controls
+## Camera & Gizmo Controls
 
-| Input                                          | Action          |
-|------------------------------------------------|-----------------|
-| Middle mouse drag / two-finger scroll          | Orbit           |
-| Shift + middle mouse drag / Shift + scroll     | Pan             |
+The top-right viewport HUD also provides one-click **Persp/Ortho**, **Iso**, **Front**, **Right**, and **Top** buttons.
+
+| Input                                          | Action                             |
+|------------------------------------------------|------------------------------------|
+| Middle mouse drag / two-finger scroll          | Orbit                              |
+| Shift + middle mouse drag / Shift + scroll     | Pan                                |
 | Ctrl + scroll                                  | Zoom                               |
 | F                                              | Focus selected                     |
 | Home                                           | Reset camera                       |
 | Numpad 0                                       | Isometric view                     |
-| Numpad 1 / Ctrl + Numpad 1                     | Front (+X) / Back (-X) view        |
-| Numpad 3 / Ctrl + Numpad 3                     | Right (-Y) / Left (+Y) view        |
-| Numpad 7 / Ctrl + Numpad 7                     | Top (+Z) / Bottom (-Z) view        |
+| Numpad 1 / Ctrl/Cmd + Numpad 1                 | Front (+X) / Back (-X) view        |
+| Numpad 3 / Ctrl/Cmd + Numpad 3                 | Right (-Y) / Left (+Y) view        |
+| Numpad 7 / Ctrl/Cmd + Numpad 7                 | Top (+Z) / Bottom (-Z) view        |
 | Numpad 5                                       | Toggle Perspective / Orthographic  |
 | Hold Ctrl (while dragging gizmo)               | Snap to 0.05 m / 15° increments    |
+
+## Robot Tree
+
+Right-click any link or joint in the tree to access quick actions (**Create Joint**, **Duplicate**, **Mirror Subtree...**, **Delete**), or drag a joint onto another link to reparent it.
 
 ## Keyboard Shortcuts
 
