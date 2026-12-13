@@ -12,11 +12,6 @@ FetchContent_Declare(
   GIT_TAG 5.5
 )
 FetchContent_Declare(
-  pugixml
-  GIT_REPOSITORY https://github.com/zeux/pugixml.git
-  GIT_TAG v1.15
-)
-FetchContent_Declare(
   loguru
   GIT_REPOSITORY https://github.com/emilk/loguru.git
   GIT_TAG 4adaa185883e3c04da25913579c451d3c32cfac1
@@ -55,10 +50,10 @@ FetchContent_Declare(
   GIT_TAG v5.4.3
 )
 set(LOGURU_WITH_STREAMS TRUE)
-FetchContent_MakeAvailable(raylib imgui pugixml loguru nfd fmt assimp)
+FetchContent_MakeAvailable(raylib imgui loguru nfd fmt assimp)
 
 # Mark third-party dependency headers as SYSTEM so -Wextra/-Wshadow stay strict on first-party code.
-foreach(dep_target IN ITEMS raylib pugixml loguru fmt assimp nfd)
+foreach(dep_target IN ITEMS raylib loguru fmt assimp nfd)
     if(TARGET ${dep_target})
         get_target_property(dep_inc ${dep_target} INTERFACE_INCLUDE_DIRECTORIES)
         if(dep_inc)
@@ -120,6 +115,13 @@ add_library(rlimgui STATIC third_party/src/rlImGui.cc)
 target_include_directories(rlimgui SYSTEM PUBLIC third_party/include)
 target_link_libraries(rlimgui PUBLIC raylib imgui)
 
+# Reuse Assimp's bundled header-only pugixml to avoid ODR and MSVC LNK2005
+# conflicts between Assimp's ColladaParser and a separate static pugixml build.
+add_library(pugixml_headers INTERFACE)
+target_include_directories(pugixml_headers SYSTEM INTERFACE
+    ${assimp_SOURCE_DIR}/contrib/pugixml/src
+)
+
 # Core URDF data model, I/O, mesh import, validation, and undo/redo commands.
 add_library(urdf_core STATIC
     src/command.cc
@@ -136,7 +138,7 @@ target_include_directories(urdf_core
 target_include_directories(urdf_core SYSTEM PRIVATE
     ${raylib_SOURCE_DIR}/src/external
 )
-target_link_libraries(urdf_core PUBLIC raylib raygizmo pugixml loguru fmt assimp)
+target_link_libraries(urdf_core PUBLIC raylib raygizmo pugixml_headers loguru fmt assimp)
 target_compile_options(urdf_core PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
 if(MSVC)
     target_compile_definitions(urdf_core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
