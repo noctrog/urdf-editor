@@ -19,12 +19,19 @@ jobs:
         include:
           - runner: ubuntu-24.04
             asset_name: urdf-editor-linux-x86_64
+            archive_ext: tar.gz
           - runner: ubuntu-24.04-arm
             asset_name: urdf-editor-linux-aarch64
+            archive_ext: tar.gz
           - runner: macos-15-intel
             asset_name: urdf-editor-macos-x86_64
+            archive_ext: tar.gz
           - runner: macos-15
             asset_name: urdf-editor-macos-arm64
+            archive_ext: tar.gz
+          - runner: windows-latest
+            asset_name: urdf-editor-windows-x86_64
+            archive_ext: zip
 
     steps:
       - name: Check out the repository
@@ -53,9 +60,10 @@ jobs:
           -DBUILD_SHARED_LIBS=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --config Release --parallel
 
-      - name: Package binary
+      - name: Package binary (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           package_dir="dist/${{ matrix.asset_name }}"
@@ -64,11 +72,21 @@ jobs:
           cp LICENSE README.md "$package_dir/"
           tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
 
+      - name: Package binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $packageDir = "dist/${{ matrix.asset_name }}"
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item "build/Release/urdf-editor.exe" "$packageDir/"
+          Copy-Item "LICENSE", "README.md" "$packageDir/"
+          Compress-Archive -Path $packageDir -DestinationPath "dist/${{ matrix.asset_name }}.zip"
+
       - name: Upload binary package
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}.tar.gz
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
           if-no-files-found: error
 
   publish-release:
@@ -92,6 +110,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "$GITHUB_REF_NAME" release-assets/*.tar.gz
+          gh release create "$GITHUB_REF_NAME" release-assets/*.tar.gz release-assets/*.zip
           --verify-tag
           --generate-notes
