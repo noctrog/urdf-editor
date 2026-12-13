@@ -5,7 +5,6 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <filesystem>
 #include <random>
@@ -32,6 +31,19 @@ const char* jointValueFormat(const urdf::Joint& joint, bool display_degrees) {
     return display_degrees ? "%.1f deg" : "%.3f rad";
 }
 
+std::string formatSkippedCollisionTooltip(const std::vector<std::string>& skipped) {
+    std::string tip = "Skipped collision geometries (could not be evaluated):";
+    constexpr size_t kMaxShown = 8;
+    const size_t shown = std::min(skipped.size(), kMaxShown);
+    for (size_t i = 0; i < shown; ++i) {
+        tip += "\n  - " + skipped[i];
+    }
+    if (skipped.size() > kMaxShown) {
+        tip += fmt::format("\n  ... and {} more", skipped.size() - kMaxShown);
+    }
+    return tip;
+}
+
 }  // namespace
 
 void App::drawValidationMessage(const urdf::ValidationMessage& msg) {
@@ -42,37 +54,22 @@ void App::drawValidationMessage(const urdf::ValidationMessage& msg) {
     }
 }
 
-std::pair<float, float> App::jointSliderRange(const urdf::Joint& joint) {
-    float min_val = (joint.type == urdf::Joint::kPrismatic) ? -kPrismaticDefaultRange : -PI;
-    float max_val = (joint.type == urdf::Joint::kPrismatic) ? kPrismaticDefaultRange : PI;
-    if (joint.limit && joint.type != urdf::Joint::kContinuous) {
-        const float lo = joint.limit->lower;
-        const float hi = joint.limit->upper;
-        constexpr float kMaxSliderBound = (FLT_MAX * 0.5F) / RAD2DEG;
-        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo && lo >= -kMaxSliderBound &&
-            hi <= kMaxSliderBound && std::isfinite(hi - lo)) {
-            min_val = lo;
-            max_val = hi;
-        }
-    }
-    return {min_val, max_val};
-}
-
 void App::drawJointPoseSlider(const urdf::JointNodePtr& joint, const char* label, bool full_width) {
-    const auto [min_rad, max_rad] = jointSliderRange(joint->joint);
+    const editor::JointRange range = editor::jointMotionRange(joint->joint, kPrismaticDefaultRange);
     const bool use_deg = bDisplayDegrees_ && joint->joint.type != urdf::Joint::kPrismatic;
-    const bool is_mimic = joint->joint.isMimic();
-    if (is_mimic) ImGui::BeginDisabled();
+    const bool disabled = joint->joint.isMimic() || range.locked;
+    if (disabled) ImGui::BeginDisabled();
     if (full_width) ImGui::SetNextItemWidth(-1.0F);
     float display_q = editor::radiansToDisplayAngle(joint->q, use_deg);
-    const float display_min = editor::radiansToDisplayAngle(min_rad, use_deg);
-    const float display_max = editor::radiansToDisplayAngle(max_rad, use_deg);
+    const float display_min = editor::radiansToDisplayAngle(range.min, use_deg);
+    const float display_max = editor::radiansToDisplayAngle(range.max, use_deg);
     if (ImGui::SliderFloat(label, &display_q, display_min, display_max,
                            jointValueFormat(joint->joint, bDisplayDegrees_))) {
+        bJointSweepActive_ = false;
         joint->q = editor::displayAngleToRadians(display_q, use_deg);
         robot_->forwardKinematics();
     }
-    if (is_mimic) ImGui::EndDisabled();
+    if (disabled) ImGui::EndDisabled();
 }
 
 void App::drawValidationPanel() {
@@ -174,33 +171,69 @@ void App::drawStatusBar() {
             const char* proj_str = (camera_.projection == CAMERA_ORTHOGRAPHIC) ? "Ortho" : "Persp";
             const char* unit_str = bDisplayDegrees_ ? "Deg" : "Rad";
             std::string col_str;
+            const bool col_incomplete = !skipped_collision_geometries_.empty();
             if (bCheckSelfCollisions_) {
-                col_str = self_collisions_.empty()
-                              ? "0 collisions"
-                              : fmt::format("{} self-collision{}", self_collisions_.size(),
-                                            self_collisions_.size() == 1 ? "" : "s");
+                if (self_collisions_.empty()) {
+                    col_str = col_incomplete ? "0 collisions (incomplete)" : "0 collisions";
+                } else {
+                    col_str = fmt::format("{} self-collision{}{}", self_collisions_.size(),
+                                          self_collisions_.size() == 1 ? "" : "s",
+                                          col_incomplete ? " (incomplete)" : "");
+                }
             }
+            const bool show_reload_status =
+                !reload_status_msg_.empty() &&
+                (reload_status_is_error_ || GetTime() < reload_status_until_);
+            const char* reload_badge = reload_status_is_error_ ? "Reload failed" : "Reloaded";
+
             const float pad_x = ImGui::GetStyle().FramePadding.x * 2.0F;
             const float item_sp = ImGui::GetStyle().ItemSpacing.x;
+            const float content_max_x = ImGui::GetWindowContentRegionMax().x;
             float right_w = ImGui::CalcTextSize(proj_str).x + pad_x +
                             ImGui::CalcTextSize(unit_str).x + pad_x + item_sp;
+            if (show_reload_status) {
+                right_w += ImGui::CalcTextSize(reload_badge).x + item_sp;
+            }
+            if (bAutoReload_ && !activeDiskPath().empty()) {
+                right_w += ImGui::CalcTextSize("Watch").x + item_sp;
+            }
             if (bGizmoSnap_) {
                 right_w += ImGui::CalcTextSize("Snap").x + item_sp;
             }
             if (bCheckSelfCollisions_) {
                 right_w += ImGui::CalcTextSize(col_str.c_str()).x + pad_x + item_sp;
             }
-            const float start_x = ImGui::GetWindowContentRegionMax().x - right_w;
+            const float start_x = content_max_x - right_w;
             if (start_x > left_edge + 12.0F) {
                 ImGui::SameLine(start_x);
+                if (show_reload_status) {
+                    const ImVec4 col = reload_status_is_error_ ? ImVec4(1.0F, 0.35F, 0.35F, 1.0F)
+                                                               : ImVec4(0.25F, 0.85F, 0.35F, 1.0F);
+                    ImGui::TextColored(col, "%s", reload_badge);
+                    if (reload_status_is_error_ && ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", reload_status_msg_.c_str());
+                    }
+                    ImGui::SameLine();
+                }
+                if (bAutoReload_ && !activeDiskPath().empty()) {
+                    ImGui::TextDisabled("Watch");
+                    ImGui::SameLine();
+                }
                 if (bCheckSelfCollisions_) {
-                    const ImVec4 col = self_collisions_.empty() ? ImVec4(0.25F, 0.85F, 0.35F, 1.0F)
-                                                                : ImVec4(1.0F, 0.3F, 0.35F, 1.0F);
+                    const ImVec4 col = !self_collisions_.empty()
+                                           ? ImVec4(1.0F, 0.3F, 0.35F, 1.0F)
+                                           : (col_incomplete ? ImVec4(1.0F, 0.78F, 0.25F, 1.0F)
+                                                             : ImVec4(0.25F, 0.85F, 0.35F, 1.0F));
                     ImGui::PushStyleColor(ImGuiCol_Text, col);
                     if (ImGui::SmallButton(fmt::format("{}###status_col", col_str).c_str())) {
                         bShowJointStates_ = true;
                     }
                     ImGui::PopStyleColor();
+                    if (col_incomplete && ImGui::IsItemHovered()) {
+                        const std::string tip =
+                            formatSkippedCollisionTooltip(skipped_collision_geometries_);
+                        ImGui::SetTooltip("%s", tip.c_str());
+                    }
                     ImGui::SameLine();
                 }
                 if (bGizmoSnap_) {
@@ -214,6 +247,14 @@ void App::drawStatusBar() {
                 if (ImGui::SmallButton(fmt::format("{}###status_proj", proj_str).c_str())) {
                     toggleCameraProjection();
                 }
+            } else if (show_reload_status && reload_status_is_error_) {
+                // Keep persistent reload failures visible even on narrow viewports.
+                const float badge_w = ImGui::CalcTextSize(reload_badge).x;
+                ImGui::SameLine(std::max(left_edge + 12.0F, content_max_x - badge_w));
+                ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "%s", reload_badge);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", reload_status_msg_.c_str());
+                }
             }
         } else {
             ImGui::TextDisabled("No robot loaded");
@@ -221,6 +262,25 @@ void App::drawStatusBar() {
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
+}
+
+void App::updateJointSweep() {
+    if (!bJointSweepActive_ || !robot_) return;
+    const float dt = std::min(GetFrameTime(), 0.1F);
+    joint_sweep_phase_ = std::fmod(joint_sweep_phase_ + dt * joint_sweep_speed_ * 1.5F, 2.0F * PI);
+
+    bool moved = false;
+    robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (!j->joint.isArticulated() || j->joint.isMimic()) return;
+        const editor::JointRange range = editor::jointMotionRange(j->joint, kPrismaticDefaultRange);
+        j->q = editor::evaluateJointSweepPosition(range.min, range.max, joint_sweep_phase_);
+        moved = true;
+    });
+    if (moved) {
+        robot_->forwardKinematics();
+    } else {
+        bJointSweepActive_ = false;
+    }
 }
 
 void App::drawJointStatesPanel() {
@@ -237,8 +297,14 @@ void App::drawJointStatesPanel() {
             refreshAnalysisCaches();
         }
         if (bCheckSelfCollisions_) {
+            const bool col_incomplete = !skipped_collision_geometries_.empty();
             if (self_collisions_.empty()) {
-                ImGui::TextColored(ImVec4(0.25F, 0.85F, 0.35F, 1.0F), "No self-collisions");
+                if (col_incomplete) {
+                    ImGui::TextColored(ImVec4(1.0F, 0.78F, 0.25F, 1.0F),
+                                       "No self-collisions (incomplete)");
+                } else {
+                    ImGui::TextColored(ImVec4(0.25F, 0.85F, 0.35F, 1.0F), "No self-collisions");
+                }
             } else {
                 ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.35F, 1.0F),
                                    "%zu self-collision%s detected:", self_collisions_.size(),
@@ -268,6 +334,17 @@ void App::drawJointStatesPanel() {
                 }
                 ImGui::EndChild();
             }
+            if (col_incomplete) {
+                ImGui::TextColored(ImVec4(1.0F, 0.78F, 0.25F, 1.0F),
+                                   "Warning: %zu collision geometr%s could not be checked",
+                                   skipped_collision_geometries_.size(),
+                                   skipped_collision_geometries_.size() == 1 ? "y" : "ies");
+                if (ImGui::IsItemHovered()) {
+                    const std::string tip =
+                        formatSkippedCollisionTooltip(skipped_collision_geometries_);
+                    ImGui::SetTooltip("%s", tip.c_str());
+                }
+            }
         }
         ImGui::Separator();
 
@@ -279,14 +356,104 @@ void App::drawJointStatesPanel() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Randomize")) {
+                bJointSweepActive_ = false;
                 static std::mt19937 rng{std::random_device{}()};
                 for (const auto& j : joints) {
                     if (j->joint.isMimic()) continue;
-                    const auto [min_val, max_val] = jointSliderRange(j->joint);
-                    std::uniform_real_distribution<float> dist(min_val, max_val);
-                    j->q = dist(rng);
+                    const editor::JointRange range =
+                        editor::jointMotionRange(j->joint, kPrismaticDefaultRange);
+                    if (range.locked) {
+                        j->q = range.min;
+                    } else {
+                        std::uniform_real_distribution<float> dist(range.min, range.max);
+                        j->q = dist(rng);
+                    }
                 }
                 robot_->forwardKinematics();
+            }
+            ImGui::SameLine();
+            if (bJointSweepActive_) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18F, 0.55F, 0.28F, 1.0F));
+                if (ImGui::Button("Stop Sweep")) {
+                    bJointSweepActive_ = false;
+                }
+                ImGui::PopStyleColor();
+            } else if (ImGui::Button("Sweep")) {
+                bJointSweepActive_ = true;
+            }
+            if (bJointSweepActive_) {
+                ImGui::SetNextItemWidth(-1.0F);
+                ImGui::SliderFloat("##SweepSpeed", &joint_sweep_speed_, 0.2F, 3.0F, "Speed: %.1fx",
+                                   ImGuiSliderFlags_AlwaysClamp);
+            }
+
+            if (ImGui::TreeNode("Poses (YAML / Presets)")) {
+                if (ImGui::SmallButton("Copy YAML")) {
+                    const std::string yaml =
+                        editor::formatJointPositionsYaml(editor::captureJointPositions(*robot_));
+                    ImGui::SetClipboardText(yaml.c_str());
+                    pose_feedback_msg_ = "Copied pose YAML";
+                    pose_feedback_until_ = GetTime() + 2.0;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Paste YAML")) {
+                    const char* clip = ImGui::GetClipboardText();
+                    const auto parsed = editor::parseJointPositionsYaml(clip ? clip : "");
+                    if (parsed.empty()) {
+                        pose_feedback_msg_ = "Clipboard has no valid 'joint: value' lines";
+                    } else {
+                        bJointSweepActive_ = false;
+                        const size_t n = editor::applyJointPositions(*robot_, parsed, true);
+                        pose_feedback_msg_ =
+                            n > 0 ? fmt::format("Applied {} joint{}", n, n == 1 ? "" : "s")
+                                  : "No matching joint names found";
+                    }
+                    pose_feedback_until_ = GetTime() + 2.5;
+                }
+                if (!pose_feedback_msg_.empty() && GetTime() < pose_feedback_until_) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", pose_feedback_msg_.c_str());
+                }
+
+                const float save_btn_w =
+                    ImGui::CalcTextSize("Save").x + ImGui::GetStyle().FramePadding.x * 2.0F;
+                ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x -
+                                                            save_btn_w -
+                                                            ImGui::GetStyle().ItemSpacing.x));
+                const bool enter_save =
+                    ImGui::InputTextWithHint("##PoseName", "Pose name...", &new_pose_name_,
+                                             ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::SameLine();
+                const std::string trimmed_pose = editor::trimWhitespace(new_pose_name_);
+                const bool can_save = !trimmed_pose.empty();
+                if (!can_save) ImGui::BeginDisabled();
+                if ((ImGui::Button("Save") || enter_save) && can_save) {
+                    saved_poses_[trimmed_pose] = editor::captureJointPositions(*robot_);
+                    pose_feedback_msg_ = fmt::format("Saved '{}'", trimmed_pose);
+                    pose_feedback_until_ = GetTime() + 2.0;
+                    new_pose_name_.clear();
+                }
+                if (!can_save) ImGui::EndDisabled();
+
+                std::string pose_to_delete;
+                for (const auto& [pose_name, pose_vals] : saved_poses_) {
+                    ImGui::PushID(pose_name.c_str());
+                    if (ImGui::SmallButton("Apply")) {
+                        bJointSweepActive_ = false;
+                        editor::applyJointPositions(*robot_, pose_vals, true);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("X")) {
+                        pose_to_delete = pose_name;
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(pose_name.c_str());
+                    ImGui::PopID();
+                }
+                if (!pose_to_delete.empty()) {
+                    saved_poses_.erase(pose_to_delete);
+                }
+                ImGui::TreePop();
             }
 
             ImGui::Separator();
@@ -494,7 +661,7 @@ void App::drawXacroArgsModal() {
             pending_xacro_path_.clear();
             pending_xacro_args_list_.clear();
             ImGui::CloseCurrentPopup();
-            loadXacroFile(path, overrides);
+            loadDocumentFromDisk(path, /*is_xacro=*/true, overrides);
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {

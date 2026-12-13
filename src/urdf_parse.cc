@@ -200,9 +200,9 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     std::map<std::string, Material> materials;
     for (pugi::xml_node mat : robot_el.children("material")) {
         auto mat_res = parseMaterial(mat);
-        if (!mat_res) return {std::nullopt, mat_res.error};
-        if (*mat_res.value) {
-            materials.insert({(*mat_res.value)->name, **mat_res.value});
+        if (!mat_res.value) return {std::nullopt, mat_res.error};
+        if (const auto& parsed_mat = *mat_res.value) {
+            materials.insert({parsed_mat->name, *parsed_mat});
         }
     }
 
@@ -225,9 +225,9 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
                     materials.insert({mat.name, std::move(mat)});
                 } else {
                     auto mat_res = parseMaterial(mat_node);
-                    if (!mat_res) return {std::nullopt, mat_res.error};
-                    if (*mat_res.value) {
-                        materials.insert({(*mat_res.value)->name, **mat_res.value});
+                    if (!mat_res.value) return {std::nullopt, mat_res.error};
+                    if (const auto& parsed_mat = *mat_res.value) {
+                        materials.insert({parsed_mat->name, *parsed_mat});
                     }
                 }
             }
@@ -263,7 +263,7 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     std::map<std::string, Link> link_hash;
     for (const pugi::xml_node& link_node : robot_el.children("link")) {
         auto link_res = parseLinkInternal(link_node, urdf_dir, &anonymous_material_names);
-        if (!link_res) return {std::nullopt, link_res.error};
+        if (!link_res.value) return {std::nullopt, link_res.error};
         Link& l = *link_res.value;
         if (link_hash.find(l.name) != link_hash.end()) {
             return {std::nullopt, fmt::format("Duplicate link name '{}'", l.name)};
@@ -279,7 +279,7 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
     std::map<std::string, std::vector<Joint>> joint_p_hash;
     for (const pugi::xml_node& joint_node : robot_el.children("joint")) {
         auto joint_res = parseJoint(joint_node);
-        if (!joint_res) return {std::nullopt, joint_res.error};
+        if (!joint_res.value) return {std::nullopt, joint_res.error};
         const Joint& j = *joint_res.value;
         if (link_hash.find(j.parent) == link_hash.end()) {
             return {std::nullopt, fmt::format("Joint '{}' references unknown parent link '{}'",
@@ -512,9 +512,15 @@ ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node) {
     const char* joint_name = name_attr.as_string();
 
     pugi::xml_attribute type_attr = xml_node.attribute("type");
-    if (!type_attr || std::strlen(type_attr.as_string()) == 0) {
+    const std::string joint_type = type_attr ? type_attr.as_string() : "";
+    if (joint_type.empty()) {
         return {std::nullopt,
                 fmt::format("Joint '{}': missing required 'type' attribute", joint_name)};
+    }
+    if (joint_type != "revolute" && joint_type != "continuous" && joint_type != "prismatic" &&
+        joint_type != "fixed" && joint_type != "floating" && joint_type != "planar") {
+        return {std::nullopt,
+                fmt::format("Joint '{}': unknown joint type '{}'", joint_name, joint_type)};
     }
 
     pugi::xml_node parent_node = xml_node.child("parent");

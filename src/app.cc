@@ -173,6 +173,7 @@ Rectangle App::getViewportRect() const {
 
 void App::update() {
     command_buffer_.execute();
+    updateJointSweep();
     updateWindowTitle();
     refreshAnalysisCaches();
 
@@ -244,6 +245,7 @@ void App::drawMenu() {
         }
     }
 
+    pollAutoReload();
     handleShortcuts();
     drawToolbar();
     drawSideMenu();
@@ -420,6 +422,7 @@ void App::draw() {
 }
 
 void App::guardUnsavedChanges(std::function<void()> action) {
+    command_buffer_.execute();
     if (command_buffer_.isDirty()) {
         discard_action_ = std::move(action);
         pending_discard_ = true;
@@ -492,6 +495,22 @@ void App::newRobot() {
     robot_->setShader(shader_);
     current_file_path_.clear();
     loaded_xacro_source_.clear();
+    loaded_xacro_args_.clear();
+    bJointSweepActive_ = false;
+    saved_poses_.clear();
+    watched_file_mtime_.reset();
+    resetAutoReloadBackoff();
+    clearReloadStatus();
+}
+
+const std::string& App::activeDiskPath() const {
+    return !current_file_path_.empty() ? current_file_path_ : loaded_xacro_source_;
+}
+
+void App::resetAutoReloadBackoff() {
+    failed_reload_mtime_.reset();
+    failed_reload_attempts_ = 0;
+    next_auto_reload_retry_ = 0.0;
 }
 
 void App::queueLoadError(std::string message, bool missing_xacro) {
@@ -501,21 +520,86 @@ void App::queueLoadError(std::string message, bool missing_xacro) {
     pending_load_error_ = true;
 }
 
+void App::clearReloadStatus() {
+    reload_status_msg_.clear();
+    reload_status_is_error_ = false;
+    reload_status_until_ = 0.0;
+}
+
+void App::reportLoadError(std::string message, bool silent, bool missing_xacro) {
+    if (silent) {
+        reload_status_msg_ = std::move(message);
+        reload_status_is_error_ = true;
+        reload_status_until_ = 0.0;  // Persist until the next successful reload or file change.
+    } else {
+        queueLoadError(std::move(message), missing_xacro);
+    }
+}
+
 void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_path,
-                              const std::string& xacro_source) {
+                              const std::string& xacro_source,
+                              std::optional<std::filesystem::file_time_type> loaded_mtime,
+                              bool record_recent) {
+    const std::string prev_disk_path = activeDiskPath();
     clearSelection();
     command_buffer_.reset();
+    bJointSweepActive_ = false;
     robot_ = std::move(new_robot);
+    robot_->setShader(shader_);
     robot_->buildGeometry();
     robot_->forwardKinematics();
-    robot_->setShader(shader_);
     current_file_path_ = file_path;
     loaded_xacro_source_ = xacro_source;
-    recordRecentFile(!file_path.empty() ? file_path : xacro_source);
+    if (xacro_source.empty()) {
+        loaded_xacro_args_.clear();
+    }
+    const std::string& disk_path = activeDiskPath();
+    if (disk_path != prev_disk_path) {
+        saved_poses_.clear();
+    }
+    watched_file_mtime_ = loaded_mtime ? loaded_mtime : editor::queryFileMtime(disk_path);
+    resetAutoReloadBackoff();
+    clearReloadStatus();
+    if (record_recent) {
+        recordRecentFile(disk_path);
+    }
+}
+
+bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
+                               const std::vector<std::pair<std::string, std::string>>& xacro_args,
+                               bool silent_errors, bool record_recent) {
+    const auto pre_load_mtime = editor::queryFileMtime(path);
+    if (is_xacro) {
+        const urdf::XacroResult xacro_res = urdf::expandXacroFile(path, xacro_args);
+        if (!xacro_res.ok) {
+            reportLoadError(xacro_res.error, silent_errors, xacro_res.executable_not_found);
+            return false;
+        }
+        const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
+        auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
+        if (!res.value) {
+            reportLoadError(res.error, silent_errors);
+            return false;
+        }
+        loaded_xacro_args_ = xacro_args;
+        // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting
+        // .xacro.
+        activateLoadedRobot(*res.value, "", path, pre_load_mtime, record_recent);
+        return true;
+    }
+
+    auto res = urdf::buildRobot(path.c_str());
+    if (!res.value) {
+        reportLoadError(res.error, silent_errors);
+        return false;
+    }
+    activateLoadedRobot(*res.value, path, "", pre_load_mtime, record_recent);
+    return true;
 }
 
 void App::loadFile(const std::string& path) {
-    if (editor::isXacroPath(path)) {
+    const bool is_xacro = editor::isXacroPath(path);
+    if (is_xacro) {
         const std::vector<urdf::XacroArg> args = urdf::parseXacroArgs(path);
         if (!args.empty()) {
             pending_xacro_path_ = path;
@@ -528,35 +612,90 @@ void App::loadFile(const std::string& path) {
             pending_xacro_args_ = true;
             return;
         }
-        loadXacroFile(path);
-        return;
     }
-
-    auto res = urdf::buildRobot(path.c_str());
-    if (!res.value) {
-        queueLoadError(res.error);
-        return;
-    }
-    activateLoadedRobot(*res.value, path, "");
+    loadDocumentFromDisk(path, is_xacro, {}, /*silent_errors=*/false, /*record_recent=*/true);
 }
 
-void App::loadXacroFile(const std::string& path,
-                        const std::vector<std::pair<std::string, std::string>>& args) {
-    const urdf::XacroResult xacro_res = urdf::expandXacroFile(path, args);
-    if (!xacro_res.ok) {
-        queueLoadError(xacro_res.error, xacro_res.executable_not_found);
+bool App::reloadCurrentFile(bool silent_errors) {
+    const std::string path = activeDiskPath();
+    if (path.empty()) return false;
+
+    // Snapshot joint poses and current selection by name so reloading keeps inspection context.
+    std::map<std::string, float> saved_q;
+    std::string selected_name;
+    bool selected_is_link = false;
+    bool selected_is_joint = false;
+    if (robot_) {
+        saved_q = editor::captureJointPositions(*robot_);
+        if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
+            selected_name = link->link.name;
+            selected_is_link = true;
+        } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+            selected_name = joint->joint.name;
+            selected_is_joint = true;
+        }
+    }
+
+    const bool is_xacro = !loaded_xacro_source_.empty() && current_file_path_.empty();
+    const auto saved_args = loaded_xacro_args_;
+    const bool loaded = loadDocumentFromDisk(path, is_xacro, saved_args, silent_errors,
+                                             /*record_recent=*/false);
+
+    if (loaded && robot_) {
+        editor::applyJointPositions(*robot_, saved_q, true);
+        if (selected_is_link) {
+            robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
+                if (!selected_node_ && l->link.name == selected_name) selectNode(l);
+            });
+        } else if (selected_is_joint) {
+            robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                if (!selected_node_ && j->joint.name == selected_name) selectNode(j);
+            });
+        }
+        reload_status_msg_ = "Reloaded";
+        reload_status_is_error_ = false;
+        reload_status_until_ = GetTime() + 2.5;
+    }
+    return loaded;
+}
+
+void App::pollAutoReload() {
+    if (!bAutoReload_) return;
+    const std::string& path = activeDiskPath();
+    if (path.empty() || command_buffer_.isDirty()) return;
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_ || ImGui::IsAnyItemActive()) {
         return;
     }
 
-    const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
-    auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
-    if (!res.value) {
-        queueLoadError(res.error);
-        return;
+    const double now = GetTime();
+    constexpr double kPollIntervalSec = 0.5;
+    if (now - last_auto_reload_poll_ < kPollIntervalSec) return;
+    last_auto_reload_poll_ = now;
+
+    const auto current_mtime = editor::queryFileMtime(path);
+    if (!current_mtime) return;
+    if (watched_file_mtime_ && *current_mtime == *watched_file_mtime_) return;
+
+    constexpr int kMaxAutoReloadRetries = 3;
+    if (failed_reload_mtime_ && *current_mtime == *failed_reload_mtime_) {
+        if (failed_reload_attempts_ > kMaxAutoReloadRetries || now < next_auto_reload_retry_) {
+            return;
+        }
+    } else {
+        resetAutoReloadBackoff();
     }
 
-    // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting .xacro.
-    activateLoadedRobot(*res.value, "", path);
+    if (!reloadCurrentFile(/*silent_errors=*/true)) {
+        // Retry with bounded exponential backoff on the same timestamp to recover from transient
+        // partial writes or xacro include saves, without spamming disk forever on persistent
+        // syntax errors.
+        failed_reload_mtime_ = current_mtime;
+        ++failed_reload_attempts_;
+        const double delay =
+            std::min(4.0, 0.5 * static_cast<double>(1 << std::min(failed_reload_attempts_ - 1, 3)));
+        next_auto_reload_retry_ = now + delay;
+    }
 }
 
 void App::openFile() {
@@ -574,9 +713,14 @@ void App::openFile() {
 
 bool App::writeRobotToPath(const std::string& path) {
     if (!robot_) return false;
+    command_buffer_.execute();
     if (exportRobot(*robot_, path)) {
         current_file_path_ = path;
         loaded_xacro_source_.clear();
+        loaded_xacro_args_.clear();
+        watched_file_mtime_ = editor::queryFileMtime(path);
+        resetAutoReloadBackoff();
+        clearReloadStatus();
         command_buffer_.setSavePoint();
         recordRecentFile(path);
         return true;
@@ -588,6 +732,7 @@ bool App::writeRobotToPath(const std::string& path) {
 
 void App::saveToPath(const std::string& path) {
     if (!robot_) return;
+    command_buffer_.execute();
     validation_results_ = robot_->validate();
     if (validation_results_.empty()) {
         if (writeRobotToPath(path)) {
@@ -601,6 +746,7 @@ void App::saveToPath(const std::string& path) {
 
 void App::saveFile() {
     if (!robot_) return;
+    command_buffer_.execute();
     if (!current_file_path_.empty()) {
         saveToPath(current_file_path_);
     } else {
@@ -610,6 +756,7 @@ void App::saveFile() {
 
 void App::saveFileAs() {
     if (!robot_) return;
+    command_buffer_.execute();
     NFD::UniquePath out_path;
     nfdfilteritem_t filter_item[1] = {{"URDF file", "urdf"}};
     nfdresult_t result = NFD::SaveDialog(out_path, filter_item, 1);
@@ -629,6 +776,7 @@ void App::recordRecentFile(const std::string& path) {
 
 void App::resetAllJoints() {
     if (!robot_) return;
+    bJointSweepActive_ = false;
     robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0F; });
     robot_->forwardKinematics();
 }
@@ -658,7 +806,9 @@ void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_) return;
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_ || ImGui::IsAnyItemActive()) {
+        return;
+    }
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Z)) {
         command_buffer_.undo();
@@ -671,6 +821,11 @@ void App::handleShortcuts() {
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_O)) {
         guardUnsavedChanges([this]() { openFile(); });
+    }
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_R)) {
+        if (!activeDiskPath().empty()) {
+            guardUnsavedChanges([this]() { reloadCurrentFile(); });
+        }
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_S)) {
         if (robot_) saveFileAs();
@@ -808,6 +963,18 @@ void App::drawToolbar() {
                 }
             }
 
+            if (ImGui::MenuItem("Reload", fmt::format("{}+R", kModName).c_str(), false,
+                                !activeDiskPath().empty())) {
+                guardUnsavedChanges([this]() { reloadCurrentFile(); });
+            }
+            if (ImGui::MenuItem("Auto-Reload on Change", nullptr, &bAutoReload_)) {
+                if (bAutoReload_) {
+                    watched_file_mtime_ = editor::queryFileMtime(activeDiskPath());
+                    resetAutoReloadBackoff();
+                    last_auto_reload_poll_ = GetTime();
+                }
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Save", fmt::format("{}+S", kModName).c_str(), false,
                                 static_cast<bool>(robot_))) {
                 saveFile();
@@ -938,6 +1105,7 @@ void App::refreshAnalysisCaches() {
     if (!robot_) {
         robot_stats_ = {};
         self_collisions_.clear();
+        skipped_collision_geometries_.clear();
         colliding_links_.clear();
         analysis_robot_ = nullptr;
         return;
@@ -952,15 +1120,19 @@ void App::refreshAnalysisCaches() {
     }
     if (bCheckSelfCollisions_) {
         if (robot_or_state_changed || !analysis_checked_collisions_) {
-            self_collisions_ = urdf::detectSelfCollisions(*robot_);
+            auto report = urdf::detectSelfCollisionsDetailed(*robot_);
+            self_collisions_ = std::move(report.pairs);
+            skipped_collision_geometries_ = std::move(report.skipped_geometries);
             colliding_links_.clear();
             for (const auto& pair : self_collisions_) {
                 if (pair.link_a) colliding_links_.insert(pair.link_a.get());
                 if (pair.link_b) colliding_links_.insert(pair.link_b.get());
             }
         }
-    } else if (!self_collisions_.empty() || !colliding_links_.empty()) {
+    } else if (!self_collisions_.empty() || !skipped_collision_geometries_.empty() ||
+               !colliding_links_.empty()) {
         self_collisions_.clear();
+        skipped_collision_geometries_.clear();
         colliding_links_.clear();
     }
     analysis_robot_ = robot_.get();
@@ -970,6 +1142,10 @@ void App::refreshAnalysisCaches() {
 }
 
 void App::cleanup() {
+    // Release commands and robot GPU resources while the OpenGL context is still alive.
+    clearSelection();
+    command_buffer_.reset();
+    robot_.reset();
     removePlatformGestures();
     unloadSceneTexture();
     UnloadShader(shader_);

@@ -34,7 +34,7 @@ struct ModelTarget {
 
 // Rebuilds a visual or collision primitive model while preserving visual shader and material state.
 void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
-                           const urdf::GeometryTypePtr& geom);
+                           const urdf::GeometryTypePtr& geom, urdf::Robot* robot = nullptr);
 
 // Changes one value and optionally refreshes dependent state after each change.
 //
@@ -99,7 +99,7 @@ class CommandBuffer {
     // Returns whether there is a reverted command to redo.
     bool canRedo() const;
 
-    // Returns whether the history position differs from the saved position.
+    // Returns whether there are pending edits or the history position differs from the save point.
     bool isDirty() const;
     // Marks the current history position as the saved document state.
     void setSavePoint();
@@ -112,7 +112,8 @@ class CommandBuffer {
     std::vector<CommandPtr> executed_commands_;
     std::vector<CommandPtr> new_commands_;
     size_t current_command_;
-    size_t save_point_ = 0;
+    // Unset when an edit branches off after undoing past the last save point.
+    std::optional<size_t> save_point_{0};
     uint64_t revision_ = 0;
 };
 

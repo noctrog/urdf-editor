@@ -1,3 +1,4 @@
+#include <fmt/format.h>
 #include <import_mesh.h>
 #include <raylib.h>
 #include <raymath.h>
@@ -649,9 +650,9 @@ RobotStats computeRobotStats(const Robot& robot) {
     return stats;
 }
 
-std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot) {
-    std::vector<SelfCollisionPair> result;
-    if (!robot.getRoot()) return result;
+SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
+    SelfCollisionReport report;
+    if (!robot.getRoot()) return report;
 
     std::set<std::pair<const LinkNode*, const LinkNode*>> adjacent;
     robot.forEveryJoint([&](const JointNodePtr& joint) {
@@ -677,7 +678,11 @@ std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot) {
             const Model* mod =
                 i < link->collision_models.size() ? &link->collision_models[i] : nullptr;
             const LocalBounds local = computeGeometryLocalBounds(col.geometry.type, mod);
-            if (!local.valid) continue;
+            if (!local.valid) {
+                report.skipped_geometries.push_back(fmt::format(
+                    "Link '{}' collision {}: unreadable or invalid geometry", link->link.name, i));
+                continue;
+            }
 
             const Matrix col_mat = col.origin ? col.origin->toMatrix() : MatrixIdentity();
             const Matrix world_mat = MatrixMultiply(col_mat, link->w_T_l);
@@ -712,6 +717,10 @@ std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot) {
             }
             if (axes_ok && isFiniteVec3(half_v) && isPositiveFinite(shape.bound_radius)) {
                 entry.shapes.push_back(shape);
+            } else {
+                report.skipped_geometries.push_back(
+                    fmt::format("Link '{}' collision {}: non-finite or degenerate transform/bounds",
+                                link->link.name, i));
             }
         }
         if (!entry.shapes.empty()) {
@@ -736,11 +745,15 @@ std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot) {
                 if (hit) break;
             }
             if (hit) {
-                result.push_back(SelfCollisionPair{collidable[i].link, collidable[j].link});
+                report.pairs.push_back(SelfCollisionPair{collidable[i].link, collidable[j].link});
             }
         }
     }
-    return result;
+    return report;
+}
+
+std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot) {
+    return detectSelfCollisionsDetailed(robot).pairs;
 }
 
 PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {

@@ -76,8 +76,6 @@ class App {
     // Draws a preview-only joint position slider using the active Rad/Deg display unit.
     void drawJointPoseSlider(const urdf::JointNodePtr& joint, const char* label,
                              bool full_width = false);
-    // Returns valid slider [min, max] bounds in internal units (radians or meters).
-    static std::pair<float, float> jointSliderRange(const urdf::Joint& joint);
     // Draws a read-only floating window displaying live exported URDF XML.
     void drawXmlPreviewPanel();
     // Draws the bottom robot summary and mode status bar.
@@ -125,14 +123,30 @@ class App {
     void newRobot();
     // Loads a URDF or .xacro file from path, showing an error modal without clobbering state.
     void loadFile(const std::string& path);
-    // Expands and loads a .xacro file using the supplied (name, value) overrides.
-    void loadXacroFile(const std::string& path,
-                       const std::vector<std::pair<std::string, std::string>>& args = {});
+    // Parses (and optionally xacro-expands) a document from disk and activates it on success.
+    bool loadDocumentFromDisk(
+        const std::string& path, bool is_xacro,
+        const std::vector<std::pair<std::string, std::string>>& xacro_args = {},
+        bool silent_errors = false, bool record_recent = true);
+    // Reloads the active URDF or .xacro file from disk, preserving camera, pose, and selection.
+    bool reloadCurrentFile(bool silent_errors = false);
+    // Polls the active disk file's mtime when Auto-Reload is enabled and reloads on change.
+    void pollAutoReload();
+    // Resets auto-reload failure tracking and retry backoff state.
+    void resetAutoReloadBackoff();
+    // Returns the active on-disk source path (current URDF or expanded .xacro source).
+    const std::string& activeDiskPath() const;
     // Activates a newly parsed robot, builds GPU geometry/FK, updates paths, and records history.
-    void activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_path,
-                             const std::string& xacro_source);
+    void activateLoadedRobot(
+        urdf::RobotPtr new_robot, const std::string& file_path, const std::string& xacro_source,
+        std::optional<std::filesystem::file_time_type> loaded_mtime = std::nullopt,
+        bool record_recent = true);
     // Queues the Load Error modal with the given message and optional missing-xacro hint state.
     void queueLoadError(std::string message, bool missing_xacro = false);
+    // Reports a load/reload error either silently in the status bar or via the Load Error modal.
+    void reportLoadError(std::string message, bool silent, bool missing_xacro = false);
+    // Clears any transient reload status badge/error message.
+    void clearReloadStatus();
     // Opens a URDF file after confirming that unsaved work can be discarded.
     void openFile();
     // Saves to the current file path, or delegates to Save As if none is set.
@@ -149,6 +163,8 @@ class App {
     void recordRecentFile(const std::string& path);
     // Resets every joint position q to 0 and recomputes forward kinematics.
     void resetAllJoints();
+    // Advances continuous joint-limit sweep animation when enabled.
+    void updateJointSweep();
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
     // Clones a non-root link subtree via CloneSubtreeCommand with undo selection cleanup.
@@ -185,6 +201,8 @@ class App {
     static constexpr float kStatusBarHeight = 24.0F;
     static constexpr float kPrismaticDefaultRange = 1.0F;
 
+    // Declare robot_ before command_buffer_ so commands referencing robot_ destroy first.
+    std::shared_ptr<urdf::Robot> robot_;
     CommandBuffer command_buffer_;
 
     Camera camera_;
@@ -194,7 +212,6 @@ class App {
     int outline_loc_viewport_ = -1;
     int outline_loc_color_ = -1;
     int outline_loc_center_ = -1;
-    std::shared_ptr<urdf::Robot> robot_;
 
     NFD::Guard nfdguard_;
 
@@ -284,16 +301,36 @@ class App {
     // Cached robot summary statistics and self-collision results.
     urdf::RobotStats robot_stats_;
     std::vector<urdf::SelfCollisionPair> self_collisions_;
+    std::vector<std::string> skipped_collision_geometries_;
     std::set<const urdf::LinkNode*> colliding_links_;
     const urdf::Robot* analysis_robot_ = nullptr;
     uint64_t analysis_cmd_rev_ = 0;
     uint64_t analysis_pose_rev_ = 0;
     bool analysis_checked_collisions_ = false;
 
+    // Joint motion sweep & named pose presets state.
+    bool bJointSweepActive_ = false;
+    float joint_sweep_phase_ = 0.0F;
+    float joint_sweep_speed_ = 1.0F;
+    std::map<std::string, std::map<std::string, float>> saved_poses_;
+    std::string new_pose_name_;
+    std::string pose_feedback_msg_;
+    double pose_feedback_until_ = 0.0;
+
     // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
     std::string initial_file_path_;
     std::string current_file_path_;
     std::string loaded_xacro_source_;
+    std::vector<std::pair<std::string, std::string>> loaded_xacro_args_;
+    bool bAutoReload_{false};
+    std::optional<std::filesystem::file_time_type> watched_file_mtime_;
+    std::optional<std::filesystem::file_time_type> failed_reload_mtime_;
+    int failed_reload_attempts_ = 0;
+    double next_auto_reload_retry_ = 0.0;
+    double last_auto_reload_poll_ = 0.0;
+    std::string reload_status_msg_;
+    bool reload_status_is_error_ = false;
+    double reload_status_until_ = 0.0;
     std::string last_window_title_;
     std::vector<std::string> recent_files_;
     std::filesystem::path recent_files_path_;

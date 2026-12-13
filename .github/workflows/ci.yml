@@ -179,8 +179,8 @@ jobs:
       - name: Generate coverage report
         run: |
           gcovr -r . build-cov \
-            --filter '^src/(command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
-            --filter '^include/(command|editor_utils|robot|xacro)\.h$' \
+            --filter '^src/(cli|command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
+            --filter '^include/(cli|command|editor_utils|robot|xacro)\.h$' \
             --txt-metric line \
             --print-summary \
             --txt build-cov/coverage.txt \

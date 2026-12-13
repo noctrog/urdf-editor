@@ -135,6 +135,7 @@ target_include_directories(pugixml_headers SYSTEM INTERFACE
 
 # Core URDF data model, I/O, mesh import, validation, and undo/redo commands.
 add_library(urdf_core STATIC
+    src/cli.cc
     src/command.cc
     src/import_mesh.cc
     src/robot.cc
@@ -220,6 +221,7 @@ if(BUILD_TESTING)
         tests/test_mirror_subtree.cc
         tests/test_robot_analysis.cc
         tests/test_xacro.cc
+        tests/test_cli.cc
     )
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

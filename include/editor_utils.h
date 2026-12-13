@@ -4,10 +4,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <map>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -178,6 +183,208 @@ inline bool saveRecentFiles(const std::filesystem::path& storage_path,
         out << entry << '\n';
     }
     return out.good();
+}
+
+// Captures the current joint positions (q) for all articulated non-mimic joints by name.
+inline std::map<std::string, float> captureJointPositions(const urdf::Robot& robot) {
+    std::map<std::string, float> positions;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (j->joint.isArticulated() && !j->joint.isMimic()) {
+            positions[j->joint.name] = j->q;
+        }
+    });
+    return positions;
+}
+
+// Applies saved joint positions by name to articulated non-mimic joints, optionally clamping to
+// valid revolute/prismatic limits, and recomputes forward kinematics. Returns matched joint count.
+inline size_t applyJointPositions(urdf::Robot& robot, const std::map<std::string, float>& positions,
+                                  bool clamp_to_limits = true) {
+    size_t applied = 0;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (!j->joint.isArticulated() || j->joint.isMimic()) return;
+        auto it = positions.find(j->joint.name);
+        if (it == positions.end() || !std::isfinite(it->second)) return;
+        float val = it->second;
+        if (clamp_to_limits &&
+            (j->joint.type == urdf::Joint::kRevolute || j->joint.type == urdf::Joint::kPrismatic)) {
+            if (const auto& lim = j->joint.limit; lim && lim->upper >= lim->lower) {
+                val = std::clamp(val, lim->lower, lim->upper);
+            }
+        }
+        j->q = val;
+        ++applied;
+    });
+    if (applied > 0) {
+        robot.forwardKinematics();
+    }
+    return applied;
+}
+
+// Queries a file's last-write timestamp without throwing; returns std::nullopt on error.
+inline std::optional<std::filesystem::file_time_type> queryFileMtime(const std::string& path) {
+    if (path.empty()) return std::nullopt;
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(std::filesystem::path(path), ec);
+    if (ec) return std::nullopt;
+    return mtime;
+}
+
+// Trims leading and trailing ASCII whitespace from s.
+inline std::string trimWhitespace(std::string s) {
+    const auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), [&](char c) {
+                return !is_space(static_cast<unsigned char>(c));
+            }));
+    s.erase(std::find_if(s.rbegin(), s.rend(),
+                         [&](char c) { return !is_space(static_cast<unsigned char>(c)); })
+                .base(),
+            s.end());
+    return s;
+}
+
+// Motion bounds for an articulated joint in internal units (radians or meters).
+struct JointRange {
+    float min = 0.0F;
+    float max = 0.0F;
+    bool locked = false;
+};
+
+// Returns the physical motion bounds for a joint in internal units (radians or meters).
+// Respects locked limits (lower == upper) so sliders, sweeps, and randomization share one
+// consistent source of truth.
+inline JointRange jointMotionRange(const urdf::Joint& joint, float default_prismatic_range = 1.0F) {
+    float min_val = (joint.type == urdf::Joint::kPrismatic) ? -default_prismatic_range : -PI;
+    float max_val = (joint.type == urdf::Joint::kPrismatic) ? default_prismatic_range : PI;
+    bool locked = false;
+    if (joint.limit && joint.type != urdf::Joint::kContinuous) {
+        const float lo = joint.limit->lower;
+        const float hi = joint.limit->upper;
+        constexpr float kMaxBound = (FLT_MAX * 0.5F) / RAD2DEG;
+        if (std::isfinite(lo) && std::isfinite(hi) && hi >= lo && lo >= -kMaxBound &&
+            hi <= kMaxBound && std::isfinite(hi - lo)) {
+            min_val = lo;
+            max_val = hi;
+            locked = (hi == lo);
+        }
+    }
+    return {min_val, max_val, locked};
+}
+
+// Evaluates a smooth sinusoidal sweep position between min_val and max_val at phase_rad.
+inline float evaluateJointSweepPosition(float min_val, float max_val, float phase_rad) {
+    if (!(max_val > min_val)) return min_val;
+    const float mid = 0.5F * min_val + 0.5F * max_val;
+    const float half = 0.5F * max_val - 0.5F * min_val;
+    return mid + half * std::sin(phase_rad);
+}
+
+// Serializes a map of joint positions to a simple "joint_name: value" YAML snippet.
+inline std::string formatJointPositionsYaml(const std::map<std::string, float>& positions) {
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss.precision(9);
+    for (const auto& [name, val] : positions) {
+        const bool needs_quote =
+            name.empty() || std::isspace(static_cast<unsigned char>(name.front())) != 0 ||
+            std::isspace(static_cast<unsigned char>(name.back())) != 0 || name.front() == '-' ||
+            name.find_first_of(":#\"'\\") != std::string::npos;
+        if (needs_quote) {
+            oss << '"';
+            for (char c : name) {
+                if (c == '"' || c == '\\') oss << '\\';
+                oss << c;
+            }
+            oss << '"';
+        } else {
+            oss << name;
+        }
+        oss << ": " << (val == 0.0F ? 0.0F : val) << '\n';
+    }
+    return oss.str();
+}
+
+// Parses "joint_name: value" YAML lines using locale-independent numeric parsing
+// (ignoring comments, blank lines, and invalid numbers).
+inline std::map<std::string, float> parseJointPositionsYaml(const std::string& text) {
+    std::string input = text;
+    if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
+        static_cast<unsigned char>(input[1]) == 0xBB &&
+        static_cast<unsigned char>(input[2]) == 0xBF) {
+        input.erase(0, 3);
+    }
+
+    auto stripCommentOutsideQuotes = [](const std::string& raw) -> std::string {
+        char quote = '\0';
+        bool escaped = false;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const char c = raw[i];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (quote == '"' && c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (quote != '\0') {
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '#') {
+                return raw.substr(0, i);
+            }
+        }
+        return raw;
+    };
+
+    auto unquoteKey = [](std::string key) -> std::string {
+        if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+            std::string unescaped;
+            unescaped.reserve(key.size() - 2);
+            for (size_t i = 1; i + 1 < key.size(); ++i) {
+                if (key[i] == '\\' && i + 2 < key.size()) {
+                    ++i;
+                }
+                unescaped.push_back(key[i]);
+            }
+            return unescaped;
+        }
+        if (key.size() >= 2 && key.front() == '\'' && key.back() == '\'') {
+            return key.substr(1, key.size() - 2);
+        }
+        return key;
+    };
+
+    std::map<std::string, float> out;
+    std::istringstream iss(input);
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = trimWhitespace(stripCommentOutsideQuotes(line));
+        if (line.empty()) continue;
+        if (line.size() >= 2 && line[0] == '-' &&
+            std::isspace(static_cast<unsigned char>(line[1]))) {
+            line = trimWhitespace(line.substr(2));
+        }
+
+        // Use rfind so namespaced or quoted joint names containing ':' still split cleanly.
+        const size_t colon = line.rfind(':');
+        if (colon == std::string::npos) continue;
+        const std::string key = unquoteKey(trimWhitespace(line.substr(0, colon)));
+        const std::string val_str = trimWhitespace(line.substr(colon + 1));
+        if (key.empty() || val_str.empty()) continue;
+
+        std::istringstream num_in(val_str);
+        num_in.imbue(std::locale::classic());
+        float val = 0.0F;
+        char trailing = '\0';
+        if ((num_in >> val) && !(num_in >> trailing) && std::isfinite(val)) {
+            out[key] = val;
+        }
+    }
+    return out;
 }
 
 }  // namespace editor

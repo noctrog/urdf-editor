@@ -12,6 +12,7 @@
 #include <pugixml.hpp>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,8 @@ struct Origin {
 struct GeometryType {
     virtual ~GeometryType() = default;
     virtual Model generateGeometry() = 0;
+    // Generates geometry suitable for collision wireframes (skips embedded visual materials).
+    virtual Model generateCollisionGeometry() { return generateGeometry(); }
     virtual std::shared_ptr<GeometryType> clone() const { return nullptr; }
 };
 
@@ -118,6 +121,7 @@ struct Mesh : public GeometryType {
     Vector3 scale{1.0f, 1.0f, 1.0f};
 
     virtual Model generateGeometry() override;
+    virtual Model generateCollisionGeometry() override;
 };
 
 using GeometryTypePtr = std::shared_ptr<GeometryType>;
@@ -377,6 +381,12 @@ class Robot {
     void buildGeometry();
     // Applies the link's material references to its generated visual models.
     void updateMaterial(const LinkNodePtr& link);
+    // Refreshes material and texture bindings across subtree_root and all its descendants.
+    void updateSubtreeMaterials(const LinkNodePtr& subtree_root);
+    // Restores any backed-up embedded mesh materials on model before unloading.
+    void restoreModelMaterials(Model& model);
+    // Restores backed-up embedded materials, detaches shared URDF textures, and releases model.
+    void unloadVisualModel(Model& model);
 
     // Writes a human-readable representation of the link/joint hierarchy to stdout.
     void printTree() const;
@@ -443,6 +453,8 @@ class Robot {
     void loadTextures();
     // Replaces the GPU texture for one material after its texture path changes.
     void reloadTexture(const std::string& material_name);
+    // Unloads and removes a cached GPU texture when a material is deleted.
+    void unloadTexture(const std::string& material_name);
     // Moves a cached GPU texture entry when a material is renamed.
     void renameTexture(const std::string& old_name, const std::string& new_name);
 
@@ -454,10 +466,11 @@ class Robot {
 
     LinkNodePtr root_;
 
-    Shader visual_shader_;
+    Shader visual_shader_{};
 
     std::map<std::string, Material> materials_;
     std::map<std::string, Texture2D> loaded_textures_;
+    std::unordered_map<const ::Material*, std::vector<MaterialMap>> embedded_material_backups_;
     std::string name_{"robot"};
     // Raw XML is retained because the editor does not otherwise model transmissions.
     std::vector<std::string> transmissions_;
@@ -531,6 +544,15 @@ struct SelfCollisionPair {
     LinkNodePtr link_a;
     LinkNodePtr link_b;
 };
+
+// Detailed self-collision result including any collision geometries that could not be evaluated.
+struct SelfCollisionReport {
+    std::vector<SelfCollisionPair> pairs;
+    std::vector<std::string> skipped_geometries;
+};
+
+// Detects overlapping collision geometries between non-adjacent links and reports skipped shapes.
+SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot);
 
 // Detects overlapping collision geometries between non-adjacent links using OBB/sphere SAT tests.
 std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot);

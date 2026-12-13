@@ -18,16 +18,18 @@ stack and is platform agnostic, you only need a C++17 compiler.
 # Features
 
 - Create new robots or load existing URDF / `.xacro` files (File dialog, drag-and-drop, or Open Recent; `.xacro` expands via the optional `xacro` CLI with `<xacro:arg>` overrides and saves safely as `.urdf`)
+- Reload from disk (`Ctrl/Cmd+R`) and optional **Auto-Reload on Change** (preserves camera, joint poses, and selection while iterating on `.urdf` / `.xacro` files externally)
 - Interactive robot tree with drag-and-drop to reparent joints, right-click context menu (`Create Joint`, `Duplicate`, `Mirror Subtree...`, `Delete`), subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, per-link/total Center of Mass with principal inertia boxes, and live self-collision highlighting
-- Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`, live self-collision check), plus `View -> Display Angles in Degrees`
+- Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`, continuous **Sweep**, YAML Copy/Paste & named pose presets, live self-collision check), plus `View -> Display Angles in Degrees`
 - Live URDF XML Preview panel (`View -> URDF XML Preview`) with one-click copy, and bottom robot summary status bar (links, joints, DOF, total mass, bounding box)
 - Camera presets (Isometric, Front/Back/Left/Right/Top/Bottom) and Perspective/Orthographic toggle
 - Edit joint properties: type, axis, dynamics, limits, mimic, calibration, safety controller
 - Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
-- Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`)
+- Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`) preserving mesh-embedded `.dae`/`.obj` colors & textures when no URDF `<material>` overrides them
+- Headless CLI mode (`--validate`, `--strict`, `--stats`, `--self-collision`, `--pose`, `--xacro-arg`, `--export-urdf`, `--json`) for CI pipelines without a display server
 - Full undo/redo for all operations
 - Save to URDF with built-in validation
 
@@ -122,6 +124,7 @@ Right-click any link or joint in the tree to access quick actions (**Create Join
 |----------------------|---------------------------------------|
 | Ctrl/Cmd + N         | New robot                             |
 | Ctrl/Cmd + O         | Open URDF file                        |
+| Ctrl/Cmd + R         | Reload active URDF / `.xacro` from disk |
 | Ctrl/Cmd + S         | Save URDF file                        |
 | Ctrl/Cmd + Shift + S | Save URDF file as...                  |
 | Ctrl/Cmd + J         | Create joint (when a link is selected)|
@@ -131,6 +134,23 @@ Right-click any link or joint in the tree to access quick actions (**Create Join
 | Ctrl/Cmd + Z         | Undo                                  |
 | Ctrl/Cmd + Y         | Redo                                  |
 | Ctrl/Cmd + Shift + Z | Redo                                  |
+
+## Headless CLI Mode
+
+Run validation, stats, self-collision checks, or `.xacro`-to-URDF export directly in scripts or CI pipelines without opening a GUI window:
+
+```bash
+# Validate, print robot stats, and check self-collisions
+./build/urdf-editor --validate --stats --self-collision resources/r2d2.urdf
+
+# Machine-readable JSON output with a YAML pose file and strict warning checks
+./build/urdf-editor --validate --strict --stats --self-collision --pose pose.yaml --json robot.urdf
+
+# Expand a .xacro file with overrides and write a standalone URDF
+./build/urdf-editor --xacro-arg prefix=left_ --export-urdf out.urdf robot.urdf.xacro
+```
+
+Run `./build/urdf-editor --help` for the full flag list.
 
 # Mesh Path Resolution
 

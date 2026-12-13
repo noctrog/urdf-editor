@@ -129,3 +129,100 @@ TEST_CASE("editor angle display unit conversion round-trips cleanly") {
     CHECK(back.y == doctest::Approx(rpy.y));
     CHECK(back.z == doctest::Approx(rpy.z));
 }
+
+TEST_CASE("editor joint pose capture, apply, YAML round-trip, and sweep math") {
+    const std::string xml = R"(
+        <robot name="pose_bot">
+            <link name="base"/>
+            <link name="arm"/>
+            <link name="finger"/>
+            <link name="fixed_tip"/>
+            <joint name="shoulder" type="revolute">
+                <parent link="base"/><child link="arm"/>
+                <limit lower="-1.0" upper="1.0" effort="10" velocity="1"/>
+            </joint>
+            <joint name="mimic_finger" type="revolute">
+                <parent link="arm"/><child link="finger"/>
+                <limit lower="-2.0" upper="2.0" effort="10" velocity="1"/>
+                <mimic joint="shoulder" multiplier="0.5" offset="0.1"/>
+            </joint>
+            <joint name="tip_fixed" type="fixed">
+                <parent link="arm"/><child link="fixed_tip"/>
+            </joint>
+        </robot>
+    )";
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    auto robot = *res.value;
+
+    // Set shoulder to 0.5, capture should include only articulated non-mimic joints.
+    const std::map<std::string, float> input{
+        {"shoulder", 0.5F}, {"mimic_finger", 1.5F}, {"tip_fixed", 0.2F}, {"unknown", 0.3F}};
+    CHECK(editor::applyJointPositions(*robot, input, true) == 1);
+    const auto captured = editor::captureJointPositions(*robot);
+    REQUIRE(captured.size() == 1);
+    CHECK(captured.at("shoulder") == doctest::Approx(0.5F));
+
+    // Clamping to revolute limits works when enabled.
+    CHECK(editor::applyJointPositions(*robot, {{"shoulder", 5.0F}}, true) == 1);
+    CHECK(editor::captureJointPositions(*robot).at("shoulder") == doctest::Approx(1.0F));
+
+    // YAML round-trip including UTF-8 BOM, comments, special characters (#, :, leading -),
+    // quotes, list prefix, and invalid lines.
+    const std::map<std::string, float> special_pose{
+        {"shoulder", 0.75F}, {"wrist", -0.25F}, {"arm#1", 0.33333334F}, {"-lead", -0.5F}};
+    const std::string yaml = editor::formatJointPositionsYaml(special_pose);
+    const auto parsed = editor::parseJointPositionsYaml(
+        "\xEF\xBB\xBF"
+        "\"arm:base\": 0.5\n# header comment\n" +
+        yaml + "- 'elbow': 1.25 # trailing\nbad_line\nnan_joint: nan\n");
+    REQUIRE(parsed.size() == 6);
+    CHECK(parsed.at("arm:base") == doctest::Approx(0.5F));
+    CHECK(parsed.at("shoulder") == doctest::Approx(0.75F));
+    CHECK(parsed.at("wrist") == doctest::Approx(-0.25F));
+    CHECK(parsed.at("arm#1") == doctest::Approx(0.33333334F));
+    CHECK(parsed.at("-lead") == doctest::Approx(-0.5F));
+    CHECK(parsed.at("elbow") == doctest::Approx(1.25F));
+
+    // Sweep midpoint and extrema.
+    CHECK(editor::evaluateJointSweepPosition(-1.0F, 3.0F, 0.0F) == doctest::Approx(1.0F));
+    CHECK(editor::evaluateJointSweepPosition(-1.0F, 3.0F, PI * 0.5F) == doctest::Approx(3.0F));
+    CHECK(editor::evaluateJointSweepPosition(-1.0F, 3.0F, -PI * 0.5F) == doctest::Approx(-1.0F));
+
+    // Nonexistent mtime query safely returns nullopt.
+    CHECK_FALSE(editor::queryFileMtime("/nonexistent_urdf_editor_mtime_check.urdf").has_value());
+}
+
+TEST_CASE("editor::jointMotionRange handles locked, normal, continuous, and invalid limits") {
+    // Locked revolute joint (lower == upper) stays locked at that value.
+    urdf::Joint locked_rev("j_locked", "a", "b", "revolute");
+    locked_rev.limit = urdf::Limit{0.5F, 0.5F, 10.0F, 1.0F};
+    const auto r_locked = editor::jointMotionRange(locked_rev);
+    CHECK(r_locked.locked);
+    CHECK(r_locked.min == doctest::Approx(0.5F));
+    CHECK(r_locked.max == doctest::Approx(0.5F));
+
+    // Normal prismatic joint uses declared limits.
+    urdf::Joint prism("j_prism", "a", "b", "prismatic");
+    prism.limit = urdf::Limit{-0.25F, 0.75F, 10.0F, 1.0F};
+    const auto r_prism = editor::jointMotionRange(prism);
+    CHECK_FALSE(r_prism.locked);
+    CHECK(r_prism.min == doctest::Approx(-0.25F));
+    CHECK(r_prism.max == doctest::Approx(0.75F));
+
+    // Continuous joint ignores limits and defaults to [-PI, PI].
+    urdf::Joint cont("j_cont", "a", "b", "continuous");
+    cont.limit = urdf::Limit{0.0F, 0.0F, 10.0F, 1.0F};
+    const auto r_cont = editor::jointMotionRange(cont);
+    CHECK_FALSE(r_cont.locked);
+    CHECK(r_cont.min == doctest::Approx(-PI));
+    CHECK(r_cont.max == doctest::Approx(PI));
+
+    // Reversed limits fall back to default range (not locked).
+    urdf::Joint reversed("j_rev_bad", "a", "b", "prismatic");
+    reversed.limit = urdf::Limit{2.0F, -2.0F, 10.0F, 1.0F};
+    const auto r_bad = editor::jointMotionRange(reversed, 1.5F);
+    CHECK_FALSE(r_bad.locked);
+    CHECK(r_bad.min == doctest::Approx(-1.5F));
+    CHECK(r_bad.max == doctest::Approx(1.5F));
+}

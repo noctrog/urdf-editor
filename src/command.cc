@@ -1,5 +1,6 @@
 #include <command.h>
 #include <fmt/format.h>
+#include <import_mesh.h>
 #include <robot.h>
 
 #include <algorithm>
@@ -9,23 +10,24 @@
 #include <set>
 #include <utility>
 
-static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root) {
+static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
+                                urdf::Robot* robot = nullptr) {
     if (!subtree_root) return;
-    std::deque<urdf::LinkNodePtr> deq{subtree_root};
-    while (!deq.empty()) {
-        auto link = deq.front();
-        deq.pop_front();
-        for (Model& mod : link->visual_models) {
-            UnloadModel(mod);
+    for (Model& mod : subtree_root->visual_models) {
+        if (robot) {
+            robot->unloadVisualModel(mod);
+        } else {
+            UnloadModelWithImportedTextures(mod);
         }
-        link->visual_models.clear();
-        for (Model& mod : link->collision_models) {
-            UnloadModel(mod);
-        }
-        link->collision_models.clear();
-        for (const auto& j : link->children) {
-            if (j && j->child) deq.push_back(j->child);
-        }
+    }
+    subtree_root->visual_models.clear();
+    for (Model& mod : subtree_root->collision_models) {
+        UnloadModel(mod);
+        mod = Model{};
+    }
+    subtree_root->collision_models.clear();
+    for (const auto& j : subtree_root->children) {
+        if (j && j->child) unloadSubtreeModels(j->child, robot);
     }
 }
 
@@ -38,31 +40,45 @@ static bool canGenerateModel(const urdf::GeometryType* geom) {
     return true;
 }
 
-static Model generateModelSafely(const urdf::GeometryTypePtr& geom) {
+static Model generateModelSafely(const urdf::GeometryTypePtr& geom, bool is_visual = true) {
     if (!canGenerateModel(geom.get())) return Model{};
-    return geom->generateGeometry();
+    return is_visual ? geom->generateGeometry() : geom->generateCollisionGeometry();
+}
+
+static void applyShaderToModel(Model& model, const Shader& shader) {
+    if (model.materials == nullptr) return;
+    for (int m = 0; m < model.materialCount; ++m) {
+        model.materials[m].shader = shader;
+    }
 }
 
 void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
-                           const urdf::GeometryTypePtr& geom) {
+                           const urdf::GeometryTypePtr& geom, urdf::Robot* robot) {
     Model* mod = target.model();
     if (!mod || !geom) return;
-    const bool has_mat_map =
-        mod->materialCount > 0 && mod->materials != nullptr && mod->materials[0].maps != nullptr;
-    MaterialMap mat_map{};
-    if (has_mat_map) {
-        mat_map = mod->materials[0].maps[MATERIAL_MAP_DIFFUSE];
-    }
+    // Preserve diffuse color only when no owning Robot is provided (never copy a freed texture ID).
+    const bool preserve_color = !robot && mod->materialCount > 0 && mod->materials != nullptr &&
+                                mod->materials[0].maps != nullptr;
+    const Color saved_color =
+        preserve_color ? mod->materials[0].maps[MATERIAL_MAP_DIFFUSE].color : WHITE;
     const Matrix t = mod->transform;
 
-    UnloadModel(*mod);
-    *mod = Model{};
-    *mod = generateModelSafely(geom);
+    Model replacement = generateModelSafely(geom, target.is_visual);
+    if (target.is_visual && robot) {
+        robot->unloadVisualModel(*mod);
+    } else if (target.is_visual) {
+        UnloadModelWithImportedTextures(*mod);
+    } else {
+        UnloadModel(*mod);
+    }
+    *mod = replacement;
 
     if (mod->materialCount > 0 && mod->materials != nullptr && target.is_visual) {
-        mod->materials[0].shader = shader;
-        if (has_mat_map && mod->materials[0].maps != nullptr) {
-            mod->materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
+        applyShaderToModel(*mod, shader);
+        if (robot) {
+            robot->updateMaterial(target.link);
+        } else if (preserve_color && mod->materials[0].maps != nullptr) {
+            mod->materials[0].maps[MATERIAL_MAP_DIFFUSE].color = saved_color;
         }
     }
     mod->transform = t;
@@ -113,9 +129,10 @@ void CommandBuffer::execute() {
     if (current_command_ < executed_commands_.size()) {
         executed_commands_.erase(executed_commands_.begin() + current_command_,
                                  executed_commands_.end());
-        // A save point in the abandoned branch is unreachable; treat the branch
-        // point as the best available saved state.
-        if (save_point_ > current_command_) save_point_ = current_command_;
+        // A save point in the abandoned branch is now unreachable until the next save.
+        if (save_point_ && *save_point_ > current_command_) {
+            save_point_.reset();
+        }
     }
 
     for (const auto& command : new_commands_) {
@@ -148,7 +165,9 @@ bool CommandBuffer::canUndo() const { return current_command_ > 0; }
 
 bool CommandBuffer::canRedo() const { return current_command_ < executed_commands_.size(); }
 
-bool CommandBuffer::isDirty() const { return current_command_ != save_point_; }
+bool CommandBuffer::isDirty() const {
+    return !new_commands_.empty() || !save_point_.has_value() || current_command_ != *save_point_;
+}
 
 void CommandBuffer::setSavePoint() { save_point_ = current_command_; }
 
@@ -213,9 +232,9 @@ void LoadRobotCommand::execute() {
         }
         old_robot_ = robot_;
         robot_ = *res.value;
+        robot_->setShader(shader_);
         robot_->buildGeometry();
         robot_->forwardKinematics();
-        robot_->setShader(shader_);
         loaded_ = true;
         if (on_robot_changed_) on_robot_changed_();
     }
@@ -291,7 +310,7 @@ CreateJointCommand::CreateJointCommand(const char* joint_name, urdf::LinkNodePtr
 
 CreateJointCommand::~CreateJointCommand() {
     if (new_joint_ && !attached_) {
-        unloadSubtreeModels(new_joint_->child);
+        unloadSubtreeModels(new_joint_->child, robot_.get());
     }
 }
 
@@ -346,7 +365,7 @@ DeleteJointCommand::DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr&
 
 DeleteJointCommand::~DeleteJointCommand() {
     if (deleted_ && joint_) {
-        unloadSubtreeModels(joint_->child);
+        unloadSubtreeModels(joint_->child, robot_.get());
     }
 }
 
@@ -374,7 +393,11 @@ void DeleteJointCommand::undo() {
     selected_node_ = joint_;
     selected_origin_.clear();
 
-    robot_->forwardKinematics();
+    // Refresh shared material/texture bindings in case a URDF material changed while detached.
+    if (robot_) {
+        robot_->updateSubtreeMaterials(joint_->child);
+        robot_->forwardKinematics();
+    }
 }
 
 ChangeGeometryCommand::ChangeGeometryCommand(urdf::GeometryTypePtr old_geometry,
@@ -391,14 +414,23 @@ void ChangeGeometryCommand::applyGeometry(const urdf::GeometryTypePtr& geom) {
     Model* mod = target_.model();
     if (!geom_target || !mod) return;
 
-    geom_target->type = geom;
-
-    UnloadModel(*mod);
-    *mod = generateModelSafely(geom_target->type);
-
-    if (target_.is_visual && mod->materialCount > 0 && mod->materials != nullptr) {
-        mod->materials[0].shader = shader_;
+    // Generate replacement before releasing the old model so an exception leaves state intact.
+    Model replacement = generateModelSafely(geom, target_.is_visual);
+    if (target_.is_visual) {
+        applyShaderToModel(replacement, shader_);
     }
+
+    if (target_.is_visual && robot_) {
+        robot_->unloadVisualModel(*mod);
+    } else if (target_.is_visual) {
+        UnloadModelWithImportedTextures(*mod);
+    } else {
+        UnloadModel(*mod);
+    }
+
+    geom_target->type = geom;
+    *mod = replacement;
+
     if (target_.is_visual && robot_) {
         robot_->updateMaterial(target_.link);
     }
@@ -420,9 +452,7 @@ void CreateVisualCommand::execute() {
     link_->link.visual.push_back(urdf::Visual{
         std::nullopt, std::nullopt, urdf::Geometry{std::make_shared<urdf::Box>()}, std::nullopt});
     Model model = link_->link.visual.back().geometry.type->generateGeometry();
-    if (model.materialCount > 0 && model.materials != nullptr) {
-        model.materials[0].shader = shader_;
-    }
+    applyShaderToModel(model, shader_);
     link_->visual_models.push_back(model);
     selected_origin_.clear();
     if (robot_) {
@@ -433,6 +463,9 @@ void CreateVisualCommand::execute() {
 
 void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
+    if (robot_ && !link_->visual_models.empty()) {
+        robot_->restoreModelMaterials(link_->visual_models.back());
+    }
     link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
     selected_origin_.clear();
 }
@@ -448,6 +481,9 @@ void DeleteVisualCommand::execute() {
         link_->visual_models[i_].materialCount > 0 &&
         link_->visual_models[i_].materials != nullptr) {
         shader_ = link_->visual_models[i_].materials[0].shader;
+        if (robot_) {
+            robot_->restoreModelMaterials(link_->visual_models[i_]);
+        }
     } else {
         shader_ = Shader{};
     }
@@ -459,9 +495,7 @@ void DeleteVisualCommand::undo() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.visual.size()) return;
     link_->link.visual.insert(link_->link.visual.begin() + i_, old_visual_);
     Model model = generateModelSafely(old_visual_.geometry.type);
-    if (model.materialCount > 0 && model.materials != nullptr) {
-        model.materials[0].shader = shader_;
-    }
+    applyShaderToModel(model, shader_);
     link_->visual_models.insert(link_->visual_models.begin() + i_, model);
     selected_origin_.clear();
     if (robot_) {
@@ -484,7 +518,8 @@ void AddCollisionCommand::execute() {
             col.geometry.type = urdf::cloneGeometry(col.geometry.type);
         }
         link_->link.collision.push_back(col);
-        link_->collision_models.push_back(generateModelSafely(col.geometry.type));
+        link_->collision_models.push_back(
+            generateModelSafely(col.geometry.type, /*is_visual=*/false));
     } else {
         link_->addCollision();
     }
@@ -512,8 +547,9 @@ void DeleteCollisionCommand::execute() {
 void DeleteCollisionCommand::undo() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.collision.size()) return;
     link_->link.collision.insert(link_->link.collision.begin() + i_, old_collision_);
-    link_->collision_models.insert(link_->collision_models.begin() + i_,
-                                   generateModelSafely(old_collision_.geometry.type));
+    link_->collision_models.insert(
+        link_->collision_models.begin() + i_,
+        generateModelSafely(old_collision_.geometry.type, /*is_visual=*/false));
     selected_origin_.clear();
     urdf::Robot::forwardKinematics(link_);
 }
@@ -537,6 +573,7 @@ void DeleteMaterialCommand::execute() {
     }
     saved_material_ = it->second;
     materials.erase(it);
+    robot_->unloadTexture(name_);
     deleted_ = true;
     // Refresh affected links so unresolved material references use the fallback.
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
@@ -552,6 +589,7 @@ void DeleteMaterialCommand::execute() {
 void DeleteMaterialCommand::undo() {
     if (!deleted_) return;
     robot_->getMutableMaterials()[saved_material_.name] = saved_material_;
+    robot_->reloadTexture(saved_material_.name);
     deleted_ = false;
     // Restore the material appearance on every visual that references it.
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
@@ -638,14 +676,13 @@ void buildSubtreeModels(const urdf::LinkNodePtr& root_link, const urdf::RobotPtr
 
         for (const auto& vis : link->link.visual) {
             Model model = generateModelSafely(vis.geometry.type);
-            if (model.materialCount > 0 && model.materials != nullptr) {
-                model.materials[0].shader = shader;
-            }
+            applyShaderToModel(model, shader);
             link->visual_models.push_back(model);
         }
         robot->updateMaterial(link);
         for (const auto& col : link->link.collision) {
-            link->collision_models.push_back(generateModelSafely(col.geometry.type));
+            link->collision_models.push_back(
+                generateModelSafely(col.geometry.type, /*is_visual=*/false));
         }
         for (const auto& j : link->children) {
             deq.push_back(j->child);
@@ -664,7 +701,7 @@ AttachSubtreeCommand::AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::Robot
 
 AttachSubtreeCommand::~AttachSubtreeCommand() {
     if (created_joint_ && !attached_) {
-        unloadSubtreeModels(created_joint_->child);
+        unloadSubtreeModels(created_joint_->child, robot_.get());
     }
 }
 
@@ -675,6 +712,7 @@ void AttachSubtreeCommand::execute() {
         // Redo reattaches the previously created subtree directly to its stored parent.
         if (!attach_parent_) return;
         attach_parent_->children.push_back(created_joint_);
+        robot_->updateSubtreeMaterials(created_joint_->child);
     } else {
         if (!source_) return;
         auto p_joint = source_->parent.lock();
@@ -759,7 +797,8 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
         replacement = loader_(resolved_path, mesh_->scale);
     } else {
         urdf::Mesh candidate(filename.c_str(), resolved_path, mesh_->scale);
-        replacement = candidate.generateGeometry();
+        replacement = target_.is_visual ? candidate.generateGeometry()
+                                        : candidate.generateCollisionGeometry();
     }
 
     bool has_geometry = false;
@@ -775,27 +814,27 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
                               replacement.materials[0].maps != nullptr;
     if (!has_geometry || !has_material) {
         LOG_F(WARNING, "Mesh file could not be loaded: '%s'", resolved_path.c_str());
-        UnloadModel(replacement);
+        if (target_.is_visual) {
+            UnloadModelWithImportedTextures(replacement);
+        } else {
+            UnloadModel(replacement);
+        }
         return false;
     }
 
     const Matrix transform = mod->transform;
-    const bool has_mat_map =
-        mod->materialCount > 0 && mod->materials != nullptr && mod->materials[0].maps != nullptr;
-    MaterialMap mat_map{};
-    if (has_mat_map) {
-        mat_map = mod->materials[0].maps[MATERIAL_MAP_DIFFUSE];
-    }
-
     if (target_.is_visual) {
-        replacement.materials[0].shader = shader_;
-        if (has_mat_map) {
-            replacement.materials[0].maps[MATERIAL_MAP_DIFFUSE] = mat_map;
-        }
+        applyShaderToModel(replacement, shader_);
     }
     replacement.transform = transform;
 
-    UnloadModel(*mod);
+    if (target_.is_visual && robot_) {
+        robot_->unloadVisualModel(*mod);
+    } else if (target_.is_visual) {
+        UnloadModelWithImportedTextures(*mod);
+    } else {
+        UnloadModel(*mod);
+    }
     *mod = replacement;
     mesh_->filename = filename;
     mesh_->resolved_path = resolved_path;
@@ -824,17 +863,21 @@ void UpdateGeometryMeshCommand::undo() {
     Model* mod = target_.model();
     if (!mod || !mesh_) return;
 
-    if (old_filename_.empty()) {
-        UnloadModel(*mod);
-        *mod = Model{};
+    // Try restoring the original mesh model; if the original path was empty or is no longer
+    // available on disk, still restore the URDF metadata and clear the model so undo stays
+    // consistent with command history and dirty-state tracking.
+    if (old_filename_.empty() || !replaceMesh(old_filename_, old_resolved_path_)) {
+        if (target_.is_visual && robot_) {
+            robot_->unloadVisualModel(*mod);
+        } else if (target_.is_visual) {
+            UnloadModelWithImportedTextures(*mod);
+        } else {
+            UnloadModel(*mod);
+            *mod = Model{};
+        }
         mesh_->filename = old_filename_;
         mesh_->resolved_path = old_resolved_path_;
         if (robot_) robot_->forwardKinematics();
-        applied_ = false;
-        return;
     }
-
-    if (replaceMesh(old_filename_, old_resolved_path_)) {
-        applied_ = false;
-    }
+    applied_ = false;
 }

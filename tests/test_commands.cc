@@ -764,14 +764,29 @@ TEST_CASE("CommandBuffer manages undo, redo, branching, save point, and reset") 
     CHECK(value == 2);
     CHECK_FALSE(cb.isDirty());
 
-    // Undo past the save point, then branch with a new edit: redo history must be dropped
-    // and the unreachable save point clamped so the new branch stays dirty.
+    // Pending queued commands must immediately mark the buffer dirty before execute().
+    cb.undo();
+    CHECK(value == 1);
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
+    cb.add(std::make_shared<UpdatePropertyCommand<int>>(value, 1, 2));
+    CHECK(cb.isDirty());
+    cb.execute();
+    CHECK(value == 2);
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
+
+    // Undo past the save point (2 -> 1), branch with a new edit (1 -> 10), then undo back to 1:
+    // the saved state (2) is unreachable, so even undoing back to 1 must stay dirty.
     cb.undo();
     CHECK(value == 1);
     cb.add(std::make_shared<UpdatePropertyCommand<int>>(value, 1, 10));
     cb.execute();
     CHECK(value == 10);
     CHECK_FALSE(cb.canRedo());
+    CHECK(cb.isDirty());
+    cb.undo();
+    CHECK(value == 1);
     CHECK(cb.isDirty());
 
     cb.reset();
@@ -954,4 +969,76 @@ TEST_CASE("AddCollisionCommand with initial_collision clones geometry, runs FK, 
 
     // Release the CPU-only mock model so LeakSanitizer stays clean.
     root->deleteCollision(0);
+}
+
+TEST_CASE("DeleteJointCommand::undo refreshes subtree materials after edits while detached") {
+    auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
+        makeTreeRobot();
+
+    urdf::Material mat;
+    mat.name = "paint";
+    mat.rgba = Vector4{1.0f, 0.0f, 0.0f, 1.0f};
+    robot->getMutableMaterials()["paint"] = mat;
+
+    attachMockVisual(grandchild);
+    grandchild->link.visual[0].material_name = "paint";
+    robot->updateMaterial(grandchild);
+    REQUIRE(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 255);
+    REQUIRE(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 0);
+
+    urdf::TreeNodePtr selected = joint_b;
+    urdf::OriginRef origin_ref;
+    DeleteJointCommand del(joint_b, robot, selected, origin_ref);
+    del.execute();
+
+    // Mutate the shared material while link_b/grandchild is detached.
+    robot->getMutableMaterials()["paint"].rgba = Vector4{0.0f, 1.0f, 0.0f, 1.0f};
+
+    // Undo reattaches the subtree and must synchronize its visual materials.
+    del.undo();
+    CHECK(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 0);
+    CHECK(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 255);
+}
+
+TEST_CASE("UpdateGeometryMeshCommand::undo restores metadata even if original mesh disappeared") {
+    const auto tmp = std::filesystem::temp_directory_path() / "urdf_editor_test_mesh_undo";
+    std::filesystem::create_directories(tmp);
+    const std::filesystem::path old_mesh_file = tmp / "old.stl";
+    const std::filesystem::path new_mesh_file = tmp / "new.stl";
+    {
+        std::ofstream f1(old_mesh_file);
+        f1 << "old";
+        std::ofstream f2(new_mesh_file);
+        f2 << "new";
+    }
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::Visual vis;
+    auto mesh = std::make_shared<urdf::Mesh>(old_mesh_file.string().c_str(), old_mesh_file.string(),
+                                             Vector3{1.0f, 1.0f, 1.0f});
+    vis.geometry.type = mesh;
+    root->link.visual.push_back(vis);
+    root->visual_models.push_back(makeCpuOnlyModel());
+
+    UpdateGeometryMeshCommand cmd(mesh, new_mesh_file.string(), ModelTarget{root, true, 0}, robot,
+                                  Shader{},
+                                  [](const std::string&, Vector3) { return makeCpuOnlyModel(); });
+
+    cmd.execute();
+    CHECK(mesh->filename == new_mesh_file.string());
+    CHECK(mesh->resolved_path == new_mesh_file.string());
+    CHECK(root->visual_models[0].meshCount == 1);
+
+    // Delete the original mesh file before undoing.
+    std::filesystem::remove(old_mesh_file);
+
+    cmd.undo();
+    CHECK(mesh->filename == old_mesh_file.string());
+    CHECK(mesh->resolved_path == old_mesh_file.string());
+    CHECK(root->visual_models[0].meshCount == 0);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
 }

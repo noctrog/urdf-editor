@@ -32,7 +32,7 @@ template <typename T, typename Snapshot, typename DrawFn>
 void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
                   std::function<T*()> resolver, DrawFn&& draw,
                   std::function<void()> post_action = nullptr,
-                  std::function<void(T&)> clamp = nullptr) {
+                  const std::function<void(T&)>& clamp = nullptr) {
     T pre = value;
     draw();
     if (ImGui::IsItemActivated()) snapshot = pre;
@@ -906,8 +906,8 @@ void App::menuGeometry(const ModelTarget& target) {
                 }
             }
 
-            auto rebuild = [type, target, shader = shader_]() {
-                rebuildPrimitiveModel(target, shader, type);
+            auto rebuild = [type, target, shader = shader_, robot = robot_]() {
+                rebuildPrimitiveModel(target, shader, type, robot.get());
             };
             auto clamp_dim = [](float& v) { v = std::max(v, kMinGeometryDim); };
             switch (choice) {
@@ -989,18 +989,14 @@ void App::menuGeometry(const ModelTarget& target) {
                                 }
                             }
                         }
-                        auto regen = [gmesh, target, this]() {
-                            rebuildPrimitiveModel(target, shader_, gmesh);
-                            if (target.is_visual && robot_) {
-                                robot_->updateMaterial(target.link);
-                            }
+                        auto update_scale = [this]() {
                             if (robot_) {
                                 robot_->forwardKinematics();
                             }
                         };
                         inputFloat3UndoableWithResolver(
                             "Scale", gmesh->scale, [gmesh]() { return &gmesh->scale; }, "%.3f",
-                            regen);
+                            update_scale);
                     }
                     break;
                 default:

@@ -120,7 +120,13 @@ Mesh::Mesh(const char* filename_in, const std::string& resolved_path_in, const V
       scale(scale_in) {}
 
 Model Mesh::generateGeometry() {
-    Model model = LoadModelFromFile(resolved_path);
+    Model model = LoadModelFromFile(resolved_path, /*load_materials=*/true);
+    model.transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model.transform);
+    return model;
+}
+
+Model Mesh::generateCollisionGeometry() {
+    Model model = LoadModelFromFile(resolved_path, /*load_materials=*/false);
     model.transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model.transform);
     return model;
 }
@@ -187,7 +193,7 @@ void LinkNode::addVisual() {
 
 void LinkNode::deleteVisual(int i) {
     link.visual.erase(link.visual.begin() + i);
-    UnloadModel(visual_models[i]);
+    UnloadModelWithImportedTextures(visual_models[i]);
     visual_models.erase(visual_models.begin() + i);
 }
 
@@ -247,17 +253,28 @@ std::optional<Origin>* OriginRef::resolveOptional(const LinkNodePtr& link) const
 Robot::Robot(LinkNodePtr root, const std::map<std::string, Material>& materials)
     : root_(std::move(root)), materials_(materials) {}
 
-Robot::~Robot() {
-    auto func = [&](const LinkNodePtr& link) {
-        for (const Model& mod : link->visual_models) {
-            UnloadModel(mod);
-        }
-        for (const Model& mod : link->collision_models) {
-            UnloadModel(mod);
-        }
-    };
+namespace {
 
-    forEveryLink(func);
+void unloadLinkTree(const LinkNodePtr& link, Robot& robot) {
+    if (!link) return;
+    for (Model& mod : link->visual_models) {
+        robot.unloadVisualModel(mod);
+    }
+    for (Model& mod : link->collision_models) {
+        UnloadModel(mod);
+        mod = Model{};
+    }
+    for (const auto& j : link->children) {
+        if (j && j->child) {
+            unloadLinkTree(j->child, robot);
+        }
+    }
+}
+
+}  // namespace
+
+Robot::~Robot() {
+    unloadLinkTree(root_, *this);
 
     for (auto& [name, tex] : loaded_textures_) {
         UnloadTexture(tex);
@@ -394,14 +411,16 @@ void Robot::buildGeometry() {
                 continue;
             }
             Model model = link->link.visual[i].geometry.type->generateGeometry();
-            if (model.materialCount > 0 && model.materials != nullptr) {
-                model.materials[0].shader = visual_shader_;
+            if (model.materials != nullptr) {
+                for (int m = 0; m < model.materialCount; ++m) {
+                    model.materials[m].shader = visual_shader_;
+                }
             }
             link->visual_models.push_back(model);
         }
         updateMaterial(link);
 
-        // Collision models deliberately keep raylib's default material.
+        // Collision models deliberately keep raylib's default material (geometry-only load).
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
             const Collision& col = link->link.collision[i];
             if (!col.geometry.type) {
@@ -410,7 +429,7 @@ void Robot::buildGeometry() {
                 link->collision_models.push_back(Model{});
                 continue;
             }
-            link->collision_models.push_back(col.geometry.type->generateGeometry());
+            link->collision_models.push_back(col.geometry.type->generateCollisionGeometry());
         }
     };
 
@@ -423,12 +442,16 @@ void Robot::loadTextures() {
     }
 }
 
-void Robot::reloadTexture(const std::string& material_name) {
+void Robot::unloadTexture(const std::string& material_name) {
     auto it = loaded_textures_.find(material_name);
     if (it != loaded_textures_.end()) {
         UnloadTexture(it->second);
         loaded_textures_.erase(it);
     }
+}
+
+void Robot::reloadTexture(const std::string& material_name) {
+    unloadTexture(material_name);
 
     auto mat_it = materials_.find(material_name);
     if (mat_it != materials_.end()) {
@@ -473,40 +496,123 @@ void Robot::loadTextureForMaterial(const std::string& name, const Material& mat)
     loaded_textures_[name] = LoadTexture(path.c_str());
 }
 
+namespace {
+
+bool hasEmbeddedMaterials(const Model& model) {
+    return model.materialCount > 0 && model.materials != nullptr &&
+           model.materials[0].params[0] == kEmbeddedMaterialFlag;
+}
+
+void applyDiffuseToModel(Model& model, Color color, Texture2D texture) {
+    for (int m = 0; m < model.materialCount; ++m) {
+        if (model.materials[m].maps == nullptr) continue;
+        model.materials[m].maps[MATERIAL_MAP_DIFFUSE].color = color;
+        model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = texture;
+    }
+}
+
+void restoreDiffuseMaps(Model& model, const std::vector<MaterialMap>& saved) {
+    const size_t count = std::min(static_cast<size_t>(model.materialCount), saved.size());
+    for (size_t m = 0; m < count; ++m) {
+        if (model.materials[m].maps != nullptr) {
+            model.materials[m].maps[MATERIAL_MAP_DIFFUSE] = saved[m];
+        }
+    }
+}
+
+}  // namespace
+
+void Robot::restoreModelMaterials(Model& model) {
+    if (model.materials == nullptr || model.materialCount <= 0) return;
+    auto it = embedded_material_backups_.find(model.materials);
+    if (it == embedded_material_backups_.end()) return;
+    restoreDiffuseMaps(model, it->second);
+    embedded_material_backups_.erase(it);
+}
+
+void Robot::unloadVisualModel(Model& model) {
+    restoreModelMaterials(model);
+    // Detach any borrowed URDF textures from loaded_textures_ so UnloadModelWithImportedTextures
+    // only ever releases imported mesh textures owned exclusively by this model.
+    if (model.materials != nullptr && model.materialCount > 0 && !loaded_textures_.empty()) {
+        for (int m = 0; m < model.materialCount; ++m) {
+            if (model.materials[m].maps == nullptr) continue;
+            Texture2D& tex = model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture;
+            if (tex.id == 0) continue;
+            for (const auto& [mat_name, shared_tex] : loaded_textures_) {
+                if (shared_tex.id == tex.id) {
+                    tex = Texture2D{};
+                    break;
+                }
+            }
+        }
+    }
+    UnloadModelWithImportedTextures(model);
+}
+
+void Robot::updateSubtreeMaterials(const LinkNodePtr& subtree_root) {
+    if (!subtree_root) return;
+    updateMaterial(subtree_root);
+    for (const auto& j : subtree_root->children) {
+        if (j && j->child) {
+            updateSubtreeMaterials(j->child);
+        }
+    }
+}
+
 void Robot::updateMaterial(const LinkNodePtr& link) {
-    const Vector4 default_grey{0.5f, 0.5f, 0.5f, 1.0f};
+    const Vector4 default_grey{0.5F, 0.5F, 0.5F, 1.0F};
     const Texture2D default_texture = {rlGetTextureIdDefault(), 1, 1, 1,
                                        PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
 
     for (size_t i = 0; i < link->link.visual.size(); ++i) {
         if (i >= link->visual_models.size()) break;
-        if (link->visual_models[i].materialCount == 0 ||
-            link->visual_models[i].materials == nullptr ||
-            link->visual_models[i].materials[0].maps == nullptr) {
+        Model& vm = link->visual_models[i];
+        if (vm.materialCount <= 0 || vm.materials == nullptr) {
             continue;
         }
 
-        Vector4 color = default_grey;
-        Texture2D texture = default_texture;
-
-        const auto& mat_name = link->link.visual[i].material_name;
-        if (mat_name) {
-            auto it = materials_.find(*mat_name);
-            if (it != materials_.end()) {
-                if (const auto& rgba = it->second.rgba) {
-                    color = *rgba;
+        // Only snapshot original diffuse maps for models that actually carry embedded materials.
+        const bool has_embedded = hasEmbeddedMaterials(vm);
+        auto backup_it = embedded_material_backups_.end();
+        if (has_embedded) {
+            backup_it = embedded_material_backups_.find(vm.materials);
+            if (backup_it == embedded_material_backups_.end()) {
+                std::vector<MaterialMap> orig(static_cast<size_t>(vm.materialCount));
+                for (int m = 0; m < vm.materialCount; ++m) {
+                    if (vm.materials[m].maps != nullptr) {
+                        orig[static_cast<size_t>(m)] = vm.materials[m].maps[MATERIAL_MAP_DIFFUSE];
+                    }
                 }
-            }
-
-            auto tex_it = loaded_textures_.find(*mat_name);
-            if (tex_it != loaded_textures_.end()) {
-                texture = tex_it->second;
+                backup_it = embedded_material_backups_.emplace(vm.materials, std::move(orig)).first;
             }
         }
 
-        MaterialMap& diffuse = link->visual_models[i].materials[0].maps[MATERIAL_MAP_DIFFUSE];
-        diffuse.color = ColorFromNormalized(color);
-        diffuse.texture = texture;
+        const auto& mat_name = link->link.visual[i].material_name;
+        const auto mat_it = mat_name ? materials_.find(*mat_name) : materials_.end();
+        if (mat_name && mat_it != materials_.end()) {
+            Vector4 color = default_grey;
+            Texture2D texture = default_texture;
+
+            if (const auto& rgba = mat_it->second.rgba) {
+                color = *rgba;
+            }
+
+            if (const auto& tex_file = mat_it->second.texture_file;
+                tex_file && !tex_file->empty()) {
+                auto tex_it = loaded_textures_.find(*mat_name);
+                if (tex_it != loaded_textures_.end()) {
+                    texture = tex_it->second;
+                }
+            }
+
+            applyDiffuseToModel(vm, ColorFromNormalized(color), texture);
+        } else if (has_embedded && backup_it != embedded_material_backups_.end()) {
+            // Mesh carries its own embedded colors/textures (e.g. .dae/.obj): restore them.
+            restoreDiffuseMaps(vm, backup_it->second);
+        } else {
+            applyDiffuseToModel(vm, ColorFromNormalized(default_grey), default_texture);
+        }
     }
 }
 
@@ -592,9 +698,9 @@ void Robot::setShader(const Shader& sh) {
 
     auto func = [&](const LinkNodePtr& link) {
         for (Model& vm : link->visual_models) {
-            if (vm.materialCount > 0) {
-                if (::Material* mat = vm.materials) {
-                    mat[0].shader = visual_shader_;
+            if (::Material* mat = vm.materials) {
+                for (int m = 0; m < vm.materialCount; ++m) {
+                    mat[m].shader = visual_shader_;
                 }
             }
         }
