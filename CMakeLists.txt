@@ -99,11 +99,22 @@ configure_file(
     @ONLY
 )
 
+option(URDF_EDITOR_WERROR "Treat first-party compiler warnings as errors" OFF)
+option(URDF_EDITOR_COVERAGE "Enable gcov coverage instrumentation for urdf_core tests" OFF)
+
 set(FIRST_PARTY_WARNING_FLAGS)
 if(MSVC)
-    set(FIRST_PARTY_WARNING_FLAGS /W4 /permissive-)
+    set(FIRST_PARTY_WARNING_FLAGS /W4 /permissive- /external:W0)
+    if(URDF_EDITOR_WERROR)
+        list(APPEND FIRST_PARTY_WARNING_FLAGS /WX)
+    endif()
 else()
-    set(FIRST_PARTY_WARNING_FLAGS -Wall -Wextra -Wshadow -Wfloat-conversion -pedantic)
+    set(FIRST_PARTY_WARNING_FLAGS
+        -Wall -Wextra -Wshadow -Wfloat-conversion -Wnon-virtual-dtor -Woverloaded-virtual -pedantic
+    )
+    if(URDF_EDITOR_WERROR)
+        list(APPEND FIRST_PARTY_WARNING_FLAGS -Werror)
+    endif()
 endif()
 
 # Vendored third-party wrappers (compiled separately from first-party warning flags).
@@ -127,6 +138,7 @@ add_library(urdf_core STATIC
     src/command.cc
     src/import_mesh.cc
     src/robot.cc
+    src/robot_analysis.cc
     src/robot_ops.cc
     src/robot_validation.cc
     src/urdf_export.cc
@@ -149,6 +161,7 @@ set(APP_SRC_FILES
     src/app.cc
     src/app_inspector.cc
     src/app_materials.cc
+    src/app_panels.cc
     src/app_viewport.cc
     src/main.cc
 )
@@ -166,7 +179,11 @@ target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE urdf_core rlimgui imgui nfd)
 target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FIRST_PARTY_WARNING_FLAGS}>)
 if(APPLE)
-    target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
+    if(URDF_EDITOR_WERROR)
+        target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
+    else()
+        target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
+    endif()
 endif()
 
 # Tests
@@ -180,14 +197,20 @@ if(BUILD_TESTING)
         GIT_TAG v2.4.12
     )
     FetchContent_MakeAvailable(doctest)
+    if(TARGET doctest)
+        get_target_property(doctest_inc doctest INTERFACE_INCLUDE_DIRECTORIES)
+        if(doctest_inc)
+            set_target_properties(doctest PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${doctest_inc}"
+            )
+        endif()
+    endif()
 
     add_executable(unit_tests
         tests/test_main.cc
         tests/test_urdf_parsing.cc
         tests/test_origin_math.cc
-        tests/test_delete_joint.cc
         tests/test_compute_inertia.cc
-        tests/test_transmission.cc
         tests/test_robot_lifecycle.cc
         tests/test_raygizmo.cc
         tests/test_urdf_errors.cc
@@ -203,5 +226,11 @@ if(BUILD_TESTING)
     )
     target_link_libraries(unit_tests PRIVATE urdf_core doctest::doctest)
     target_compile_options(unit_tests PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
+    if(URDF_EDITOR_COVERAGE AND NOT MSVC)
+        target_compile_options(urdf_core PRIVATE --coverage -O0)
+        target_link_options(urdf_core PUBLIC --coverage)
+        target_compile_options(unit_tests PRIVATE --coverage -O0)
+        target_link_options(unit_tests PRIVATE --coverage)
+    endif()
     add_test(NAME unit_tests COMMAND unit_tests)
 endif()

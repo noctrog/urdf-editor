@@ -27,47 +27,6 @@ constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
 constexpr float kMinGeometryDim = 0.001F;
 
-std::pair<float, float> jointSliderRange(const urdf::Joint& joint, float prismatic_default) {
-    float min_val = (joint.type == urdf::Joint::kPrismatic) ? -prismatic_default : -PI;
-    float max_val = (joint.type == urdf::Joint::kPrismatic) ? prismatic_default : PI;
-    if (joint.limit && joint.type != urdf::Joint::kContinuous) {
-        const float lo = joint.limit->lower;
-        const float hi = joint.limit->upper;
-        constexpr float kMaxSliderBound = (FLT_MAX * 0.5F) / RAD2DEG;
-        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo && lo >= -kMaxSliderBound &&
-            hi <= kMaxSliderBound && std::isfinite(hi - lo)) {
-            min_val = lo;
-            max_val = hi;
-        }
-    }
-    return {min_val, max_val};
-}
-
-const char* jointValueFormat(const urdf::Joint& joint, bool display_degrees) {
-    if (joint.type == urdf::Joint::kPrismatic) return "%.3f m";
-    return display_degrees ? "%.1f deg" : "%.3f rad";
-}
-
-// Draws a preview-only slider for an articulated joint (disabled when driven by <mimic>).
-void drawJointPoseSlider(const urdf::JointNodePtr& joint, const urdf::RobotPtr& robot,
-                         const char* label, float prismatic_default, bool display_degrees,
-                         bool full_width = false) {
-    const auto [min_rad, max_rad] = jointSliderRange(joint->joint, prismatic_default);
-    const bool use_deg = display_degrees && joint->joint.type != urdf::Joint::kPrismatic;
-    const bool is_mimic = joint->joint.isMimic();
-    if (is_mimic) ImGui::BeginDisabled();
-    if (full_width) ImGui::SetNextItemWidth(-1.0F);
-    float display_q = editor::radiansToDisplayAngle(joint->q, use_deg);
-    const float display_min = editor::radiansToDisplayAngle(min_rad, use_deg);
-    const float display_max = editor::radiansToDisplayAngle(max_rad, use_deg);
-    if (ImGui::SliderFloat(label, &display_q, display_min, display_max,
-                           jointValueFormat(joint->joint, display_degrees))) {
-        joint->q = editor::displayAngleToRadians(display_q, use_deg);
-        robot->forwardKinematics();
-    }
-    if (is_mimic) ImGui::EndDisabled();
-}
-
 template <typename T, typename Snapshot, typename DrawFn>
 void editUndoable(CommandBuffer& cmd_buf, Snapshot& snapshot, T& value,
                   std::function<T*()> resolver, DrawFn&& draw,
@@ -694,8 +653,7 @@ void App::drawNodeProperties() {
         }
 
         if (joint_node->joint.isArticulated()) {
-            drawJointPoseSlider(joint_node, robot_, "Position##joint_q", kPrismaticDefaultRange,
-                                bDisplayDegrees_);
+            drawJointPoseSlider(joint_node, "Position##joint_q");
             if (joint_node->joint.isMimic()) {
                 ImGui::TextDisabled("(driven by mimic '%s')",
                                     joint_node->joint.mimic->joint.c_str());
@@ -1121,105 +1079,4 @@ void App::inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
             }
         },
         post_action);
-}
-
-void App::drawJointStatesPanel() {
-    if (!bShowJointStates_ || !robot_) return;
-
-    ImGui::SetNextWindowSize(ImVec2(320, 360), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Joint States", &bShowJointStates_)) {
-        std::vector<urdf::JointNodePtr> joints;
-        robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
-            if (j->joint.isArticulated()) joints.push_back(j);
-        });
-
-        if (ImGui::Checkbox("Check self-collisions", &bCheckSelfCollisions_)) {
-            refreshAnalysisCaches();
-        }
-        if (bCheckSelfCollisions_) {
-            if (self_collisions_.empty()) {
-                ImGui::TextColored(ImVec4(0.25F, 0.85F, 0.35F, 1.0F), "No self-collisions");
-            } else {
-                ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.35F, 1.0F),
-                                   "%zu self-collision%s detected:", self_collisions_.size(),
-                                   self_collisions_.size() == 1 ? "" : "s");
-                const float list_h =
-                    std::min(110.0F, static_cast<float>(self_collisions_.size()) *
-                                             ImGui::GetTextLineHeightWithSpacing() +
-                                         6.0F);
-                if (ImGui::BeginChild("##SelfCollisionList", ImVec2(0.0F, list_h))) {
-                    for (const auto& pair : self_collisions_) {
-                        if (!pair.link_a || !pair.link_b) continue;
-                        ImGui::PushID(pair.link_a.get());
-                        ImGui::PushID(pair.link_b.get());
-                        const bool is_sel =
-                            (selected_node_ == pair.link_a || selected_node_ == pair.link_b);
-                        if (ImGui::Selectable("##pair", is_sel,
-                                              ImGuiSelectableFlags_AllowOverlap)) {
-                            selectNode(selected_node_ == pair.link_a ? pair.link_b : pair.link_a);
-                        }
-                        ImGui::SameLine(0.0F, 0.0F);
-                        const std::string text = fmt::format("  {} <-> {}", pair.link_a->link.name,
-                                                             pair.link_b->link.name);
-                        ImGui::TextUnformatted(text.c_str());
-                        ImGui::PopID();
-                        ImGui::PopID();
-                    }
-                }
-                ImGui::EndChild();
-            }
-        }
-        ImGui::Separator();
-
-        if (joints.empty()) {
-            ImGui::TextDisabled("No articulated joints in robot.");
-        } else {
-            if (ImGui::Button("Reset All")) {
-                resetAllJoints();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Randomize")) {
-                static std::mt19937 rng{std::random_device{}()};
-                for (const auto& j : joints) {
-                    if (j->joint.isMimic()) continue;
-                    const auto [min_val, max_val] =
-                        jointSliderRange(j->joint, kPrismaticDefaultRange);
-                    std::uniform_real_distribution<float> dist(min_val, max_val);
-                    j->q = dist(rng);
-                }
-                robot_->forwardKinematics();
-            }
-
-            ImGui::Separator();
-
-            if (ImGui::BeginChild("##JointStatesList", ImVec2(0, 0))) {
-                for (const auto& j : joints) {
-                    ImGui::PushID(j.get());
-                    const bool is_selected = (selected_node_ == j);
-                    const char* display_name =
-                        j->joint.name.empty() ? "(unnamed)" : j->joint.name.c_str();
-
-                    // Separate fixed ID from TextUnformatted so '##' in joint names never
-                    // truncates or collides with "##q".
-                    if (ImGui::Selectable("##select", is_selected,
-                                          ImGuiSelectableFlags_AllowOverlap)) {
-                        selectNode(j);
-                    }
-                    ImGui::SameLine(0.0F, 0.0F);
-                    ImGui::TextUnformatted(display_name);
-
-                    if (j->joint.isMimic()) {
-                        ImGui::TextDisabled("  mimic: %s", j->joint.mimic->joint.c_str());
-                    }
-
-                    drawJointPoseSlider(j, robot_, "##q", kPrismaticDefaultRange, bDisplayDegrees_,
-                                        true);
-                    ImGui::Spacing();
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndChild();
-        }
-    }
-    ImGui::End();
 }

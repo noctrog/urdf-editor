@@ -5,9 +5,14 @@ Checks: >
   -bugprone-easily-swappable-parameters,
   -bugprone-implicit-widening-of-multiplication-result,
   -bugprone-narrowing-conversions,
+  clang-analyzer-*,
+  misc-redundant-expression,
+  misc-unused-using-decls,
   modernize-use-nullptr,
   modernize-use-override,
-  performance-unnecessary-copy-initialization
+  performance-*,
+  -performance-enum-size,
+  readability-redundant-control-flow
 
 HeaderFilterRegex: '^(include|src)/.*'
-WarningsAsErrors: ''
+WarningsAsErrors: '*'

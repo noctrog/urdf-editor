@@ -69,8 +69,15 @@ class App {
     void drawMaterialEditor();
     // Draws validation results before a pending save.
     void drawValidationPanel();
+    // Renders a single color-coded validation error/warning line.
+    static void drawValidationMessage(const urdf::ValidationMessage& msg);
     // Draws a floating pose panel with sliders for every articulated joint.
     void drawJointStatesPanel();
+    // Draws a preview-only joint position slider using the active Rad/Deg display unit.
+    void drawJointPoseSlider(const urdf::JointNodePtr& joint, const char* label,
+                             bool full_width = false);
+    // Returns valid slider [min, max] bounds in internal units (radians or meters).
+    static std::pair<float, float> jointSliderRange(const urdf::Joint& joint);
     // Draws a read-only floating window displaying live exported URDF XML.
     void drawXmlPreviewPanel();
     // Draws the bottom robot summary and mode status bar.

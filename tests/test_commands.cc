@@ -877,3 +877,78 @@ TEST_CASE("Optional property create/delete and rebuildPrimitiveModel execute and
     CHECK(root->collision_models[0].materials[0].shader.id != 42);
     CHECK(root->collision_models[0].transform.m12 == doctest::Approx(4.0f));
 }
+
+TEST_CASE("DeleteJointCommand removes subtree, preserves sibling order, and supports undo/redo") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto makeChild = [&](const std::string& jname, const std::string& lname,
+                         const urdf::LinkNodePtr& parent) {
+        auto child = std::make_shared<urdf::LinkNode>(urdf::Link(lname), nullptr);
+        auto joint = std::make_shared<urdf::JointNode>(
+            urdf::Joint(jname.c_str(), parent->link.name.c_str(), lname.c_str(), "fixed"), parent,
+            child);
+        child->parent = joint;
+        parent->children.push_back(joint);
+        return std::make_pair(joint, child);
+    };
+
+    auto [joint_a, link_a] = makeChild("joint_a", "link_a", root);
+    auto [joint_b, link_b] = makeChild("joint_b", "link_b", root);
+    auto [joint_c, link_c] = makeChild("joint_c", "link_c", root);
+    auto [joint_gc, grandchild] = makeChild("joint_gc", "grandchild", link_b);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::TreeNodePtr selected = joint_b;
+    urdf::OriginRef origin_ref{urdf::OriginRef::Kind::kVisual, 0};
+
+    DeleteJointCommand cmd(joint_b, robot, selected, origin_ref);
+    cmd.execute();
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[0] == joint_a);
+    CHECK(root->children[1] == joint_c);
+    CHECK(selected == nullptr);
+    CHECK_FALSE(origin_ref.isValid());
+
+    cmd.undo();
+    REQUIRE(root->children.size() == 3);
+    CHECK(root->children[1] == joint_b);
+    CHECK(joint_b->child == link_b);
+    REQUIRE(link_b->children.size() == 1);
+    CHECK(link_b->children[0] == joint_gc);
+    CHECK(joint_gc->child == grandchild);
+    CHECK(selected == joint_b);
+
+    // Redo deletes cleanly again.
+    cmd.execute();
+    CHECK(root->children.size() == 2);
+    CHECK(selected == nullptr);
+}
+
+TEST_CASE("AddCollisionCommand with initial_collision clones geometry, runs FK, and undoes") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    root->w_T_l = MatrixIdentity();
+    urdf::OriginRef origin_ref{urdf::OriginRef::Kind::kVisual, 0};
+
+    urdf::Collision init_col;
+    init_col.origin = urdf::Origin({1.5F, -2.0F, 0.5F}, {0.0F, 0.0F, 0.0F});
+    init_col.geometry.type = std::make_shared<CpuMockGeometry>();
+
+    AddCollisionCommand cmd(root, origin_ref, init_col);
+    cmd.execute();
+    REQUIRE(root->link.collision.size() == 1);
+    REQUIRE(root->collision_models.size() == 1);
+    CHECK_FALSE(origin_ref.isValid());
+    // Must be an independent clone and have FK applied to the collision model transform.
+    CHECK(root->link.collision[0].geometry.type.get() != init_col.geometry.type.get());
+    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(1.5F));
+    CHECK(root->collision_models[0].transform.m13 == doctest::Approx(-2.0F));
+    CHECK(root->collision_models[0].transform.m14 == doctest::Approx(0.5F));
+
+    cmd.undo();
+    CHECK(root->link.collision.empty());
+    CHECK(root->collision_models.empty());
+
+    // Redo re-applies cleanly.
+    cmd.execute();
+    CHECK(root->link.collision.size() == 1);
+    CHECK(root->collision_models.size() == 1);
+}

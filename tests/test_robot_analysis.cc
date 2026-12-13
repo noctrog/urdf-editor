@@ -4,6 +4,7 @@
 #include <raymath.h>
 #include <robot.h>
 
+#include <filesystem>
 #include <memory>
 
 namespace {
@@ -179,6 +180,70 @@ TEST_CASE("detectSelfCollisions: edge-edge SAT separates rotated OBBs cleanly") 
     CHECK(urdf::detectSelfCollisions(*robot).empty());
 
     j2_node->q = -0.35F;  // Drop bar_b directly through bar_a.
+    robot->forwardKinematics();
+    CHECK(urdf::detectSelfCollisions(*robot).size() == 1);
+}
+
+TEST_CASE("computeRobotStats: handles rotated visuals and mesh-only links") {
+    urdf::Link base("base");
+    urdf::Visual vis;
+    vis.origin = urdf::Origin({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, PI * 0.5F});
+    vis.geometry.type = std::make_shared<urdf::Box>(Vector3{4.0F, 1.0F, 2.0F});
+    base.visual.push_back(vis);
+
+    auto root = std::make_shared<urdf::LinkNode>(base, nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->forwardKinematics();
+
+    const urdf::RobotStats stats = urdf::computeRobotStats(*robot);
+    REQUIRE(stats.has_bounds);
+    // Box (4, 1, 2) rotated 90 deg around Z spans X=1, Y=4, Z=2.
+    CHECK(stats.bounds_size.x == doctest::Approx(1.0F));
+    CHECK(stats.bounds_size.y == doctest::Approx(4.0F));
+    CHECK(stats.bounds_size.z == doctest::Approx(2.0F));
+}
+
+TEST_CASE("detectSelfCollisions: handles cylinder and bundled mesh collisions") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    // Cylinder link at origin (radius 0.1, length 0.2).
+    urdf::Link cyl_link("cyl");
+    urdf::Collision cyl_col;
+    auto cyl_geom = std::make_shared<urdf::Cylinder>();
+    cyl_geom->radius = 0.1F;
+    cyl_geom->length = 0.2F;
+    cyl_col.geometry.type = cyl_geom;
+    cyl_link.collision.push_back(cyl_col);
+
+    urdf::Joint j1("j_cyl", "base", "cyl", "fixed");
+    auto j1_node = std::make_shared<urdf::JointNode>(j1, root, nullptr);
+    auto cyl_node = std::make_shared<urdf::LinkNode>(cyl_link, j1_node);
+    j1_node->child = cyl_node;
+    root->children.push_back(j1_node);
+
+    // Mesh link using bundled l_finger.dae on a prismatic joint.
+    const std::string dae_path =
+        (std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources" / "meshes" / "l_finger.dae")
+            .string();
+    urdf::Link mesh_link("finger");
+    urdf::Collision mesh_col;
+    mesh_col.geometry.type =
+        std::make_shared<urdf::Mesh>("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F});
+    mesh_link.collision.push_back(mesh_col);
+
+    urdf::Joint j2("j_mesh", "base", "finger", "prismatic");
+    j2.axis = urdf::Axis(Vector3{1.0F, 0.0F, 0.0F});
+    j2.origin = urdf::Origin({2.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+    auto j2_node = std::make_shared<urdf::JointNode>(j2, root, nullptr);
+    auto mesh_node = std::make_shared<urdf::LinkNode>(mesh_link, j2_node);
+    j2_node->child = mesh_node;
+    root->children.push_back(j2_node);
+
+    robot->forwardKinematics();
+    CHECK(urdf::detectSelfCollisions(*robot).empty());
+
+    j2_node->q = -2.0F;  // Slide mesh onto the cylinder at origin.
     robot->forwardKinematics();
     CHECK(urdf::detectSelfCollisions(*robot).size() == 1);
 }

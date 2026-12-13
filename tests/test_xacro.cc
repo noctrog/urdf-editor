@@ -139,5 +139,29 @@ TEST_CASE("urdf::expandXacroFile expands via executable, passes args safely, and
     CHECK_FALSE(fail_res.ok);
     CHECK_FALSE(fail_res.executable_not_found);
     CHECK(fail_res.error.find("undefined macro: foo") != std::string::npos);
+
+    // Exit 0 with empty stdout must be reported as an error rather than empty XML.
+    const auto mock_empty = tmp.dir / "mock_empty.sh";
+    {
+        std::ofstream out(mock_empty);
+        out << "#!/bin/sh\nexit 0\n";
+    }
+    REQUIRE(chmod(mock_empty.c_str(), 0755) == 0);
+    const auto empty_res = urdf::expandXacroFile(xacro_file.string(), {}, mock_empty.string());
+    CHECK_FALSE(empty_res.ok);
+    CHECK_FALSE(empty_res.executable_not_found);
+    CHECK(empty_res.error.find("empty") != std::string::npos);
+
+    // Missing non-xacro Python dependency must surface as a real error, not executable_not_found.
+    const auto mock_dep = tmp.dir / "mock_dep.sh";
+    {
+        std::ofstream out(mock_dep);
+        out << "#!/bin/sh\necho \"ModuleNotFoundError: No module named 'yaml'\" >&2\nexit 1\n";
+    }
+    REQUIRE(chmod(mock_dep.c_str(), 0755) == 0);
+    const auto dep_res = urdf::expandXacroFile(xacro_file.string(), {}, mock_dep.string());
+    CHECK_FALSE(dep_res.ok);
+    CHECK_FALSE(dep_res.executable_not_found);
+    CHECK(dep_res.error.find("yaml") != std::string::npos);
 }
 #endif

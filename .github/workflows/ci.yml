@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches-ignore:
+      - badges
   pull_request:
   workflow_dispatch:
 
@@ -55,11 +57,11 @@ jobs:
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DURDF_EDITOR_WERROR=ON
 
       - name: Configure (macOS / Windows)
         if: runner.os != 'Linux'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DURDF_EDITOR_WERROR=ON
 
       - name: Build
         run: cmake --build build --config Debug --parallel
@@ -137,3 +139,91 @@ jobs:
       - name: Run clang-tidy on first-party sources
         run: |
           find src -type f -name '*.cc' -print0 | xargs -0 -n 1 -P "$(nproc)" clang-tidy -p build-tidy
+
+  coverage:
+    name: Test coverage (urdf_core)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Install build and coverage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            cmake \
+            gcovr \
+            ninja-build \
+            pkg-config \
+            libgl1-mesa-dev \
+            libgtk-3-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxinerama-dev \
+            libxrandr-dev
+
+      - name: Configure with coverage
+        run: >
+          cmake -S . -B build-cov -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DURDF_EDITOR_COVERAGE=ON
+
+      - name: Build and run unit tests
+        run: |
+          cmake --build build-cov --target unit_tests --parallel
+          ctest --test-dir build-cov --output-on-failure
+
+      - name: Generate coverage report
+        run: |
+          gcovr -r . build-cov \
+            --filter '^src/(command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
+            --filter '^include/(command|editor_utils|robot|xacro)\.h$' \
+            --branches \
+            --txt-metric line \
+            --print-summary \
+            --json-summary build-cov/coverage-summary.json
+          {
+            echo "## urdf_core Test Coverage"
+            echo ""
+            gcovr -r . build-cov \
+              --filter '^src/(command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
+              --filter '^include/(command|editor_utils|robot|xacro)\.h$' \
+              --markdown-summary-pretty
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Update coverage badge on badges branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          python3 - <<'PY'
+          import json
+          with open("build-cov/coverage-summary.json") as f:
+              data = json.load(f)
+          pct = float(data.get("line_percent", 0.0))
+          if pct >= 80.0:
+              color = "brightgreen"
+          elif pct >= 60.0:
+              color = "yellowgreen"
+          elif pct >= 40.0:
+              color = "yellow"
+          else:
+              color = "red"
+          badge = {
+              "schemaVersion": 1,
+              "label": "coverage",
+              "message": f"{pct:.1f}%",
+              "color": color,
+          }
+          with open("/tmp/coverage.json", "w") as f:
+              json.dump(badge, f)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan badges
+          git rm -rf --quiet .
+          cp /tmp/coverage.json coverage.json
+          git add coverage.json
+          git commit -m "chore(badges): update coverage badge"
+          git push --force origin HEAD:badges

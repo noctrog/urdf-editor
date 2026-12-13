@@ -189,17 +189,6 @@ TEST_CASE("Link with visual and collision") {
     CHECK(link2.collision.size() == 1);
 }
 
-TEST_CASE("jointToXmlNode writes name attribute") {
-    urdf::Joint joint("my_joint", "parent_link", "child_link", "fixed");
-
-    pugi::xml_document doc;
-    pugi::xml_node node = doc.append_child("joint");
-    urdf::jointToXmlNode(node, joint);
-
-    CHECK(std::string(node.attribute("name").as_string()) == "my_joint");
-    CHECK(std::string(node.attribute("type").as_string()) == "fixed");
-}
-
 TEST_CASE("jointToXmlNode name round-trips for all joint types") {
     const char* types[] = {"revolute", "continuous", "prismatic", "fixed", "floating", "planar"};
 
@@ -1032,4 +1021,45 @@ TEST_CASE("cloneGeometry and cloneSubtree produce deep independent copies") {
     REQUIRE(cloned->child->children.size() == 1);
     CHECK(cloned->child->children[0]->joint.name == "j_hand_copy");
     CHECK(cloned->child->children[0]->child->link.name == "hand_copy");
+}
+
+TEST_CASE("Transmissions round-trip cleanly through parse and export") {
+    const std::string xml = R"(
+        <robot name="tx_bot">
+            <link name="base_link"/>
+            <transmission name="trans1">
+                <type>transmission_interface/SimpleTransmission</type>
+                <joint name="joint1">
+                    <hardwareInterface>hardware_interface/EffortJointInterface</hardwareInterface>
+                </joint>
+                <actuator name="motor1"><mechanicalReduction>50</mechanicalReduction></actuator>
+            </transmission>
+            <transmission name="trans2">
+                <type>transmission_interface/DifferentialTransmission</type>
+            </transmission>
+        </robot>
+    )";
+
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    REQUIRE((*res.value)->getTransmissions().size() == 2);
+
+    const std::string exported = urdf::exportRobotToString(**res.value);
+    pugi::xml_document out_doc;
+    REQUIRE(out_doc.load_string(exported.c_str()));
+    pugi::xml_node first = out_doc.child("robot").child("transmission");
+    REQUIRE_FALSE(first.empty());
+    CHECK(std::string(first.attribute("name").as_string()) == "trans1");
+    CHECK(std::string(first.child("actuator").child("mechanicalReduction").child_value()) == "50");
+    pugi::xml_node second = first.next_sibling("transmission");
+    REQUIRE_FALSE(second.empty());
+    CHECK(std::string(second.attribute("name").as_string()) == "trans2");
+
+    // Empty transmissions produce no <transmission> tags.
+    auto empty_res = urdf::buildRobotFromString("<robot name='no_tx'><link name='base'/></robot>");
+    REQUIRE(empty_res.ok());
+    CHECK((*empty_res.value)->getTransmissions().empty());
+    pugi::xml_document empty_doc;
+    REQUIRE(empty_doc.load_string(urdf::exportRobotToString(**empty_res.value).c_str()));
+    CHECK(empty_doc.child("robot").child("transmission").empty());
 }
