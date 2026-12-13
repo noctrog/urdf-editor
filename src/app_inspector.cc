@@ -156,7 +156,7 @@ void App::drawRobotTree() {
             "Type", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch, 0.25F);
         ImGui::TableHeadersRow();
 
-        if (not robot_) {
+        if (!robot_) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::Text("--");
@@ -173,7 +173,7 @@ void App::drawRobotTree() {
             urdf::LinkNodePtr current_link = robot_->getRoot();
 
             std::function<void(const urdf::LinkNodePtr&)> recursion = [&](auto link) {
-                if (not link) return;
+                if (!link) return;
                 if (filtering && visible.find(link.get()) == visible.end()) return;
 
                 ImGui::TableNextRow();
@@ -193,7 +193,7 @@ void App::drawRobotTree() {
                     hovered_node_ = link;
                 }
 
-                if (ImGui::IsItemClicked() and selected_node_ != link) {
+                if (ImGui::IsItemClicked() && selected_node_ != link) {
                     selectNode(link);
                 }
 
@@ -450,7 +450,7 @@ void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
 }
 
 void App::drawNodeProperties() {
-    if (not selected_node_ or not robot_) return;
+    if (!selected_node_ || !robot_) return;
 
     if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
         // Link name (with rename command that cascades to joints)
@@ -534,7 +534,7 @@ void App::drawNodeProperties() {
                     ImGui::EndTabItem();
                 }
 
-                if (not open) {
+                if (!open) {
                     command_buffer_.add(std::make_shared<DeleteVisualCommand>(
                         link_node, i, robot_, selected_origin_ref_));
                 }
@@ -552,7 +552,7 @@ void App::drawNodeProperties() {
                     ImGui::EndTabItem();
                 }
 
-                if (not open) {
+                if (!open) {
                     command_buffer_.add(std::make_shared<DeleteCollisionCommand>(
                         link_node, i, selected_origin_ref_));
                 }

@@ -106,7 +106,7 @@ configure_file(
 
 set(FIRST_PARTY_WARNING_FLAGS)
 if(MSVC)
-    set(FIRST_PARTY_WARNING_FLAGS /W4)
+    set(FIRST_PARTY_WARNING_FLAGS /W4 /permissive-)
 else()
     set(FIRST_PARTY_WARNING_FLAGS -Wall -Wextra -Wshadow -Wfloat-conversion -pedantic)
 endif()
@@ -138,6 +138,9 @@ target_include_directories(urdf_core SYSTEM PRIVATE
 )
 target_link_libraries(urdf_core PUBLIC raylib raygizmo pugixml loguru fmt assimp)
 target_compile_options(urdf_core PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
+if(MSVC)
+    target_compile_definitions(urdf_core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
 
 set(APP_SRC_FILES
     src/app.cc

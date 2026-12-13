@@ -524,7 +524,9 @@ TEST_CASE("Anonymous inline materials get unique synthesized names and round-tri
     REQUIRE(materials.count(name1) == 1);
     REQUIRE(materials.at(name1).texture_file.has_value());
     CHECK(*materials.at(name1).texture_file == "textures/metal.png");
-    CHECK(materials.at(name1).resolved_texture_file == "/robots/sw/textures/metal.png");
+    REQUIRE(materials.at(name1).resolved_texture_file.has_value());
+    CHECK(std::filesystem::path(*materials.at(name1).resolved_texture_file) ==
+          std::filesystem::path("/robots/sw") / "textures/metal.png");
 
     // Round-trip export/import preserves both synthesized materials cleanly.
     std::string exported = urdf::exportRobotToString(*robot);
@@ -689,8 +691,8 @@ TEST_CASE("Export preserves robot name, texture paths, and extra XML elements") 
     REQUIRE(robot->getMaterials().count("metal") == 1);
     CHECK(*robot->getMaterials().at("metal").texture_file == "textures/metal.png");
     REQUIRE(robot->getMaterials().at("metal").resolved_texture_file.has_value());
-    CHECK(*robot->getMaterials().at("metal").resolved_texture_file ==
-          "/some/urdf/dir/textures/metal.png");
+    CHECK(std::filesystem::path(*robot->getMaterials().at("metal").resolved_texture_file) ==
+          std::filesystem::path("/some/urdf/dir") / "textures/metal.png");
 
     CHECK(robot->getTransmissions().size() == 1);
     CHECK(robot->getExtraXml().size() == 2);
@@ -955,13 +957,15 @@ TEST_CASE("resolveFilePath resolves package://, relative, and absolute paths") {
     // package:// without a matching package falls back to relative to urdf_dir.
     std::string fallback_path =
         urdf::resolveFilePath("package://missing_pkg/meshes/foo.stl", "/tmp/no_pkg_xml_here");
-    CHECK(fallback_path == "/tmp/no_pkg_xml_here/meshes/foo.stl");
+    CHECK(fs::path(fallback_path) == fs::path("/tmp/no_pkg_xml_here") / "meshes/foo.stl");
 
     // Relative path resolves against urdf_dir.
-    CHECK(urdf::resolveFilePath("meshes/arm.stl", "/robots/bot") == "/robots/bot/meshes/arm.stl");
+    CHECK(fs::path(urdf::resolveFilePath("meshes/arm.stl", "/robots/bot")) ==
+          fs::path("/robots/bot") / "meshes/arm.stl");
 
     // Absolute path is returned as-is.
-    CHECK(urdf::resolveFilePath("/abs/path/part.dae", "/robots/bot") == "/abs/path/part.dae");
+    const std::string abs_path = (fs::temp_directory_path() / "part.dae").string();
+    CHECK(urdf::resolveFilePath(abs_path, "/robots/bot") == abs_path);
 }
 
 TEST_CASE("cloneGeometry and cloneSubtree produce deep independent copies") {

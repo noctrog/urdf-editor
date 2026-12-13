@@ -20,7 +20,7 @@ static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc)
     if (root_node) {
         // Write links first so their serialized order is stable and independent of joints.
         std::deque<LinkNodePtr> deq{root_node};
-        while (not deq.empty()) {
+        while (!deq.empty()) {
             auto current_link = deq.front();
             deq.pop_front();
 
@@ -34,7 +34,7 @@ static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc)
 
         // Write joints in a separate pass because they are children of links in memory.
         deq = std::deque<LinkNodePtr>{root_node};
-        while (not deq.empty()) {
+        while (!deq.empty()) {
             auto current_link = deq.front();
             deq.pop_front();
 
@@ -129,7 +129,7 @@ void linkToXmlNode(pugi::xml_node& xml_node, const Link& link) {
         geometryToXmlNode(geometry_node, col.geometry);
     }
 
-    if (not xml_node) LOG_F(ERROR, "Link node is empty!");
+    if (!xml_node) LOG_F(ERROR, "Link node is empty!");
 }
 
 void jointToXmlNode(pugi::xml_node& joint_node, const Joint& joint) {

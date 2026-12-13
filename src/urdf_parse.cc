@@ -309,7 +309,7 @@ static ParseResult<RobotPtr> buildRobotFromDoc(const pugi::xml_document& doc,
 
     std::set<std::string> visited_links{tree_root->link.name};
     std::deque<LinkNodePtr> deq{tree_root};
-    while (not deq.empty()) {
+    while (!deq.empty()) {
         LinkNodePtr current_root = deq.front();
         deq.pop_front();
 
@@ -425,7 +425,7 @@ static ParseResult<Link> parseLinkInternal(
 
         // --- Name
         std::string visual_name = vis_node.attribute("name").as_string();
-        if (not visual_name.empty()) vis.name = visual_name;
+        if (!visual_name.empty()) vis.name = visual_name;
 
         // --- Origin
         auto ori_res = parseOrigin(vis_node.child("origin"));
@@ -477,7 +477,7 @@ static ParseResult<Link> parseLinkInternal(
 
         // --- Name
         std::string collision_name = col_node.attribute("name").as_string();
-        if (not collision_name.empty()) col.name = collision_name;
+        if (!collision_name.empty()) col.name = collision_name;
 
         // --- Origin
         auto ori_res = parseOrigin(col_node.child("origin"));

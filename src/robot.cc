@@ -678,7 +678,7 @@ void Robot::setUrdfDir(std::string urdf_dir) { urdf_dir_ = std::move(urdf_dir); 
 void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};
 
-    while (not deq.empty()) {
+    while (!deq.empty()) {
         auto current_link = deq.front();
         deq.pop_front();
 
@@ -693,7 +693,7 @@ void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) co
 void Robot::forEveryJoint(const std::function<void(const JointNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};
 
-    while (not deq.empty()) {
+    while (!deq.empty()) {
         auto current_link = deq.front();
         deq.pop_front();
 

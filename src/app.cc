@@ -97,7 +97,7 @@ App::App(int argc, char* argv[]) : bShowGrid_(true) {
 void App::run() {
     setup();
 
-    while (not bWindowShouldClose_) {
+    while (!bWindowShouldClose_) {
         update();
         draw();
         if (WindowShouldClose()) {
