@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/noctrog/urdf-editor/actions/workflows/ci.yml/badge.svg)](https://github.com/noctrog/urdf-editor/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/noctrog/urdf-editor/actions/workflows/codeql.yml/badge.svg)](https://github.com/noctrog/urdf-editor/actions/workflows/codeql.yml)
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/a284b827b560421eb246702f630056a1)](https://app.codacy.com/gh/noctrog/urdf-editor/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/noctrog/urdf-editor/badges/coverage.json)](https://github.com/noctrog/urdf-editor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/noctrog/urdf-editor)](https://github.com/noctrog/urdf-editor/releases/latest)
 [![License](https://img.shields.io/github/license/noctrog/urdf-editor)](LICENSE)

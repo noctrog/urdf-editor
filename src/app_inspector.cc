@@ -195,10 +195,11 @@ void App::drawRobotTree() {
                         if (payload->DataSize == sizeof(std::uintptr_t)) {
                             std::uintptr_t joint_addr = 0;
                             std::memcpy(&joint_addr, payload->Data, sizeof(joint_addr));
-                            auto* raw_joint = reinterpret_cast<urdf::JointNode*>(joint_addr);
                             urdf::JointNodePtr dropped_joint_node;
                             robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
-                                if (j.get() == raw_joint) dropped_joint_node = j;
+                                if (reinterpret_cast<std::uintptr_t>(j.get()) == joint_addr) {
+                                    dropped_joint_node = j;
+                                }
                             });
                             if (dropped_joint_node && dropped_joint_node->parent.lock() != link) {
                                 LOG_F(INFO, "Dropped joint %s onto link %s",
