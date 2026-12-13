@@ -538,21 +538,23 @@ void App::reportLoadError(std::string message, bool silent, bool missing_xacro) 
 
 void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_path,
                               const std::string& xacro_source,
+                              std::vector<std::pair<std::string, std::string>> xacro_args,
                               std::optional<std::filesystem::file_time_type> loaded_mtime,
                               bool record_recent) {
+    // Prepare the candidate robot before clearing history or swapping the active document.
+    new_robot->setShader(shader_);
+    new_robot->buildGeometry();
+    new_robot->forwardKinematics();
+
     const std::string prev_disk_path = activeDiskPath();
     clearSelection();
     command_buffer_.reset();
     bJointSweepActive_ = false;
     robot_ = std::move(new_robot);
-    robot_->setShader(shader_);
-    robot_->buildGeometry();
-    robot_->forwardKinematics();
     current_file_path_ = file_path;
     loaded_xacro_source_ = xacro_source;
-    if (xacro_source.empty()) {
-        loaded_xacro_args_.clear();
-    }
+    loaded_xacro_args_ = xacro_source.empty() ? std::vector<std::pair<std::string, std::string>>{}
+                                              : std::move(xacro_args);
     const std::string& disk_path = activeDiskPath();
     if (disk_path != prev_disk_path) {
         saved_poses_.clear();
@@ -581,10 +583,9 @@ bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
             reportLoadError(res.error, silent_errors);
             return false;
         }
-        loaded_xacro_args_ = xacro_args;
         // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting
         // .xacro.
-        activateLoadedRobot(*res.value, "", path, pre_load_mtime, record_recent);
+        activateLoadedRobot(*res.value, "", path, xacro_args, pre_load_mtime, record_recent);
         return true;
     }
 
@@ -593,7 +594,7 @@ bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
         reportLoadError(res.error, silent_errors);
         return false;
     }
-    activateLoadedRobot(*res.value, path, "", pre_load_mtime, record_recent);
+    activateLoadedRobot(*res.value, path, "", {}, pre_load_mtime, record_recent);
     return true;
 }
 
@@ -689,12 +690,15 @@ void App::pollAutoReload() {
     if (!reloadCurrentFile(/*silent_errors=*/true)) {
         // Retry with bounded exponential backoff on the same timestamp to recover from transient
         // partial writes or xacro include saves, without spamming disk forever on persistent
-        // syntax errors.
+        // syntax errors. Compute deadline after the failed load so slow xacro failures do not
+        // consume the backoff window.
         failed_reload_mtime_ = current_mtime;
         ++failed_reload_attempts_;
         const double delay =
             std::min(4.0, 0.5 * static_cast<double>(1 << std::min(failed_reload_attempts_ - 1, 3)));
-        next_auto_reload_retry_ = now + delay;
+        const double finished = GetTime();
+        last_auto_reload_poll_ = finished;
+        next_auto_reload_retry_ = finished + delay;
     }
 }
 
@@ -746,7 +750,6 @@ void App::saveToPath(const std::string& path) {
 
 void App::saveFile() {
     if (!robot_) return;
-    command_buffer_.execute();
     if (!current_file_path_.empty()) {
         saveToPath(current_file_path_);
     } else {
@@ -756,7 +759,6 @@ void App::saveFile() {
 
 void App::saveFileAs() {
     if (!robot_) return;
-    command_buffer_.execute();
     NFD::UniquePath out_path;
     nfdfilteritem_t filter_item[1] = {{"URDF file", "urdf"}};
     nfdresult_t result = NFD::SaveDialog(out_path, filter_item, 1);
@@ -777,7 +779,14 @@ void App::recordRecentFile(const std::string& path) {
 void App::resetAllJoints() {
     if (!robot_) return;
     bJointSweepActive_ = false;
-    robot_->forEveryJoint([](const urdf::JointNodePtr& j) { j->q = 0.0F; });
+    robot_->forEveryJoint([](const urdf::JointNodePtr& j) {
+        if (!j->joint.isArticulated()) {
+            j->q = 0.0F;
+            return;
+        }
+        const editor::JointRange range = editor::jointMotionRange(j->joint, kPrismaticDefaultRange);
+        j->q = std::clamp(0.0F, range.min, range.max);
+    });
     robot_->forwardKinematics();
 }
 

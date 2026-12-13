@@ -374,7 +374,11 @@ Model LoadModelFromFile(const std::string& filename, bool load_materials) {
 }
 
 void UnloadModelWithImportedTextures(Model& model) {
-    if (model.materials != nullptr && model.materialCount > 0) {
+    // Only models created with embedded materials (kEmbeddedMaterialFlag) own imported mesh
+    // textures; primitives and plain meshes only ever borrow textures from Robot::loaded_textures_.
+    const bool owns_imported_textures = model.materials != nullptr && model.materialCount > 0 &&
+                                        model.materials[0].params[0] == kEmbeddedMaterialFlag;
+    if (owns_imported_textures) {
         // raylib 5.5's UnloadModel() does not unload textures (and UnloadMaterial() would also
         // unload our shared visual shader), so release owned non-default diffuse textures here
         // without heap allocations (safe during destructor unwind).

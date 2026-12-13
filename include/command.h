@@ -429,6 +429,8 @@ class UpdateGeometryMeshCommand : public Command {
 
    private:
     bool replaceMesh(const std::string& filename, const std::string& resolved_path);
+    void restoreMetadataAndClearModel(const std::string& filename,
+                                      const std::string& resolved_path);
 
     std::string new_filename_;
     std::string old_filename_;
@@ -439,4 +441,5 @@ class UpdateGeometryMeshCommand : public Command {
     Shader shader_;
     ModelLoader loader_;
     bool applied_ = false;
+    bool ever_applied_ = false;
 };

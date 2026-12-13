@@ -383,10 +383,10 @@ class Robot {
     void updateMaterial(const LinkNodePtr& link);
     // Refreshes material and texture bindings across subtree_root and all its descendants.
     void updateSubtreeMaterials(const LinkNodePtr& subtree_root);
-    // Restores any backed-up embedded mesh materials on model before unloading.
-    void restoreModelMaterials(Model& model);
     // Restores backed-up embedded materials, detaches shared URDF textures, and releases model.
     void unloadVisualModel(Model& model);
+    // Unloads visual_models[i] with safe shared-texture detachment and erases visual i from link.
+    void deleteVisual(const LinkNodePtr& link, int i);
 
     // Writes a human-readable representation of the link/joint hierarchy to stdout.
     void printTree() const;
@@ -459,6 +459,8 @@ class Robot {
     void renameTexture(const std::string& old_name, const std::string& new_name);
 
    private:
+    // Restores any backed-up embedded mesh materials on model before unloading.
+    void restoreModelMaterials(Model& model);
     // Loads and caches the texture referenced by one material.
     void loadTextureForMaterial(const std::string& name, const Material& mat);
     // Converts an optional origin to an identity transform when it is absent.

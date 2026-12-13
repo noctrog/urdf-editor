@@ -21,6 +21,7 @@ struct TempDir {
                (prefix + "_" + std::to_string(stamp) + "_" + std::to_string(++counter));
         std::error_code ec;
         owned = std::filesystem::create_directories(path, ec) && !ec;
+        REQUIRE(owned);
     }
     ~TempDir() {
         if (!owned) return;

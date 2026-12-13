@@ -139,6 +139,7 @@ class App {
     // Activates a newly parsed robot, builds GPU geometry/FK, updates paths, and records history.
     void activateLoadedRobot(
         urdf::RobotPtr new_robot, const std::string& file_path, const std::string& xacro_source,
+        std::vector<std::pair<std::string, std::string>> xacro_args = {},
         std::optional<std::filesystem::file_time_type> loaded_mtime = std::nullopt,
         bool record_recent = true);
     // Queues the Load Error modal with the given message and optional missing-xacro hint state.

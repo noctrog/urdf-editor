@@ -10,20 +10,26 @@
 #include <set>
 #include <utility>
 
+static void unloadTargetModel(bool is_visual, urdf::Robot* robot, Model& mod) {
+    if (is_visual && robot) {
+        robot->unloadVisualModel(mod);
+    } else if (is_visual) {
+        UnloadModelWithImportedTextures(mod);
+    } else {
+        UnloadModel(mod);
+        mod = Model{};
+    }
+}
+
 static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
                                 urdf::Robot* robot = nullptr) {
     if (!subtree_root) return;
     for (Model& mod : subtree_root->visual_models) {
-        if (robot) {
-            robot->unloadVisualModel(mod);
-        } else {
-            UnloadModelWithImportedTextures(mod);
-        }
+        unloadTargetModel(true, robot, mod);
     }
     subtree_root->visual_models.clear();
     for (Model& mod : subtree_root->collision_models) {
-        UnloadModel(mod);
-        mod = Model{};
+        unloadTargetModel(false, nullptr, mod);
     }
     subtree_root->collision_models.clear();
     for (const auto& j : subtree_root->children) {
@@ -64,13 +70,7 @@ void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
     const Matrix t = mod->transform;
 
     Model replacement = generateModelSafely(geom, target.is_visual);
-    if (target.is_visual && robot) {
-        robot->unloadVisualModel(*mod);
-    } else if (target.is_visual) {
-        UnloadModelWithImportedTextures(*mod);
-    } else {
-        UnloadModel(*mod);
-    }
+    unloadTargetModel(target.is_visual, robot, *mod);
     *mod = replacement;
 
     if (mod->materialCount > 0 && mod->materials != nullptr && target.is_visual) {
@@ -420,13 +420,7 @@ void ChangeGeometryCommand::applyGeometry(const urdf::GeometryTypePtr& geom) {
         applyShaderToModel(replacement, shader_);
     }
 
-    if (target_.is_visual && robot_) {
-        robot_->unloadVisualModel(*mod);
-    } else if (target_.is_visual) {
-        UnloadModelWithImportedTextures(*mod);
-    } else {
-        UnloadModel(*mod);
-    }
+    unloadTargetModel(target_.is_visual, robot_.get(), *mod);
 
     geom_target->type = geom;
     *mod = replacement;
@@ -463,10 +457,12 @@ void CreateVisualCommand::execute() {
 
 void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
-    if (robot_ && !link_->visual_models.empty()) {
-        robot_->restoreModelMaterials(link_->visual_models.back());
+    const int last_idx = static_cast<int>(link_->link.visual.size()) - 1;
+    if (robot_) {
+        robot_->deleteVisual(link_, last_idx);
+    } else {
+        link_->deleteVisual(last_idx);
     }
-    link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
     selected_origin_.clear();
 }
 
@@ -481,13 +477,14 @@ void DeleteVisualCommand::execute() {
         link_->visual_models[i_].materialCount > 0 &&
         link_->visual_models[i_].materials != nullptr) {
         shader_ = link_->visual_models[i_].materials[0].shader;
-        if (robot_) {
-            robot_->restoreModelMaterials(link_->visual_models[i_]);
-        }
     } else {
         shader_ = Shader{};
     }
-    link_->deleteVisual(i_);
+    if (robot_) {
+        robot_->deleteVisual(link_, i_);
+    } else {
+        link_->deleteVisual(i_);
+    }
     selected_origin_.clear();
 }
 
@@ -828,13 +825,7 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
     }
     replacement.transform = transform;
 
-    if (target_.is_visual && robot_) {
-        robot_->unloadVisualModel(*mod);
-    } else if (target_.is_visual) {
-        UnloadModelWithImportedTextures(*mod);
-    } else {
-        UnloadModel(*mod);
-    }
+    unloadTargetModel(target_.is_visual, robot_.get(), *mod);
     *mod = replacement;
     mesh_->filename = filename;
     mesh_->resolved_path = resolved_path;
@@ -848,6 +839,16 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
     return true;
 }
 
+void UpdateGeometryMeshCommand::restoreMetadataAndClearModel(const std::string& filename,
+                                                             const std::string& resolved_path) {
+    Model* mod = target_.model();
+    if (!mod || !mesh_) return;
+    unloadTargetModel(target_.is_visual, robot_.get(), *mod);
+    mesh_->filename = filename;
+    mesh_->resolved_path = resolved_path;
+    if (robot_) robot_->forwardKinematics();
+}
+
 void UpdateGeometryMeshCommand::execute() {
     std::string base_dir = robot_ ? robot_->getUrdfDir() : "";
     if (base_dir.empty() && !old_resolved_path_.empty()) {
@@ -855,29 +856,23 @@ void UpdateGeometryMeshCommand::execute() {
     }
     const std::string resolved =
         new_filename_.empty() ? std::string{} : urdf::resolveFilePath(new_filename_, base_dir);
-    applied_ = replaceMesh(new_filename_, resolved);
+    if (replaceMesh(new_filename_, resolved)) {
+        applied_ = true;
+        ever_applied_ = true;
+    } else if (ever_applied_) {
+        // Redo after the replacement file disappeared externally: still restore target metadata
+        // and clear the stale model so history and dirty-state tracking stay symmetric with undo.
+        restoreMetadataAndClearModel(new_filename_, resolved);
+        applied_ = true;
+    } else {
+        applied_ = false;
+    }
 }
 
 void UpdateGeometryMeshCommand::undo() {
     if (!applied_) return;
-    Model* mod = target_.model();
-    if (!mod || !mesh_) return;
-
-    // Try restoring the original mesh model; if the original path was empty or is no longer
-    // available on disk, still restore the URDF metadata and clear the model so undo stays
-    // consistent with command history and dirty-state tracking.
     if (old_filename_.empty() || !replaceMesh(old_filename_, old_resolved_path_)) {
-        if (target_.is_visual && robot_) {
-            robot_->unloadVisualModel(*mod);
-        } else if (target_.is_visual) {
-            UnloadModelWithImportedTextures(*mod);
-        } else {
-            UnloadModel(*mod);
-            *mod = Model{};
-        }
-        mesh_->filename = old_filename_;
-        mesh_->resolved_path = old_resolved_path_;
-        if (robot_) robot_->forwardKinematics();
+        restoreMetadataAndClearModel(old_filename_, old_resolved_path_);
     }
     applied_ = false;
 }

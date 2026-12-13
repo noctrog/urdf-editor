@@ -550,6 +550,14 @@ void Robot::unloadVisualModel(Model& model) {
     UnloadModelWithImportedTextures(model);
 }
 
+void Robot::deleteVisual(const LinkNodePtr& link, int i) {
+    if (!link || i < 0 || static_cast<size_t>(i) >= link->link.visual.size()) return;
+    if (static_cast<size_t>(i) < link->visual_models.size()) {
+        unloadVisualModel(link->visual_models[i]);
+    }
+    link->deleteVisual(i);
+}
+
 void Robot::updateSubtreeMaterials(const LinkNodePtr& subtree_root) {
     if (!subtree_root) return;
     updateMaterial(subtree_root);

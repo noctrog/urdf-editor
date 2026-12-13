@@ -4,6 +4,7 @@
 #include <raymath.h>
 #include <robot.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -1000,11 +1001,63 @@ TEST_CASE("DeleteJointCommand::undo refreshes subtree materials after edits whil
     CHECK(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 255);
 }
 
-TEST_CASE("UpdateGeometryMeshCommand::undo restores metadata even if original mesh disappeared") {
-    const auto tmp = std::filesystem::temp_directory_path() / "urdf_editor_test_mesh_undo";
-    std::filesystem::create_directories(tmp);
-    const std::filesystem::path old_mesh_file = tmp / "old.stl";
-    const std::filesystem::path new_mesh_file = tmp / "new.stl";
+TEST_CASE("DeleteVisualCommand routes through Robot::deleteVisual and preserves shared state") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::Material mat;
+    mat.name = "textured_mat";
+    mat.rgba = Vector4{1.0f, 1.0f, 1.0f, 1.0f};
+    robot->getMutableMaterials()["textured_mat"] = mat;
+
+    attachMockVisual(root, "vis_a");
+    attachMockVisual(root, "vis_b");
+    root->link.visual[0].material_name = "textured_mat";
+    root->link.visual[1].material_name = "textured_mat";
+
+    // Simulate a borrowed URDF texture ID shared across both non-embedded primitive visuals.
+    constexpr unsigned int kBorrowedTexId = 999U;
+    root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
+    root->visual_models[1].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
+
+    urdf::OriginRef origin_ref;
+    DeleteVisualCommand del(root, 0, robot, origin_ref);
+    del.execute();
+    REQUIRE(root->link.visual.size() == 1);
+    REQUIRE(root->visual_models.size() == 1);
+    CHECK(root->link.visual[0].name == std::optional<std::string>("vis_b"));
+    CHECK(root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id ==
+          kBorrowedTexId);
+
+    del.undo();
+    REQUIRE(root->link.visual.size() == 2);
+    REQUIRE(root->visual_models.size() == 2);
+    CHECK(root->link.visual[0].name == std::optional<std::string>("vis_a"));
+}
+
+TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files disappear") {
+    struct OwnedTempDir {
+        std::filesystem::path path;
+        bool owned = false;
+        explicit OwnedTempDir(const std::string& prefix) {
+            static std::atomic<uint64_t> counter{0};
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = std::filesystem::temp_directory_path() /
+                   (prefix + "_" + std::to_string(stamp) + "_" + std::to_string(++counter));
+            std::error_code ec;
+            owned = std::filesystem::create_directories(path, ec) && !ec;
+            REQUIRE(owned);
+        }
+        ~OwnedTempDir() {
+            if (!owned) return;
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    OwnedTempDir dir("urdf_editor_test_mesh_undo_redo");
+    const std::filesystem::path old_mesh_file = dir.path / "old.stl";
+    const std::filesystem::path new_mesh_file = dir.path / "new.stl";
     {
         std::ofstream f1(old_mesh_file);
         f1 << "old";
@@ -1022,23 +1075,30 @@ TEST_CASE("UpdateGeometryMeshCommand::undo restores metadata even if original me
     root->link.visual.push_back(vis);
     root->visual_models.push_back(makeCpuOnlyModel());
 
-    UpdateGeometryMeshCommand cmd(mesh, new_mesh_file.string(), ModelTarget{root, true, 0}, robot,
-                                  Shader{},
-                                  [](const std::string&, Vector3) { return makeCpuOnlyModel(); });
-
-    cmd.execute();
+    CommandBuffer cb;
+    cb.add(std::make_shared<UpdateGeometryMeshCommand>(
+        mesh, new_mesh_file.string(), ModelTarget{root, true, 0}, robot, Shader{},
+        [](const std::string&, Vector3) { return makeCpuOnlyModel(); }));
+    cb.execute();
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
     CHECK(mesh->filename == new_mesh_file.string());
     CHECK(mesh->resolved_path == new_mesh_file.string());
     CHECK(root->visual_models[0].meshCount == 1);
 
     // Delete the original mesh file before undoing.
     std::filesystem::remove(old_mesh_file);
-
-    cmd.undo();
+    cb.undo();
+    CHECK(cb.isDirty());
     CHECK(mesh->filename == old_mesh_file.string());
     CHECK(mesh->resolved_path == old_mesh_file.string());
     CHECK(root->visual_models[0].meshCount == 0);
 
-    std::error_code ec;
-    std::filesystem::remove_all(tmp, ec);
+    // Delete the replacement mesh file before redoing; metadata and save-point stay symmetric.
+    std::filesystem::remove(new_mesh_file);
+    cb.redo();
+    CHECK_FALSE(cb.isDirty());
+    CHECK(mesh->filename == new_mesh_file.string());
+    CHECK(mesh->resolved_path == new_mesh_file.string());
+    CHECK(root->visual_models[0].meshCount == 0);
 }
