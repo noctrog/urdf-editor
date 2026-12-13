@@ -169,6 +169,7 @@ void App::setup() {
     SetExitKey(KEY_NULL);
     SetTargetFPS(kTargetFps);
     rlImGuiSetup(true);
+    installPlatformGestures();
 
     recent_files_path_ = editor::defaultRecentFilesPath();
     recent_files_ = editor::loadRecentFiles(recent_files_path_);
@@ -194,14 +195,19 @@ void App::update() {
     command_buffer_.execute();
     updateWindowTitle();
 
-    // Update camera whenever hovered or an MMB drag is already active.
-    if (viewport_hovered_ || camera_mmb_dragging_) {
-        updateCamera();
-    }
+    // Always drain platform gestures each frame so gestures over the sidebar/modals don't queue.
+    const PlatformGestureDelta gestures = consumePlatformGestures();
 
-    // Viewport hover & click-to-select (also guard HUD rect directly to avoid 1-frame lag).
+    // Viewport hover & HUD check (guard HUD rect directly to avoid 1-frame lag).
     const Vector2 mouse = GetMousePosition();
     const bool over_hud = CheckCollisionPointRec(mouse, viewport_hud_rect_);
+
+    // Update camera whenever hovered or an MMB drag is already active.
+    if (viewport_hovered_ || camera_mmb_dragging_) {
+        const PlatformGestureDelta empty_gestures{0.0F, 0.0F, 0};
+        updateCamera((viewport_hovered_ && !over_hud) ? gestures : empty_gestures);
+    }
+
     if (!viewport_hovered_ || over_hud) {
         hovered_node_.reset();
     } else if (gizmo_.state < RGIZMO_STATE_HOT && robot_) {
@@ -998,6 +1004,7 @@ void App::drawMirrorModal() {
 }
 
 void App::cleanup() {
+    removePlatformGestures();
     unloadSceneTexture();
     UnloadShader(shader_);
     UnloadShader(outline_shader_);

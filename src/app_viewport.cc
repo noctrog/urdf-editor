@@ -18,7 +18,10 @@ namespace {
 constexpr float kCameraRotSpeed = 0.003F;
 constexpr float kCameraMoveSpeed = 0.01F;
 constexpr float kCameraZoomSpeed = 1.0F;
+constexpr float kPinchZoomSensitivity = 1.5F;
 constexpr float kCameraPerspFov = 45.0F;
+constexpr float kMinPerspDistance = 0.15F;
+constexpr float kMaxPerspDistance = 200.0F;
 constexpr float kMinOrthoSize = 0.1F;
 constexpr float kMaxOrthoSize = 100.0F;
 const Vector3 kDefaultCameraPosition = {0.0F, 1.5F, 2.5F};
@@ -160,7 +163,7 @@ Vector3 getModelBoundingBoxCenter(const Model& model) {
 
 }  // namespace
 
-void App::updateCamera() {
+void App::updateCamera(const PlatformGestureDelta& gestures) {
     Camera3D* camera = &camera_;
     const bool is_mmb_down = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
     const bool is_shift_down = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -189,11 +192,40 @@ void App::updateCamera() {
 
     if (!viewport_hovered_) return;
 
+    // Native trackpad gestures (macOS pinch-to-zoom, two-finger twist, Smart Zoom double-tap).
+    if (gestures.pinch_zoom != 0.0F) {
+        const float scale = std::exp(-gestures.pinch_zoom * kPinchZoomSensitivity);
+        if (camera->projection == CAMERA_ORTHOGRAPHIC) {
+            camera->fovy = std::clamp(camera->fovy * scale, kMinOrthoSize, kMaxOrthoSize);
+            syncOrthoStandoff(camera);
+        } else {
+            const Vector3 offset = Vector3Subtract(camera->position, camera->target);
+            const float dist = Vector3Length(offset);
+            if (dist > 1e-4F) {
+                const float new_dist =
+                    std::clamp(dist * scale, kMinPerspDistance, kMaxPerspDistance);
+                camera->position =
+                    Vector3Add(camera->target, Vector3Scale(Vector3Normalize(offset), new_dist));
+            }
+        }
+    }
+    if (gestures.twist_deg != 0.0F) {
+        CameraYaw(camera, -gestures.twist_deg * DEG2RAD, true);
+    }
+    if (gestures.smart_zoom != 0) {
+        if (selected_node_) {
+            focusSelected();
+        } else {
+            resetCamera();
+        }
+    }
+
     // Scroll-based controls (trackpad + mouse wheel)
     Vector2 wheel = Vector2Scale(GetMouseWheelMoveV(), 3.0F);
     if (wheel.x != 0.0F || wheel.y != 0.0F) {
-        bool is_ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-        if (is_ctrl_down) {
+        const bool is_zoom_mod = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                                 IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+        if (is_zoom_mod) {
             if (camera->projection == CAMERA_ORTHOGRAPHIC) {
                 const float zoom_factor = std::pow(1.06F, -wheel.y);
                 camera->fovy = std::clamp(camera->fovy * zoom_factor, kMinOrthoSize, kMaxOrthoSize);

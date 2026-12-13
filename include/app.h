@@ -1,6 +1,7 @@
 #pragma once
 
 #include <command.h>
+#include <platform_gestures.h>
 #include <raygizmo.h>
 #include <raylib.h>
 #include <robot.h>
@@ -91,8 +92,8 @@ class App {
 
     enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
 
-    // Updates camera orbit, pan, and zoom from viewport mouse/trackpad input.
-    void updateCamera();
+    // Updates camera orbit, pan, zoom, and trackpad gestures from viewport input.
+    void updateCamera(const PlatformGestureDelta& gestures);
     // Resets the camera to its default perspective position and target.
     void resetCamera();
     // Moves the camera to a standard orthographic-friendly viewing angle around the current target.

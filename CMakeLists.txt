@@ -146,6 +146,9 @@ set(APP_SRC_FILES
     src/app_viewport.cc
     src/main.cc
 )
+if(APPLE)
+    list(APPEND APP_SRC_FILES src/macos_gestures.m)
+endif()
 add_executable(${PROJECT_NAME} ${APP_SRC_FILES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -155,7 +158,10 @@ target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE
     ${raylib_SOURCE_DIR}/src/external
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE urdf_core rlimgui imgui nfd)
-target_compile_options(${PROJECT_NAME} PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
+target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FIRST_PARTY_WARNING_FLAGS}>)
+if(APPLE)
+    target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
+endif()
 
 # Tests
 option(BUILD_TESTING "Build unit tests" ON)

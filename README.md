@@ -71,7 +71,10 @@ The top-right viewport HUD also provides one-click **Persp/Ortho**, **Iso**, **F
 |------------------------------------------------|------------------------------------|
 | Middle mouse drag / two-finger scroll          | Orbit                              |
 | Shift + middle mouse drag / Shift + scroll     | Pan                                |
-| Ctrl + scroll                                  | Zoom                               |
+| Ctrl/Cmd + scroll                              | Zoom                               |
+| Pinch (macOS trackpad)                         | Zoom                               |
+| Two-finger twist (macOS trackpad)              | Rotate camera yaw                  |
+| Two-finger double-tap (macOS trackpad)         | Focus selected / Reset camera      |
 | F                                              | Focus selected                     |
 | Home                                           | Reset camera                       |
 | Numpad 0                                       | Isometric view                     |
