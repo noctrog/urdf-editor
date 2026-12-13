@@ -5,6 +5,7 @@
 #include <raygizmo.h>
 #include <raylib.h>
 #include <robot.h>
+#include <xacro.h>
 
 #include <filesystem>
 #include <functional>
@@ -78,6 +79,8 @@ class App {
     void refreshAnalysisCaches();
     // Draws the Mirror Subtree modal dialog.
     void drawMirrorModal();
+    // Draws the Xacro Arguments modal dialog when opening a .xacro with <xacro:arg> declarations.
+    void drawXacroArgsModal();
     // Opens the Mirror Subtree dialog targeting the supplied non-root link.
     void openMirrorModal(const urdf::LinkNodePtr& link);
     // Returns the non-root link targeted by Mirror Subtree for the current selection, if any.
@@ -113,8 +116,11 @@ class App {
     void handleShortcuts();
     // Creates a new empty robot document with a clean undo history.
     void newRobot();
-    // Loads a URDF file from path, showing an error modal without clobbering state on failure.
+    // Loads a URDF or .xacro file from path, showing an error modal without clobbering state.
     void loadFile(const std::string& path);
+    // Expands and loads a .xacro file using the supplied (name, value) overrides.
+    void loadXacroFile(const std::string& path,
+                       const std::vector<std::pair<std::string, std::string>>& args = {});
     // Opens a URDF file after confirming that unsaved work can be discarded.
     void openFile();
     // Saves to the current file path, or delegates to Save As if none is set.
@@ -226,9 +232,16 @@ class App {
     bool pending_discard_ = false;
     std::function<void()> discard_action_;
 
-    // Tracks a URDF load failure to display in the Load Error modal.
+    // Tracks a URDF/xacro load failure to display in the Load Error modal.
     bool pending_load_error_ = false;
+    bool load_error_missing_xacro_ = false;
+    double xacro_cmd_copied_until_ = 0.0;
     std::string load_error_message_;
+
+    // Tracks pending .xacro argument overrides before invoking the xacro CLI.
+    bool pending_xacro_args_ = false;
+    std::string pending_xacro_path_;
+    std::vector<urdf::XacroArg> pending_xacro_args_list_;
 
     // Tracks a URDF save failure to display in the Save Error modal.
     bool pending_save_error_ = false;
@@ -262,6 +275,7 @@ class App {
     // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
     std::string initial_file_path_;
     std::string current_file_path_;
+    std::string loaded_xacro_source_;
     std::string last_window_title_;
     std::vector<std::string> recent_files_;
     std::filesystem::path recent_files_path_;

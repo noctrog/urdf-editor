@@ -274,6 +274,7 @@ void App::drawMenu() {
     drawXmlPreviewPanel();
     drawStatusBar();
     drawMirrorModal();
+    drawXacroArgsModal();
 
     // Validation popup (triggered by saveFile)
     if (pending_save_) {
@@ -328,18 +329,34 @@ void App::drawMenu() {
         ImGui::EndPopup();
     }
 
-    // Load error modal (triggered when opening an invalid URDF fails)
+    // Load error modal (triggered when opening an invalid URDF or missing xacro fails)
     if (pending_load_error_) {
         ImGui::OpenPopup("Load Error");
         pending_load_error_ = false;
     }
     if (ImGui::BeginPopupModal("Load Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to load URDF file:");
+        if (load_error_missing_xacro_) {
+            ImGui::TextColored(ImVec4(1.0F, 0.72F, 0.25F, 1.0F), "Xacro tool not found:");
+        } else {
+            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to load URDF file:");
+        }
         ImGui::Spacing();
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0F);
         ImGui::TextWrapped("%s", load_error_message_.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Separator();
+        if (load_error_missing_xacro_) {
+            const std::string install_cmd = urdf::xacroInstallCommand();
+            if (ImGui::Button(fmt::format("Copy '{}'", install_cmd).c_str())) {
+                ImGui::SetClipboardText(install_cmd.c_str());
+                xacro_cmd_copied_until_ = GetTime() + 1.5;
+            }
+            if (GetTime() < xacro_cmd_copied_until_) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.25F, 0.9F, 0.35F, 1.0F), "Copied!");
+            }
+            ImGui::SameLine();
+        }
         if (ImGui::Button("OK")) {
             ImGui::CloseCurrentPopup();
         }
@@ -487,11 +504,25 @@ void App::newRobot() {
     robot_ = std::make_shared<urdf::Robot>(root);
     robot_->setShader(shader_);
     current_file_path_.clear();
+    loaded_xacro_source_.clear();
 }
 
 void App::loadFile(const std::string& path) {
+    if (editor::isXacroPath(path)) {
+        std::vector<urdf::XacroArg> args = urdf::parseXacroArgs(path);
+        if (!args.empty()) {
+            pending_xacro_path_ = path;
+            pending_xacro_args_list_ = std::move(args);
+            pending_xacro_args_ = true;
+            return;
+        }
+        loadXacroFile(path);
+        return;
+    }
+
     auto res = urdf::buildRobot(path.c_str());
     if (!res) {
+        load_error_missing_xacro_ = false;
         load_error_message_ = res.error;
         pending_load_error_ = true;
         return;
@@ -503,12 +534,44 @@ void App::loadFile(const std::string& path) {
     robot_->forwardKinematics();
     robot_->setShader(shader_);
     current_file_path_ = path;
+    loaded_xacro_source_.clear();
+    recordRecentFile(path);
+}
+
+void App::loadXacroFile(const std::string& path,
+                        const std::vector<std::pair<std::string, std::string>>& args) {
+    const urdf::XacroResult xacro_res = urdf::expandXacroFile(path, args);
+    if (!xacro_res.ok) {
+        load_error_missing_xacro_ = xacro_res.executable_not_found;
+        load_error_message_ = xacro_res.error;
+        pending_load_error_ = true;
+        return;
+    }
+
+    const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
+    auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
+    if (!res) {
+        load_error_missing_xacro_ = false;
+        load_error_message_ = res.error;
+        pending_load_error_ = true;
+        return;
+    }
+
+    clearSelection();
+    command_buffer_.reset();
+    robot_ = *res.value;
+    robot_->buildGeometry();
+    robot_->forwardKinematics();
+    robot_->setShader(shader_);
+    // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting .xacro.
+    current_file_path_.clear();
+    loaded_xacro_source_ = path;
     recordRecentFile(path);
 }
 
 void App::openFile() {
     NFD::UniquePath out_path;
-    nfdfilteritem_t filter_item[1] = {{"URDF file", "urdf,xml"}};
+    nfdfilteritem_t filter_item[1] = {{"URDF / Xacro file", "urdf,xml,xacro"}};
     nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
     if (result == NFD_OKAY) {
         loadFile(out_path.get());
@@ -523,6 +586,7 @@ bool App::writeRobotToPath(const std::string& path) {
     if (!robot_) return false;
     if (exportRobot(*robot_, path)) {
         current_file_path_ = path;
+        loaded_xacro_source_.clear();
         command_buffer_.setSavePoint();
         recordRecentFile(path);
         return true;
@@ -582,10 +646,15 @@ void App::resetAllJoints() {
 void App::updateWindowTitle() {
     std::string title = "URDF Editor";
     if (robot_) {
-        std::string display_name =
-            current_file_path_.empty()
-                ? "Untitled"
-                : std::filesystem::path(current_file_path_).filename().string();
+        std::string display_name;
+        if (!current_file_path_.empty()) {
+            display_name = std::filesystem::path(current_file_path_).filename().string();
+        } else if (!loaded_xacro_source_.empty()) {
+            display_name = fmt::format(
+                "{} (expanded)", std::filesystem::path(loaded_xacro_source_).filename().string());
+        } else {
+            display_name = "Untitled";
+        }
         title =
             fmt::format("URDF Editor - {}{}", display_name, command_buffer_.isDirty() ? "*" : "");
     }
@@ -1171,6 +1240,57 @@ void App::drawMirrorModal() {
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) {
             mirror_source_link_.reset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void App::drawXacroArgsModal() {
+    if (pending_xacro_args_) {
+        ImGui::OpenPopup("Xacro Arguments");
+        pending_xacro_args_ = false;
+    }
+
+    if (ImGui::BeginPopupModal("Xacro Arguments", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const std::string filename = std::filesystem::path(pending_xacro_path_).filename().string();
+        ImGui::Text("Expand %s", filename.c_str());
+        ImGui::TextDisabled(
+            "Override <xacro:arg> values if needed. Saving later writes a new .urdf file.");
+        ImGui::Separator();
+
+        const float list_h =
+            std::min(240.0F, static_cast<float>(pending_xacro_args_list_.size()) * 28.0F + 10.0F);
+        if (ImGui::BeginChild("##XacroArgsList", ImVec2(420.0F, list_h), false)) {
+            for (size_t i = 0; i < pending_xacro_args_list_.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(pending_xacro_args_list_[i].name.c_str());
+                ImGui::SameLine(180.0F);
+                ImGui::SetNextItemWidth(-1.0F);
+                ImGui::InputText("##val", &pending_xacro_args_list_[i].default_value);
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        if (ImGui::Button("Expand & Open")) {
+            std::vector<std::pair<std::string, std::string>> overrides;
+            overrides.reserve(pending_xacro_args_list_.size());
+            for (const auto& arg : pending_xacro_args_list_) {
+                overrides.emplace_back(arg.name, arg.default_value);
+            }
+            const std::string path = std::move(pending_xacro_path_);
+            pending_xacro_path_.clear();
+            pending_xacro_args_list_.clear();
+            ImGui::CloseCurrentPopup();
+            loadXacroFile(path, overrides);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            pending_xacro_path_.clear();
+            pending_xacro_args_list_.clear();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

@@ -15,7 +15,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 
 # Features
 
-- Create new robots or load existing URDF files (File dialog, drag-and-drop, or Open Recent)
+- Create new robots or load existing URDF / `.xacro` files (File dialog, drag-and-drop, or Open Recent; `.xacro` expands via the optional `xacro` CLI with `<xacro:arg>` overrides and saves safely as `.urdf`)
 - Interactive robot tree with drag-and-drop to reparent joints, right-click context menu (`Create Joint`, `Duplicate`, `Mirror Subtree...`, `Delete`), subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
 - Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, per-link/total Center of Mass with principal inertia boxes, and live self-collision highlighting

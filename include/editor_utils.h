@@ -54,12 +54,20 @@ inline Vector3 displayAnglesToRadians(Vector3 disp, bool degrees) {
     return degrees ? Vector3{disp.x * DEG2RAD, disp.y * DEG2RAD, disp.z * DEG2RAD} : disp;
 }
 
-// Returns true if path has a .urdf or .xml extension (case-insensitive).
+// Returns true if path has a .xacro extension (case-insensitive, including .urdf.xacro).
+inline bool isXacroPath(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".xacro";
+}
+
+// Returns true if path has a .urdf, .xml, or .xacro extension (case-insensitive).
 inline bool hasUrdfExtension(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".urdf" || ext == ".xml";
+    return ext == ".urdf" || ext == ".xml" || ext == ".xacro";
 }
 
 // Returns the platform-appropriate file path for persisting the recent-files list.

@@ -1,0 +1,43 @@
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace urdf {
+
+// A <xacro:arg name="..." default="..."/> declaration discovered in a .xacro file.
+struct XacroArg {
+    std::string name;
+    std::string default_value;
+};
+
+// Result of invoking the external xacro CLI on a .xacro file.
+struct XacroResult {
+    bool ok = false;
+    bool executable_not_found = false;
+    std::string xml;
+    std::string error;
+};
+
+// Scans a .xacro file for <xacro:arg name="..." default="..."/> declarations so the editor can
+// let the user review or override arguments before expansion.
+std::vector<XacroArg> parseXacroArgs(const std::string& xacro_path);
+
+// Expands a .xacro file into URDF XML by invoking the xacro CLI directly (no shell).
+//
+// Args:
+//   xacro_path: Path to the input .xacro / .urdf.xacro file.
+//   args: Optional (name, value) overrides passed as "name:=value".
+//   executable: Executable name or path (defaults to "xacro", with Python module fallback).
+XacroResult expandXacroFile(const std::string& xacro_path,
+                            const std::vector<std::pair<std::string, std::string>>& args = {},
+                            const std::string& executable = "xacro");
+
+// Returns a platform-specific installation hint when xacro is not found in PATH.
+std::string xacroInstallHint();
+
+// Returns a concise platform-specific command the user can copy to install xacro.
+std::string xacroInstallCommand();
+
+}  // namespace urdf

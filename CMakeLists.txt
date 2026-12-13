@@ -131,6 +131,7 @@ add_library(urdf_core STATIC
     src/robot_validation.cc
     src/urdf_export.cc
     src/urdf_parse.cc
+    src/xacro.cc
 )
 target_include_directories(urdf_core
     PUBLIC include
@@ -195,6 +196,7 @@ if(BUILD_TESTING)
         tests/test_editor_utils.cc
         tests/test_mirror_subtree.cc
         tests/test_robot_analysis.cc
+        tests/test_xacro.cc
     )
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
