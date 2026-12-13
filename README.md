@@ -33,10 +33,23 @@ stack and is platform agnostic, you only need a C++17 compiler.
 
 # Install
 
-All C++ dependencies are automatically downloaded and compiled via CMake
-FetchContent. You only need a C++17 compiler and CMake 3.10+.
+## Prebuilt Binaries
 
-## Linux
+Download the latest prebuilt archive for your platform from the [GitHub Releases](https://github.com/noctrog/urdf-editor/releases/latest) page:
+
+- **Linux**: `urdf-editor-linux-x86_64.tar.gz` or `urdf-editor-linux-aarch64.tar.gz` (requires `libgtk-3-0`)
+- **macOS**: `urdf-editor-macos-arm64.tar.gz` (Apple Silicon) or `urdf-editor-macos-x86_64.tar.gz` (Intel)
+- **Windows**: `urdf-editor-windows-x86_64.zip`
+
+You can launch the editor directly or pass a `.urdf`/`.xacro` file on the command line (`./urdf-editor path/to/robot.urdf`).
+
+> **Optional `.xacro` support**: Loading `.xacro` files uses the external `xacro` CLI (`pip install xacro` or your ROS distro's `xacro` package). Everything else works with zero external tools.
+
+## Build from Source
+
+All C++ dependencies are automatically downloaded and compiled via CMake FetchContent. You only need a C++17 compiler and CMake 3.10+.
+
+### Linux
 
 Install the required system libraries first:
 
@@ -53,7 +66,7 @@ cmake --build build -j$(nproc)
 ./build/urdf-editor
 ```
 
-## macOS
+### macOS
 
 No extra system libraries are needed. Just build with CMake:
 
@@ -62,6 +75,18 @@ git clone https://github.com/noctrog/urdf-editor && cd urdf-editor
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(sysctl -n hw.ncpu)
 ./build/urdf-editor
+```
+
+### Windows
+
+With Visual Studio 2022 (MSVC) and CMake installed:
+
+```powershell
+git clone https://github.com/noctrog/urdf-editor
+cd urdf-editor
+cmake -B build -S .
+cmake --build build --config Release --parallel
+.\build\Release\urdf-editor.exe
 ```
 
 # Usage
