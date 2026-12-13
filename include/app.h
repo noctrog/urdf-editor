@@ -11,6 +11,7 @@
 #include <memory>
 #include <nfd.hpp>
 #include <optional>
+#include <set>
 #include <variant>
 #include <vector>
 
@@ -69,6 +70,12 @@ class App {
     void drawValidationPanel();
     // Draws a floating pose panel with sliders for every articulated joint.
     void drawJointStatesPanel();
+    // Draws a read-only floating window displaying live exported URDF XML.
+    void drawXmlPreviewPanel();
+    // Draws the bottom robot summary and mode status bar.
+    void drawStatusBar();
+    // Refreshes cached robot stats and (when enabled) self-collision pairs when state changes.
+    void refreshAnalysisCaches();
     // Draws the Mirror Subtree modal dialog.
     void drawMirrorModal();
     // Opens the Mirror Subtree dialog targeting the supplied non-root link.
@@ -157,6 +164,7 @@ class App {
 
     static constexpr float kMinSidePanelWidth = 220.0F;
     static constexpr float kMinViewportWidth = 100.0F;
+    static constexpr float kStatusBarHeight = 24.0F;
     static constexpr float kPrismaticDefaultRange = 1.0F;
 
     CommandBuffer command_buffer_;
@@ -188,12 +196,16 @@ class App {
     bool bShowInertials_{false};
     bool bShowValidation_{false};
     bool bShowJointStates_{false};
+    bool bShowXmlPreview_{false};
+    bool bDisplayDegrees_{false};
+    bool bCheckSelfCollisions_{false};
     bool bWindowShouldClose_;
     int menubar_height_{0};
     float side_panel_width_{350.0F};
     bool pending_about_{false};
     std::string rename_error_;
     std::string material_rename_error_;
+    std::string inertial_error_;
 
     char tree_filter_[128] = {};
 
@@ -231,6 +243,22 @@ class App {
     bool mirror_mesh_scale_ = true;
     bool mirror_custom_naming_ = false;
 
+    // Cached live URDF XML preview state.
+    std::string xml_preview_cache_;
+    const urdf::Robot* xml_preview_robot_ = nullptr;
+    uint64_t xml_preview_revision_ = 0;
+    size_t xml_preview_lines_ = 0;
+    double xml_copied_until_ = 0.0;
+
+    // Cached robot summary statistics and self-collision results.
+    urdf::RobotStats robot_stats_;
+    std::vector<urdf::SelfCollisionPair> self_collisions_;
+    std::set<const urdf::LinkNode*> colliding_links_;
+    const urdf::Robot* analysis_robot_ = nullptr;
+    uint64_t analysis_cmd_rev_ = 0;
+    uint64_t analysis_pose_rev_ = 0;
+    bool analysis_checked_collisions_ = false;
+
     // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
     std::string initial_file_path_;
     std::string current_file_path_;
@@ -258,6 +286,11 @@ class App {
     // Draws an undoable numeric input and invokes post_action after each committed edit.
     void inputFloatUndoable(const char* label, float& value, float step = 0, float step_fast = 0,
                             const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
+    // Draws an undoable scalar input that converts radians <-> degrees when is_angular and
+    // bDisplayDegrees_ are both true, using stable "###id" ImGui labels.
+    void inputAngleUndoable(const char* base_label, const char* id, float& rad_value,
+                            bool is_angular, const char* deg_suffix = "deg", float step = 0,
+                            float step_fast = 0, std::function<void()> post_action = nullptr);
     // Draws an undoable three-component floating-point input.
     void inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt = "%.3f",
                              std::function<void()> post_action = nullptr);

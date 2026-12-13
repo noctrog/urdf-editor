@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 
 TEST_CASE("computeInertia: box") {
@@ -349,4 +350,191 @@ TEST_CASE("Robot::computeCenterOfMass: rotates local CoM and ignores non-finite 
     CHECK(com.position.x == doctest::Approx(0.0f).epsilon(1e-4));
     CHECK(com.position.y == doctest::Approx(0.5f).epsilon(1e-4));
     CHECK(com.position.z == doctest::Approx(0.0f).epsilon(1e-4));
+}
+
+namespace {
+
+// Builds a closed, outward-wound unit cube mesh covering [min_x, max_x] x [min_y, max_y] x
+// [min_z, max_z] backed by caller-owned vectors (no GL calls).
+struct SyntheticBoxMesh {
+    std::vector<float> verts;
+    std::vector<unsigned short> indices;
+    ::Mesh mesh{};
+
+    SyntheticBoxMesh(Vector3 lo, Vector3 hi, bool flip_winding = false) {
+        verts = {
+            lo.x, lo.y, lo.z,  // 0
+            hi.x, lo.y, lo.z,  // 1
+            hi.x, hi.y, lo.z,  // 2
+            lo.x, hi.y, lo.z,  // 3
+            lo.x, lo.y, hi.z,  // 4
+            hi.x, lo.y, hi.z,  // 5
+            hi.x, hi.y, hi.z,  // 6
+            lo.x, hi.y, hi.z,  // 7
+        };
+        indices = {
+            0, 2, 1, 0, 3, 2,  // -Z
+            4, 5, 6, 4, 6, 7,  // +Z
+            0, 1, 5, 0, 5, 4,  // -Y
+            2, 3, 7, 2, 7, 6,  // +Y
+            0, 4, 7, 0, 7, 3,  // -X
+            1, 2, 6, 1, 6, 5,  // +X
+        };
+        if (flip_winding) {
+            for (size_t i = 0; i < indices.size(); i += 3) {
+                std::swap(indices[i + 1], indices[i + 2]);
+            }
+        }
+        mesh.vertexCount = 8;
+        mesh.triangleCount = 12;
+        mesh.vertices = verts.data();
+        mesh.indices = indices.data();
+    }
+};
+
+}  // namespace
+
+TEST_CASE("computeMeshInertia: exact volume, CoM, and inertia for offset/scaled/mirrored cube") {
+    // Box [1, 3] x [0, 1] x [-2, 2] -> size (2, 1, 4), center (2, 0.5, 0), volume 8.
+    SyntheticBoxMesh cube({1.0F, 0.0F, -2.0F}, {3.0F, 1.0F, 2.0F});
+    const float mass = 12.0F;
+    const auto res = urdf::computeMeshInertia(mass, {cube.mesh});
+    REQUIRE(res.valid);
+    CHECK(res.volume == doctest::Approx(8.0F));
+    CHECK(res.center_of_mass.x == doctest::Approx(2.0F));
+    CHECK(res.center_of_mass.y == doctest::Approx(0.5F));
+    CHECK(res.center_of_mass.z == doctest::Approx(0.0F));
+
+    const urdf::Inertia expected =
+        urdf::computeInertia(mass, std::make_shared<urdf::Box>(Vector3{2.0F, 1.0F, 4.0F}));
+    CHECK(res.inertia.ixx == doctest::Approx(expected.ixx));
+    CHECK(res.inertia.iyy == doctest::Approx(expected.iyy));
+    CHECK(res.inertia.izz == doctest::Approx(expected.izz));
+    CHECK(res.inertia.ixy == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(res.inertia.ixz == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(res.inertia.iyz == doctest::Approx(0.0F).epsilon(1e-5));
+
+    // Inward-wound and negatively scaled (mirrored) meshes still yield positive volume & inertia.
+    SyntheticBoxMesh flipped({0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}, true);
+    const auto res_mirrored =
+        urdf::computeMeshInertia(6.0F, {flipped.mesh}, Vector3{2.0F, -3.0F, 1.0F});
+    REQUIRE(res_mirrored.valid);
+    CHECK(res_mirrored.volume == doctest::Approx(6.0F));
+    CHECK(res_mirrored.center_of_mass.x == doctest::Approx(1.0F));
+    CHECK(res_mirrored.center_of_mass.y == doctest::Approx(-1.5F));
+    CHECK(res_mirrored.center_of_mass.z == doctest::Approx(0.5F));
+    const urdf::Inertia exp_m =
+        urdf::computeInertia(6.0F, std::make_shared<urdf::Box>(Vector3{2.0F, 3.0F, 1.0F}));
+    CHECK(res_mirrored.inertia.ixx == doctest::Approx(exp_m.ixx));
+    CHECK(res_mirrored.inertia.iyy == doctest::Approx(exp_m.iyy));
+    CHECK(res_mirrored.inertia.izz == doctest::Approx(exp_m.izz));
+}
+
+TEST_CASE("computeGeometryInertial: transforms rotated primitive and loads bundled DAE mesh") {
+    // Box (2, 1, 1) rotated 90 deg around Z -> long axis lies along Y.
+    auto box = std::make_shared<urdf::Box>(Vector3{2.0F, 1.0F, 1.0F});
+    const urdf::Origin ori({1.0F, 2.0F, 3.0F}, {0.0F, 0.0F, PI * 0.5F});
+    const auto res = urdf::computeGeometryInertial(12.0F, box, ori);
+    REQUIRE(res.valid);
+    CHECK(res.center_of_mass.x == doctest::Approx(1.0F));
+    CHECK(res.center_of_mass.y == doctest::Approx(2.0F));
+    CHECK(res.center_of_mass.z == doctest::Approx(3.0F));
+    // For (1, 2, 1) with mass=12: ixx = 2^2+1^2 = 5, iyy = 1^2+1^2 = 2, izz = 1^2+2^2 = 5.
+    CHECK(res.inertia.ixx == doctest::Approx(5.0F));
+    CHECK(res.inertia.iyy == doctest::Approx(2.0F));
+    CHECK(res.inertia.izz == doctest::Approx(5.0F));
+
+    // Bundled closed mesh file.
+    const std::string dae_path =
+        (std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources" / "meshes" / "l_finger.dae")
+            .string();
+    auto mesh = std::make_shared<urdf::Mesh>("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F});
+    const auto mesh_res = urdf::computeGeometryInertial(1.0F, mesh);
+    REQUIRE(mesh_res.valid);
+    CHECK(mesh_res.volume > 0.0F);
+    CHECK(mesh_res.inertia.ixx > 0.0F);
+    CHECK(mesh_res.inertia.iyy > 0.0F);
+    CHECK(mesh_res.inertia.izz > 0.0F);
+}
+
+TEST_CASE("fitCollisionFromVisual: copies and fits Box/Cylinder/Sphere around visual mesh") {
+    SyntheticBoxMesh cube({1.0F, -1.0F, 0.0F}, {3.0F, 1.0F, 4.0F});
+    Model fake_model{};
+    fake_model.meshCount = 1;
+    fake_model.meshes = &cube.mesh;
+
+    urdf::Visual vis;
+    vis.origin = urdf::Origin({0.5F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+    vis.geometry.type = std::make_shared<urdf::Mesh>("part.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+
+    const auto copied =
+        urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kCopyVisual, &fake_model);
+    REQUIRE(copied.has_value());
+    REQUIRE(std::dynamic_pointer_cast<urdf::Mesh>(copied->geometry.type) != nullptr);
+    CHECK(copied->geometry.type.get() != vis.geometry.type.get());
+
+    const auto box_col =
+        urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingBox, &fake_model);
+    REQUIRE(box_col.has_value());
+    auto box = std::dynamic_pointer_cast<urdf::Box>(box_col->geometry.type);
+    REQUIRE(box != nullptr);
+    CHECK(box->size.x == doctest::Approx(2.0F));
+    CHECK(box->size.y == doctest::Approx(2.0F));
+    CHECK(box->size.z == doctest::Approx(4.0F));
+    REQUIRE(box_col->origin.has_value());
+    CHECK(box_col->origin->xyz.x == doctest::Approx(2.5F));
+    CHECK(box_col->origin->xyz.y == doctest::Approx(0.0F));
+    CHECK(box_col->origin->xyz.z == doctest::Approx(2.0F));
+
+    const auto cyl_col =
+        urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingCylinder, &fake_model);
+    REQUIRE(cyl_col.has_value());
+    auto cyl = std::dynamic_pointer_cast<urdf::Cylinder>(cyl_col->geometry.type);
+    REQUIRE(cyl != nullptr);
+    CHECK(cyl->radius == doctest::Approx(std::sqrt(2.0F)));
+    CHECK(cyl->length == doctest::Approx(4.0F));
+
+    const auto sph_col =
+        urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingSphere, &fake_model);
+    REQUIRE(sph_col.has_value());
+    auto sph = std::dynamic_pointer_cast<urdf::Sphere>(sph_col->geometry.type);
+    REQUIRE(sph != nullptr);
+    CHECK(sph->radius == doctest::Approx(std::sqrt(6.0F)));
+
+    // Rotated visual origin + negative mesh scale transforms fitted center accurately.
+    urdf::Visual rot_vis;
+    rot_vis.origin = urdf::Origin({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, PI * 0.5F});
+    rot_vis.geometry.type =
+        std::make_shared<urdf::Mesh>("part.stl", "", Vector3{-1.0F, 1.0F, 1.0F});
+    const auto rot_box =
+        urdf::fitCollisionFromVisual(rot_vis, urdf::FitCollisionShape::kBoundingBox, &fake_model);
+    REQUIRE(rot_box.has_value());
+    REQUIRE(rot_box->origin.has_value());
+    // Scaled local center is (-2, 0, 2); rotated +90 deg around Z -> (0, -2, 2).
+    CHECK(rot_box->origin->xyz.x == doctest::Approx(0.0F).epsilon(1e-4));
+    CHECK(rot_box->origin->xyz.y == doctest::Approx(-2.0F).epsilon(1e-4));
+    CHECK(rot_box->origin->xyz.z == doctest::Approx(2.0F).epsilon(1e-4));
+}
+
+TEST_CASE("computeMeshInertia: handles far-from-origin meshes and rejects open/degenerate meshes") {
+    // Unit cube far from origin: reference-point shifting prevents catastrophic cancellation.
+    SyntheticBoxMesh far_cube({1000.0F, 1000.0F, 1000.0F}, {1001.0F, 1001.0F, 1001.0F});
+    const auto res = urdf::computeMeshInertia(6.0F, {far_cube.mesh});
+    REQUIRE(res.valid);
+    CHECK(res.volume == doctest::Approx(1.0F));
+    CHECK(res.center_of_mass.x == doctest::Approx(1000.5F));
+    CHECK(res.center_of_mass.y == doctest::Approx(1000.5F));
+    CHECK(res.center_of_mass.z == doctest::Approx(1000.5F));
+    // Unit cube of mass 6 -> I = 6/6 = 1.0 on diagonal.
+    CHECK(res.inertia.ixx == doctest::Approx(1.0F).epsilon(1e-4));
+    CHECK(res.inertia.iyy == doctest::Approx(1.0F).epsilon(1e-4));
+    CHECK(res.inertia.izz == doctest::Approx(1.0F).epsilon(1e-4));
+
+    // Single planar triangle (open/zero-volume mesh) must return invalid.
+    float tri_verts[9] = {0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F};
+    ::Mesh planar{};
+    planar.vertexCount = 3;
+    planar.triangleCount = 1;
+    planar.vertices = tri_verts;
+    CHECK_FALSE(urdf::computeMeshInertia(1.0F, {planar}).valid);
 }

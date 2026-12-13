@@ -3,6 +3,7 @@
 #include <raylib.h>
 #include <raymath.h>
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -354,6 +355,8 @@ struct DrawOptions {
     bool show_visuals = true;
     bool xray_visuals = false;
     bool show_collisions = true;
+    // Optional set of links currently in self-collision to highlight in bright red.
+    const std::set<const LinkNode*>* colliding_links = nullptr;
 };
 
 // Owns the editable URDF tree, shared materials, and generated scene resources.
@@ -367,6 +370,8 @@ class Robot {
     void forwardKinematics();
     // Recomputes transforms for link and all of its descendants.
     static void forwardKinematics(LinkNodePtr& link);
+    // Returns a monotonic revision incremented on every forwardKinematics() call.
+    uint64_t poseRevision() const;
 
     // Generates all visual and collision models from their URDF geometry.
     void buildGeometry();
@@ -459,6 +464,7 @@ class Robot {
     // Other top-level <robot> XML extensions (e.g. <gazebo>, <ros2_control>) retained for export.
     std::vector<std::string> extra_xml_;
     std::string urdf_dir_;
+    uint64_t pose_revision_ = 0;
 };
 
 using RobotPtr = std::shared_ptr<Robot>;
@@ -474,6 +480,60 @@ using RobotPtr = std::shared_ptr<Robot>;
 // Returns:
 //   The primitive's inertia tensor, or zeros for unsupported geometry.
 Inertia computeInertia(float mass, const GeometryTypePtr& geometry);
+
+// Mass properties computed from a primitive or closed triangle mesh.
+struct ComputedInertial {
+    bool valid = false;
+    Vector3 center_of_mass{};
+    Inertia inertia{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    float volume = 0.0F;
+};
+
+// Computes exact volume, center of mass, and 3x3 inertia tensor (about CoM) for a closed
+// triangle mesh using the signed-tetrahedron method. Handles both outward and inward winding
+// as well as mirrored (negative) scale.
+ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshes,
+                                    Vector3 scale = {1.0F, 1.0F, 1.0F});
+
+// Computes mass properties for any geometry (Box, Cylinder, Sphere, or Mesh) and transforms
+// the resulting center of mass and inertia tensor into the owning link frame via geom_origin.
+// When loaded_model is non-null and has meshes, its CPU vertex buffers are used directly;
+// otherwise Mesh geometry falls back to LoadMeshesFromFile(mesh->resolved_path).
+ComputedInertial computeGeometryInertial(float mass, const GeometryTypePtr& geometry,
+                                         const std::optional<Origin>& geom_origin = std::nullopt,
+                                         const Model* loaded_model = nullptr);
+
+// Strategy for generating a collision element from an existing visual.
+enum class FitCollisionShape { kCopyVisual, kBoundingBox, kBoundingCylinder, kBoundingSphere };
+
+// Builds a Collision fitted to a Visual (exact clone or bounding Box/Cylinder/Sphere).
+// Returns std::nullopt if the visual geometry is missing or has no valid vertices.
+std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisionShape shape,
+                                                const Model* visual_model = nullptr);
+
+// Aggregate summary statistics for a robot at its current forward-kinematics pose.
+struct RobotStats {
+    size_t link_count = 0;
+    size_t joint_count = 0;
+    size_t dof_count = 0;
+    float total_mass = 0.0F;
+    Vector3 bounds_min{};
+    Vector3 bounds_max{};
+    Vector3 bounds_size{};
+    bool has_bounds = false;
+};
+
+// Computes link/joint/DOF counts, total mass, and overall world-space bounding box.
+RobotStats computeRobotStats(const Robot& robot);
+
+// Two non-adjacent links whose collision geometries overlap at the current robot pose.
+struct SelfCollisionPair {
+    LinkNodePtr link_a;
+    LinkNodePtr link_b;
+};
+
+// Detects overlapping collision geometries between non-adjacent links using OBB/sphere SAT tests.
+std::vector<SelfCollisionPair> detectSelfCollisions(const Robot& robot);
 
 // Equivalent uniform-density box representing a link's principal moments of inertia.
 struct PrincipalInertiaBox {

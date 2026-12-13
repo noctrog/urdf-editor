@@ -3,6 +3,7 @@
 #include <import_mesh.h>
 #include <robot.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -104,12 +105,15 @@ class CommandBuffer {
     void setSavePoint();
     // Drops all command history and marks the result as saved.
     void reset();
+    // Returns a monotonic revision counter incremented whenever history mutates state.
+    uint64_t revision() const;
 
    private:
     std::vector<CommandPtr> executed_commands_;
     std::vector<CommandPtr> new_commands_;
     size_t current_command_;
     size_t save_point_ = 0;
+    uint64_t revision_ = 0;
 };
 
 // Replaces the active robot with a new empty robot while preserving undo state.
@@ -252,16 +256,18 @@ class DeleteVisualCommand : public Command {
     urdf::OriginRef& selected_origin_;
 };
 
-// Appends a collision element to a link.
+// Appends a collision element to a link (default unit Box when initial_collision is omitted).
 class AddCollisionCommand : public Command {
    public:
-    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin);
+    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin,
+                        std::optional<urdf::Collision> initial_collision = std::nullopt);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
     urdf::OriginRef& selected_origin_;
+    std::optional<urdf::Collision> initial_collision_;
 };
 
 // Removes a collision element while retaining its data for undo.

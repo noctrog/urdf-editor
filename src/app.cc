@@ -186,14 +186,15 @@ Rectangle App::getViewportRect() const {
     const float max_panel = std::max(min_panel, screen_w - kMinViewportWidth);
     const float panel_w = std::clamp(side_panel_width_, min_panel, max_panel);
     const float vp_w = std::max(1.0F, screen_w - panel_w);
-    const float vp_h =
-        std::max(1.0F, static_cast<float>(GetScreenHeight()) - static_cast<float>(menubar_height_));
+    const float vp_h = std::max(1.0F, static_cast<float>(GetScreenHeight()) -
+                                          static_cast<float>(menubar_height_) - kStatusBarHeight);
     return {panel_w, static_cast<float>(menubar_height_), vp_w, vp_h};
 }
 
 void App::update() {
     command_buffer_.execute();
     updateWindowTitle();
+    refreshAnalysisCaches();
 
     // Always drain platform gestures each frame so gestures over the sidebar/modals don't queue.
     const PlatformGestureDelta gestures = consumePlatformGestures();
@@ -267,8 +268,11 @@ void App::drawMenu() {
     drawToolbar();
     drawSideMenu();
     drawViewport();
+    refreshAnalysisCaches();
     drawValidationPanel();
     drawJointStatesPanel();
+    drawXmlPreviewPanel();
+    drawStatusBar();
     drawMirrorModal();
 
     // Validation popup (triggered by saveFile)
@@ -435,6 +439,7 @@ void App::selectNode(const urdf::TreeNodePtr& node) {
     gizmo_.update.translation = Vector3Zero();
     pending_tab_ = -1;
     rename_error_.clear();
+    inertial_error_.clear();
     widget_snapshot_ = std::monostate{};
 }
 
@@ -801,6 +806,7 @@ void App::drawToolbar() {
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Show Grid", nullptr, &bShowGrid_);
             ImGui::MenuItem("Gizmo Snap (0.05m / 15 deg)", "Hold Ctrl", &bGizmoSnap_);
+            ImGui::MenuItem("Display Angles in Degrees", nullptr, &bDisplayDegrees_);
             ImGui::MenuItem("Supersampling AA", nullptr, &bSupersampling_);
             ImGui::Separator();
             ImGui::MenuItem("Show Visuals", nullptr, &bShowVisuals_);
@@ -808,6 +814,8 @@ void App::drawToolbar() {
             ImGui::MenuItem("Show Collisions", nullptr, &bShowCollisions_);
             ImGui::MenuItem("Show Link Frames", nullptr, &bShowLinkFrames_);
             ImGui::MenuItem("Show Inertials / CoM", nullptr, &bShowInertials_);
+            ImGui::MenuItem("Check Self-Collisions", nullptr, &bCheckSelfCollisions_,
+                            robot_ != nullptr);
             ImGui::Separator();
             if (ImGui::BeginMenu("Camera")) {
                 const bool is_ortho = (camera_.projection == CAMERA_ORTHOGRAPHIC);
@@ -851,6 +859,7 @@ void App::drawToolbar() {
             ImGui::Separator();
             ImGui::MenuItem("Validation Panel", nullptr, &bShowValidation_, robot_ != nullptr);
             ImGui::MenuItem("Joint States Panel", nullptr, &bShowJointStates_, robot_ != nullptr);
+            ImGui::MenuItem("URDF XML Preview", nullptr, &bShowXmlPreview_, robot_ != nullptr);
             ImGui::EndMenu();
         }
 
@@ -882,6 +891,171 @@ void App::drawValidationPanel() {
         }
     }
     ImGui::End();
+}
+
+void App::drawXmlPreviewPanel() {
+    if (!bShowXmlPreview_ || !robot_) return;
+
+    const uint64_t rev = command_buffer_.revision();
+    auto refreshXml = [&]() {
+        xml_preview_cache_ = urdf::exportRobotToString(*robot_);
+        xml_preview_robot_ = robot_.get();
+        xml_preview_revision_ = rev;
+        xml_preview_lines_ =
+            static_cast<size_t>(
+                std::count(xml_preview_cache_.begin(), xml_preview_cache_.end(), '\n')) +
+            (!xml_preview_cache_.empty() && xml_preview_cache_.back() != '\n' ? 1 : 0);
+    };
+
+    if (xml_preview_robot_ != robot_.get() || xml_preview_revision_ != rev) {
+        refreshXml();
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(560, 460), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("URDF XML Preview", &bShowXmlPreview_)) {
+        if (ImGui::Button("Copy XML")) {
+            ImGui::SetClipboardText(xml_preview_cache_.c_str());
+            xml_copied_until_ = GetTime() + 1.5;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh")) {
+            refreshXml();
+        }
+        if (GetTime() < xml_copied_until_) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.25F, 0.9F, 0.35F, 1.0F), "Copied!");
+        }
+        const std::string stats =
+            fmt::format("{} lines  |  {:.1f} KB", xml_preview_lines_,
+                        static_cast<double>(xml_preview_cache_.size()) / 1024.0);
+        const float stats_w = ImGui::CalcTextSize(stats.c_str()).x;
+        const float left_edge = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        const float start_x = ImGui::GetWindowContentRegionMax().x - stats_w;
+        if (start_x > left_edge + 12.0F) {
+            ImGui::SameLine(start_x);
+            ImGui::TextDisabled("%s", stats.c_str());
+        }
+
+        ImGui::Separator();
+        ImGui::InputTextMultiline("##UrdfXmlPreview", xml_preview_cache_.data(),
+                                  xml_preview_cache_.size() + 1, ImVec2(-1.0F, -1.0F),
+                                  ImGuiInputTextFlags_ReadOnly);
+    }
+    ImGui::End();
+}
+
+void App::refreshAnalysisCaches() {
+    if (!robot_) {
+        robot_stats_ = {};
+        self_collisions_.clear();
+        colliding_links_.clear();
+        analysis_robot_ = nullptr;
+        return;
+    }
+    const uint64_t cmd_rev = command_buffer_.revision();
+    const uint64_t pose_rev = robot_->poseRevision();
+    const bool robot_or_state_changed = (analysis_robot_ != robot_.get()) ||
+                                        (analysis_cmd_rev_ != cmd_rev) ||
+                                        (analysis_pose_rev_ != pose_rev);
+    if (robot_or_state_changed) {
+        robot_stats_ = urdf::computeRobotStats(*robot_);
+    }
+    if (bCheckSelfCollisions_) {
+        if (robot_or_state_changed || !analysis_checked_collisions_) {
+            self_collisions_ = urdf::detectSelfCollisions(*robot_);
+            colliding_links_.clear();
+            for (const auto& pair : self_collisions_) {
+                if (pair.link_a) colliding_links_.insert(pair.link_a.get());
+                if (pair.link_b) colliding_links_.insert(pair.link_b.get());
+            }
+        }
+    } else if (!self_collisions_.empty() || !colliding_links_.empty()) {
+        self_collisions_.clear();
+        colliding_links_.clear();
+    }
+    analysis_robot_ = robot_.get();
+    analysis_cmd_rev_ = cmd_rev;
+    analysis_pose_rev_ = pose_rev;
+    analysis_checked_collisions_ = bCheckSelfCollisions_;
+}
+
+void App::drawStatusBar() {
+    const float screen_w = static_cast<float>(GetScreenWidth());
+    const float screen_h = static_cast<float>(GetScreenHeight());
+
+    ImGui::SetNextWindowPos(ImVec2(0.0F, screen_h - kStatusBarHeight), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(screen_w, kStatusBarHeight), ImGuiCond_Always);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0F, 3.0F));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0F, 1.0F));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0F);
+    if (ImGui::Begin("##StatusBar", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNavFocus)) {
+        if (robot_) {
+            std::string summary = fmt::format(
+                "Links: {}  |  Joints: {} ({} DOF)  |  Mass: {:.2f} kg", robot_stats_.link_count,
+                robot_stats_.joint_count, robot_stats_.dof_count, robot_stats_.total_mass);
+            if (robot_stats_.has_bounds) {
+                summary += fmt::format("  |  Bounds: {:.2f} x {:.2f} x {:.2f} m",
+                                       robot_stats_.bounds_size.x, robot_stats_.bounds_size.y,
+                                       robot_stats_.bounds_size.z);
+            }
+            ImGui::TextUnformatted(summary.c_str());
+            const float left_edge = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+
+            // Right-aligned quick mode indicators.
+            const char* proj_str = (camera_.projection == CAMERA_ORTHOGRAPHIC) ? "Ortho" : "Persp";
+            const char* unit_str = bDisplayDegrees_ ? "Deg" : "Rad";
+            std::string col_str;
+            if (bCheckSelfCollisions_) {
+                col_str = self_collisions_.empty()
+                              ? "0 collisions"
+                              : fmt::format("{} self-collision{}", self_collisions_.size(),
+                                            self_collisions_.size() == 1 ? "" : "s");
+            }
+            const float pad_x = ImGui::GetStyle().FramePadding.x * 2.0F;
+            const float item_sp = ImGui::GetStyle().ItemSpacing.x;
+            float right_w = ImGui::CalcTextSize(proj_str).x + pad_x +
+                            ImGui::CalcTextSize(unit_str).x + pad_x + item_sp;
+            if (bGizmoSnap_) {
+                right_w += ImGui::CalcTextSize("Snap").x + item_sp;
+            }
+            if (bCheckSelfCollisions_) {
+                right_w += ImGui::CalcTextSize(col_str.c_str()).x + pad_x + item_sp;
+            }
+            const float start_x = ImGui::GetWindowContentRegionMax().x - right_w;
+            if (start_x > left_edge + 12.0F) {
+                ImGui::SameLine(start_x);
+                if (bCheckSelfCollisions_) {
+                    const ImVec4 col = self_collisions_.empty() ? ImVec4(0.25F, 0.85F, 0.35F, 1.0F)
+                                                                : ImVec4(1.0F, 0.3F, 0.35F, 1.0F);
+                    ImGui::PushStyleColor(ImGuiCol_Text, col);
+                    if (ImGui::SmallButton(fmt::format("{}###status_col", col_str).c_str())) {
+                        bShowJointStates_ = true;
+                    }
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                }
+                if (bGizmoSnap_) {
+                    ImGui::TextDisabled("Snap");
+                    ImGui::SameLine();
+                }
+                if (ImGui::SmallButton(fmt::format("{}###status_unit", unit_str).c_str())) {
+                    bDisplayDegrees_ = !bDisplayDegrees_;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(fmt::format("{}###status_proj", proj_str).c_str())) {
+                    toggleCameraProjection();
+                }
+            }
+        } else {
+            ImGui::TextDisabled("No robot loaded");
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
 }
 
 urdf::LinkNodePtr App::mirrorableLinkForSelection() const {

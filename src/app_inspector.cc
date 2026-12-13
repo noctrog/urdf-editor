@@ -1,4 +1,5 @@
 #include <app.h>
+#include <editor_utils.h>
 #include <fmt/format.h>
 #include <imgui.h>
 #include <misc/cpp/imgui_stdlib.h>
@@ -32,7 +33,7 @@ std::pair<float, float> jointSliderRange(const urdf::Joint& joint, float prismat
     if (joint.limit && joint.type != urdf::Joint::kContinuous) {
         const float lo = joint.limit->lower;
         const float hi = joint.limit->upper;
-        constexpr float kMaxSliderBound = FLT_MAX * 0.5F;
+        constexpr float kMaxSliderBound = (FLT_MAX * 0.5F) / RAD2DEG;
         if (std::isfinite(lo) && std::isfinite(hi) && hi > lo && lo >= -kMaxSliderBound &&
             hi <= kMaxSliderBound && std::isfinite(hi - lo)) {
             min_val = lo;
@@ -42,18 +43,26 @@ std::pair<float, float> jointSliderRange(const urdf::Joint& joint, float prismat
     return {min_val, max_val};
 }
 
-const char* jointValueFormat(const urdf::Joint& joint) {
-    return (joint.type == urdf::Joint::kPrismatic) ? "%.3f m" : "%.3f rad";
+const char* jointValueFormat(const urdf::Joint& joint, bool display_degrees) {
+    if (joint.type == urdf::Joint::kPrismatic) return "%.3f m";
+    return display_degrees ? "%.1f deg" : "%.3f rad";
 }
 
 // Draws a preview-only slider for an articulated joint (disabled when driven by <mimic>).
 void drawJointPoseSlider(const urdf::JointNodePtr& joint, const urdf::RobotPtr& robot,
-                         const char* label, float prismatic_default, bool full_width = false) {
-    const auto [min_val, max_val] = jointSliderRange(joint->joint, prismatic_default);
+                         const char* label, float prismatic_default, bool display_degrees,
+                         bool full_width = false) {
+    const auto [min_rad, max_rad] = jointSliderRange(joint->joint, prismatic_default);
+    const bool use_deg = display_degrees && joint->joint.type != urdf::Joint::kPrismatic;
     const bool is_mimic = joint->joint.isMimic();
     if (is_mimic) ImGui::BeginDisabled();
     if (full_width) ImGui::SetNextItemWidth(-1.0F);
-    if (ImGui::SliderFloat(label, &joint->q, min_val, max_val, jointValueFormat(joint->joint))) {
+    float display_q = editor::radiansToDisplayAngle(joint->q, use_deg);
+    const float display_min = editor::radiansToDisplayAngle(min_rad, use_deg);
+    const float display_max = editor::radiansToDisplayAngle(max_rad, use_deg);
+    if (ImGui::SliderFloat(label, &display_q, display_min, display_max,
+                           jointValueFormat(joint->joint, display_degrees))) {
+        joint->q = editor::displayAngleToRadians(display_q, use_deg);
         robot->forwardKinematics();
     }
     if (is_mimic) ImGui::EndDisabled();
@@ -374,26 +383,56 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
     if (auto& inertial = link_node->link.inertial) {
         inputFloatUndoable("Mass", inertial->mass);
 
-        bool has_collision = !link_node->link.collision.empty();
-        bool is_primitive = has_collision && !std::dynamic_pointer_cast<urdf::Mesh>(
-                                                 link_node->link.collision[0].geometry.type);
-        bool can_compute = is_primitive && inertial->mass > 0.0f;
+        const bool has_collision = !link_node->link.collision.empty();
+        const bool has_visual = !link_node->link.visual.empty();
+        const bool mass_ok = inertial->mass > 0.0F;
 
-        if (!can_compute) ImGui::BeginDisabled();
+        auto applyComputedInertial = [&](const urdf::GeometryTypePtr& geom,
+                                         const std::optional<urdf::Origin>& geom_origin,
+                                         const Model* loaded_model, const char* source_label) {
+            const urdf::ComputedInertial computed =
+                urdf::computeGeometryInertial(inertial->mass, geom, geom_origin, loaded_model);
+            if (!computed.valid) {
+                inertial_error_ = fmt::format(
+                    "Could not compute inertia from {} (open/empty mesh or invalid geometry).",
+                    source_label);
+                return;
+            }
+            inertial_error_.clear();
+            urdf::Inertial updated = *inertial;
+            updated.origin = urdf::Origin(computed.center_of_mass, Vector3Zero());
+            updated.inertia = computed.inertia;
+            auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
+                return &link_node->link.inertial;
+            };
+            command_buffer_.add(
+                std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
+                    resolver, *inertial, updated));
+        };
+
+        if (!has_collision || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from collision")) {
-            urdf::Inertia new_inertia =
-                urdf::computeInertia(inertial->mass, link_node->link.collision[0].geometry.type);
-            command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Inertia>>(
-                inertial->inertia, inertial->inertia, new_inertia));
+            const Model* mod =
+                !link_node->collision_models.empty() ? &link_node->collision_models[0] : nullptr;
+            applyComputedInertial(link_node->link.collision[0].geometry.type,
+                                  link_node->link.collision[0].origin, mod, "collision");
         }
-        if (!can_compute) ImGui::EndDisabled();
+        if (!has_collision || !mass_ok) ImGui::EndDisabled();
 
-        if (!has_collision) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(no collision)");
-        } else if (!is_primitive) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(mesh geometry)");
+        ImGui::SameLine();
+        if (!has_visual || !mass_ok) ImGui::BeginDisabled();
+        if (ImGui::Button("Compute from visual")) {
+            const Model* mod =
+                !link_node->visual_models.empty() ? &link_node->visual_models[0] : nullptr;
+            applyComputedInertial(link_node->link.visual[0].geometry.type,
+                                  link_node->link.visual[0].origin, mod, "visual");
+        }
+        if (!has_visual || !mass_ok) ImGui::EndDisabled();
+
+        if (!inertial_error_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.3F, 0.3F, 1.0F));
+            ImGui::TextWrapped("%s", inertial_error_.c_str());
+            ImGui::PopStyleColor();
         }
 
         originGui(inertial->origin, [link_node]() -> urdf::Origin* {
@@ -531,6 +570,43 @@ void App::drawNodeProperties() {
                     menuOrigin(vis.origin, origin_resolver);
                     menuGeometry(ModelTarget{link_node, true, idx});
                     menuMaterial(link_node, idx);
+
+                    // Fit or copy this visual into a new collision element.
+                    if (vis.geometry.type) {
+                        ImGui::Spacing();
+                        const Model* vis_mod = idx < link_node->visual_models.size()
+                                                   ? &link_node->visual_models[idx]
+                                                   : nullptr;
+                        auto addFittedCollision = [&](urdf::FitCollisionShape shape) {
+                            if (auto fitted = urdf::fitCollisionFromVisual(vis, shape, vis_mod)) {
+                                const int new_col_tab =
+                                    num_visuals +
+                                    static_cast<int>(link_node->link.collision.size());
+                                command_buffer_.add(std::make_shared<AddCollisionCommand>(
+                                    link_node, selected_origin_ref_, std::move(*fitted)));
+                                pending_tab_ = new_col_tab;
+                            }
+                        };
+                        if (ImGui::Button("Copy to Collision")) {
+                            addFittedCollision(urdf::FitCollisionShape::kCopyVisual);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Fit Collision...")) {
+                            ImGui::OpenPopup("FitCollisionPopup");
+                        }
+                        if (ImGui::BeginPopup("FitCollisionPopup")) {
+                            if (ImGui::MenuItem("Bounding Box")) {
+                                addFittedCollision(urdf::FitCollisionShape::kBoundingBox);
+                            }
+                            if (ImGui::MenuItem("Bounding Cylinder")) {
+                                addFittedCollision(urdf::FitCollisionShape::kBoundingCylinder);
+                            }
+                            if (ImGui::MenuItem("Bounding Sphere")) {
+                                addFittedCollision(urdf::FitCollisionShape::kBoundingSphere);
+                            }
+                            ImGui::EndPopup();
+                        }
+                    }
                     ImGui::EndTabItem();
                 }
 
@@ -559,7 +635,10 @@ void App::drawNodeProperties() {
             }
 
             ImGui::EndTabBar();
-            pending_tab_ = -1;
+            // Keep pending_tab_ alive when it targets a deferred command's not-yet-created tab.
+            if (pending_tab_ >= 0 && pending_tab_ < num_visuals + num_collisions) {
+                pending_tab_ = -1;
+            }
         }
 
         // Non-root links can be deleted or duplicated
@@ -614,7 +693,8 @@ void App::drawNodeProperties() {
         }
 
         if (joint_node->joint.isArticulated()) {
-            drawJointPoseSlider(joint_node, robot_, "Position##joint_q", kPrismaticDefaultRange);
+            drawJointPoseSlider(joint_node, robot_, "Position##joint_q", kPrismaticDefaultRange,
+                                bDisplayDegrees_);
             if (joint_node->joint.isMimic()) {
                 ImGui::TextDisabled("(driven by mimic '%s')",
                                     joint_node->joint.mimic->joint.c_str());
@@ -629,6 +709,8 @@ void App::drawNodeProperties() {
             return &joint_node->joint.origin;
         });
         if (choice != urdf::Joint::kFixed) {
+            const bool is_angular = (joint_node->joint.type == urdf::Joint::kRevolute ||
+                                     joint_node->joint.type == urdf::Joint::kContinuous);
             drawOptionalSection(command_buffer_, "Axis", "Create axis", "Delete axis",
                                 joint_node->joint.axis, urdf::Axis(),
                                 [this](urdf::Axis& a) { inputFloat3Undoable("xyz", a.xyz); });
@@ -638,33 +720,37 @@ void App::drawNodeProperties() {
                                     inputFloatUndoable("Damping", d.damping);
                                     inputFloatUndoable("Friction", d.friction);
                                 });
-            drawOptionalSection(command_buffer_, "Limit", "Create limit", "Delete limit",
-                                joint_node->joint.limit, urdf::Limit(0.0F, 1.0F, 1.0F, 1.0F),
-                                [this](urdf::Limit& l) {
-                                    inputFloatUndoable("Lower", l.lower);
-                                    inputFloatUndoable("Upper", l.upper);
-                                    inputFloatUndoable("Effort", l.effort);
-                                    inputFloatUndoable("Velocity", l.velocity);
-                                });
+            drawOptionalSection(
+                command_buffer_, "Limit", "Create limit", "Delete limit", joint_node->joint.limit,
+                urdf::Limit(0.0F, 1.0F, 1.0F, 1.0F), [this, is_angular](urdf::Limit& l) {
+                    inputAngleUndoable("Lower", "limit_lo", l.lower, is_angular);
+                    inputAngleUndoable("Upper", "limit_hi", l.upper, is_angular);
+                    inputFloatUndoable("Effort", l.effort);
+                    inputAngleUndoable("Velocity", "limit_vel", l.velocity, is_angular, "deg/s");
+                });
             drawOptionalSection(command_buffer_, "Mimic", "Create mimic", "Delete mimic",
-                                joint_node->joint.mimic, urdf::Mimic(), [this](urdf::Mimic& m) {
+                                joint_node->joint.mimic, urdf::Mimic(),
+                                [this, is_angular](urdf::Mimic& m) {
                                     inputTextUndoable("Joint##mimic", m.joint);
                                     inputFloatUndoable("Multiplier", m.multiplier);
-                                    inputFloatUndoable("Offset", m.offset);
+                                    inputAngleUndoable("Offset", "mimic_off", m.offset, is_angular);
                                 });
             drawOptionalSection(command_buffer_, "Calibration", "Create calibration",
                                 "Delete calibration", joint_node->joint.calibration,
-                                urdf::Calibration(), [this](urdf::Calibration& c) {
-                                    inputFloatUndoable("Rising", c.rising);
-                                    inputFloatUndoable("Falling", c.falling);
+                                urdf::Calibration(), [this, is_angular](urdf::Calibration& c) {
+                                    inputAngleUndoable("Rising", "cal_r", c.rising, is_angular);
+                                    inputAngleUndoable("Falling", "cal_f", c.falling, is_angular);
                                 });
             drawOptionalSection(command_buffer_, "Safety Controller", "Create safety controller",
                                 "Delete safety controller", joint_node->joint.safety_controller,
-                                urdf::SafetyController(), [this](urdf::SafetyController& sc) {
+                                urdf::SafetyController(),
+                                [this, is_angular](urdf::SafetyController& sc) {
                                     inputFloatUndoable("k_velocity", sc.k_velocity);
                                     inputFloatUndoable("k_position", sc.k_position);
-                                    inputFloatUndoable("soft_lower_limit", sc.soft_lower_limit);
-                                    inputFloatUndoable("soft_upper_limit", sc.soft_upper_limit);
+                                    inputAngleUndoable("soft_lower_limit", "sc_lo",
+                                                       sc.soft_lower_limit, is_angular);
+                                    inputAngleUndoable("soft_upper_limit", "sc_hi",
+                                                       sc.soft_upper_limit, is_angular);
                                 });
         }
 
@@ -681,10 +767,10 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
             if (robot_) robot_->forwardKinematics();
         };
 
-        auto originField = [&](const char* label, Vector3& vec) {
-            Vector3 pre = vec;
-            ImGui::InputFloat3(label, &vec.x);
-            if (ImGui::IsItemActivated()) widget_snapshot_ = origin;
+        auto editOriginField = [&](auto&& draw_fn) {
+            const urdf::Origin pre = origin;
+            if (draw_fn()) robot_->forwardKinematics();
+            if (ImGui::IsItemActivated()) widget_snapshot_ = pre;
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 if (auto* snap = std::get_if<urdf::Origin>(&widget_snapshot_)) {
                     command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
@@ -692,11 +778,20 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
                     widget_snapshot_ = std::monostate{};
                 }
             }
-            if (pre.x != vec.x || pre.y != vec.y || pre.z != vec.z) robot_->forwardKinematics();
         };
 
-        originField("Position", origin.xyz);
-        originField("Orientation", origin.rpy);
+        editOriginField([&]() { return ImGui::InputFloat3("Position", &origin.xyz.x); });
+        editOriginField([&]() {
+            Vector3 disp_rpy = editor::radiansToDisplayAngles(origin.rpy, bDisplayDegrees_);
+            const char* label =
+                bDisplayDegrees_ ? "Orientation (deg)###ori_rpy" : "Orientation (rad)###ori_rpy";
+            const char* fmt = bDisplayDegrees_ ? "%.2f" : "%.3f";
+            if (ImGui::InputFloat3(label, &disp_rpy.x, fmt)) {
+                origin.rpy = editor::displayAnglesToRadians(disp_rpy, bDisplayDegrees_);
+                return true;
+            }
+            return false;
+        });
 
         ImGui::TreePop();
     }
@@ -960,6 +1055,28 @@ void App::inputFloatUndoable(const char* label, float& value, float step, float 
         [&]() { ImGui::InputFloat(label, &value, step, step_fast, fmt); }, std::move(post_action));
 }
 
+void App::inputAngleUndoable(const char* base_label, const char* id, float& rad_value,
+                             bool is_angular, const char* deg_suffix, float step, float step_fast,
+                             std::function<void()> post_action) {
+    const bool use_deg = is_angular && bDisplayDegrees_;
+    const std::string label = use_deg ? fmt::format("{} ({})###{}", base_label, deg_suffix, id)
+                                      : fmt::format("{}###{}", base_label, id);
+    if (!use_deg) {
+        inputFloatUndoable(label.c_str(), rad_value, step, step_fast, "%.3f",
+                           std::move(post_action));
+        return;
+    }
+    editUndoable<float>(
+        command_buffer_, widget_snapshot_, rad_value, [&rad_value]() { return &rad_value; },
+        [&]() {
+            float deg = editor::radiansToDisplayAngle(rad_value, true);
+            if (ImGui::InputFloat(label.c_str(), &deg, step, step_fast, "%.2f")) {
+                rad_value = editor::displayAngleToRadians(deg, true);
+            }
+        },
+        std::move(post_action));
+}
+
 void App::inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt,
                               std::function<void()> post_action) {
     inputFloat3UndoableWithResolver(
@@ -1019,6 +1136,44 @@ void App::drawJointStatesPanel() {
             if (j->joint.isArticulated()) joints.push_back(j);
         });
 
+        if (ImGui::Checkbox("Check self-collisions", &bCheckSelfCollisions_)) {
+            refreshAnalysisCaches();
+        }
+        if (bCheckSelfCollisions_) {
+            if (self_collisions_.empty()) {
+                ImGui::TextColored(ImVec4(0.25F, 0.85F, 0.35F, 1.0F), "No self-collisions");
+            } else {
+                ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.35F, 1.0F),
+                                   "%zu self-collision%s detected:", self_collisions_.size(),
+                                   self_collisions_.size() == 1 ? "" : "s");
+                const float list_h =
+                    std::min(110.0F, static_cast<float>(self_collisions_.size()) *
+                                             ImGui::GetTextLineHeightWithSpacing() +
+                                         6.0F);
+                if (ImGui::BeginChild("##SelfCollisionList", ImVec2(0.0F, list_h))) {
+                    for (const auto& pair : self_collisions_) {
+                        if (!pair.link_a || !pair.link_b) continue;
+                        ImGui::PushID(pair.link_a.get());
+                        ImGui::PushID(pair.link_b.get());
+                        const bool is_sel =
+                            (selected_node_ == pair.link_a || selected_node_ == pair.link_b);
+                        if (ImGui::Selectable("##pair", is_sel,
+                                              ImGuiSelectableFlags_AllowOverlap)) {
+                            selectNode(selected_node_ == pair.link_a ? pair.link_b : pair.link_a);
+                        }
+                        ImGui::SameLine(0.0F, 0.0F);
+                        const std::string text = fmt::format("  {} <-> {}", pair.link_a->link.name,
+                                                             pair.link_b->link.name);
+                        ImGui::TextUnformatted(text.c_str());
+                        ImGui::PopID();
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndChild();
+            }
+        }
+        ImGui::Separator();
+
         if (joints.empty()) {
             ImGui::TextDisabled("No articulated joints in robot.");
         } else {
@@ -1060,7 +1215,8 @@ void App::drawJointStatesPanel() {
                         ImGui::TextDisabled("  mimic: %s", j->joint.mimic->joint.c_str());
                     }
 
-                    drawJointPoseSlider(j, robot_, "##q", kPrismaticDefaultRange, true);
+                    drawJointPoseSlider(j, robot_, "##q", kPrismaticDefaultRange, bDisplayDegrees_,
+                                        true);
                     ImGui::Spacing();
                     ImGui::PopID();
                 }

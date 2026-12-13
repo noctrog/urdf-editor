@@ -258,7 +258,12 @@ Robot::~Robot() {
     }
 }
 
-void Robot::forwardKinematics() { forwardKinematics(root_); }
+void Robot::forwardKinematics() {
+    forwardKinematics(root_);
+    ++pose_revision_;
+}
+
+uint64_t Robot::poseRevision() const { return pose_revision_; }
 
 // Recursively computes forward kinematics from link.
 //
@@ -549,12 +554,19 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
         }
     }
 
-    if (options.show_collisions) {
+    const bool has_colliding =
+        options.colliding_links != nullptr && !options.colliding_links->empty();
+    if (options.show_collisions || has_colliding) {
         auto draw_collisions = [&](const LinkNodePtr& link) {
+            const bool is_colliding =
+                has_colliding && options.colliding_links->count(link.get()) > 0;
+            if (!options.show_collisions && !is_colliding) return;
             const bool is_selected = selected.get() == link.get();
             const bool is_hovered = highlighted.get() == link.get();
             Color col_color = effective_xray ? SKYBLUE : GRAY;
-            if (is_selected) {
+            if (is_colliding) {
+                col_color = Color{255, 40, 80, 255};
+            } else if (is_selected) {
                 col_color = GREEN;
             } else if (is_hovered && !options.show_visuals) {
                 col_color = RED;

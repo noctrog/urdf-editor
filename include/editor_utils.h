@@ -34,6 +34,26 @@ inline urdf::Origin snapOrigin(const urdf::Origin& origin, float pos_step, float
     return out;
 }
 
+// Converts an angle in radians to the active display unit (degrees or radians).
+inline float radiansToDisplayAngle(float rad, bool degrees) {
+    return degrees ? rad * RAD2DEG : rad;
+}
+
+// Converts an angle in the active display unit (degrees or radians) back to radians.
+inline float displayAngleToRadians(float display_val, bool degrees) {
+    return degrees ? display_val * DEG2RAD : display_val;
+}
+
+// Converts Euler RPY angles (radians) to the active display unit.
+inline Vector3 radiansToDisplayAngles(Vector3 rpy, bool degrees) {
+    return degrees ? Vector3{rpy.x * RAD2DEG, rpy.y * RAD2DEG, rpy.z * RAD2DEG} : rpy;
+}
+
+// Converts Euler RPY angles from the active display unit back to radians.
+inline Vector3 displayAnglesToRadians(Vector3 disp, bool degrees) {
+    return degrees ? Vector3{disp.x * DEG2RAD, disp.y * DEG2RAD, disp.z * DEG2RAD} : disp;
+}
+
 // Returns true if path has a .urdf or .xml extension (case-insensitive).
 inline bool hasUrdfExtension(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();

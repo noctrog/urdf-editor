@@ -111,3 +111,21 @@ TEST_CASE("editor recent files: save and load round-trip on disk") {
 
     std::filesystem::remove_all(tmp_dir, ec);
 }
+
+TEST_CASE("editor angle display unit conversion round-trips cleanly") {
+    CHECK(editor::radiansToDisplayAngle(PI * 0.5F, false) == doctest::Approx(PI * 0.5F));
+    CHECK(editor::radiansToDisplayAngle(PI * 0.5F, true) == doctest::Approx(90.0F));
+    CHECK(editor::displayAngleToRadians(180.0F, true) == doctest::Approx(PI));
+    CHECK(editor::displayAngleToRadians(1.25F, false) == doctest::Approx(1.25F));
+
+    const Vector3 rpy{PI * 0.25F, -PI * 0.5F, PI};
+    const Vector3 deg = editor::radiansToDisplayAngles(rpy, true);
+    CHECK(deg.x == doctest::Approx(45.0F));
+    CHECK(deg.y == doctest::Approx(-90.0F));
+    CHECK(deg.z == doctest::Approx(180.0F));
+
+    const Vector3 back = editor::displayAnglesToRadians(deg, true);
+    CHECK(back.x == doctest::Approx(rpy.x));
+    CHECK(back.y == doctest::Approx(rpy.y));
+    CHECK(back.z == doctest::Approx(rpy.z));
+}

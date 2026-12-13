@@ -18,11 +18,12 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Create new robots or load existing URDF files (File dialog, drag-and-drop, or Open Recent)
 - Interactive robot tree with drag-and-drop to reparent joints, right-click context menu (`Create Joint`, `Duplicate`, `Mirror Subtree...`, `Delete`), subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
-- Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, and per-link/total Center of Mass with principal inertia boxes
-- Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`)
+- Viewport inspection overlays: toggle visuals, X-Ray mode, collisions, link XYZ frames, per-link/total Center of Mass with principal inertia boxes, and live self-collision highlighting
+- Joint States pose panel with live sliders for all articulated joints (`Reset All`, `Randomize`, live self-collision check), plus `View -> Display Angles in Degrees`
+- Live URDF XML Preview panel (`View -> URDF XML Preview`) with one-click copy, and bottom robot summary status bar (links, joints, DOF, total mass, bounding box)
 - Camera presets (Isometric, Front/Back/Left/Right/Top/Bottom) and Perspective/Orthographic toggle
 - Edit joint properties: type, axis, dynamics, limits, mimic, calibration, safety controller
-- Edit link properties: inertial (mass, inertia tensor), visual, collision
+- Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`)
 - Full undo/redo for all operations

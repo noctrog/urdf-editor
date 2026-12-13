@@ -125,6 +125,7 @@ void CommandBuffer::execute() {
 
     current_command_ = executed_commands_.size();
     new_commands_.clear();
+    ++revision_;
 }
 
 void CommandBuffer::undo() {
@@ -132,6 +133,7 @@ void CommandBuffer::undo() {
 
     executed_commands_[current_command_ - 1]->undo();
     current_command_--;
+    ++revision_;
 }
 
 void CommandBuffer::redo() {
@@ -139,6 +141,7 @@ void CommandBuffer::redo() {
 
     executed_commands_[current_command_]->execute();
     current_command_++;
+    ++revision_;
 }
 
 bool CommandBuffer::canUndo() const { return current_command_ > 0; }
@@ -154,7 +157,10 @@ void CommandBuffer::reset() {
     new_commands_.clear();
     current_command_ = 0;
     save_point_ = 0;
+    ++revision_;
 }
+
+uint64_t CommandBuffer::revision() const { return revision_; }
 
 CreateRobotCommand::CreateRobotCommand(std::shared_ptr<urdf::Robot>& robot, const Shader& shader)
     : robot_(robot), shader_(shader) {}
@@ -464,12 +470,24 @@ void DeleteVisualCommand::undo() {
     }
 }
 
-AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin)
-    : link_(link), selected_origin_(selected_origin) {}
+AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin,
+                                         std::optional<urdf::Collision> initial_collision)
+    : link_(link),
+      selected_origin_(selected_origin),
+      initial_collision_(std::move(initial_collision)) {}
 
 void AddCollisionCommand::execute() {
     if (!link_) return;
-    link_->addCollision();
+    if (initial_collision_) {
+        urdf::Collision col = *initial_collision_;
+        if (col.geometry.type) {
+            col.geometry.type = urdf::cloneGeometry(col.geometry.type);
+        }
+        link_->link.collision.push_back(col);
+        link_->collision_models.push_back(generateModelSafely(col.geometry.type));
+    } else {
+        link_->addCollision();
+    }
     selected_origin_.clear();
     urdf::Robot::forwardKinematics(link_);
 }

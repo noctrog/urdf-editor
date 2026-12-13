@@ -194,6 +194,7 @@ if(BUILD_TESTING)
         tests/test_import_mesh.cc
         tests/test_editor_utils.cc
         tests/test_mirror_subtree.cc
+        tests/test_robot_analysis.cc
     )
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

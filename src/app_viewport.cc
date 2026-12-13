@@ -824,6 +824,7 @@ void App::drawScene(Rectangle viewport) {
         draw_opts.show_visuals = bShowVisuals_;
         draw_opts.xray_visuals = bXRayVisuals_;
         draw_opts.show_collisions = bShowCollisions_;
+        draw_opts.colliding_links = bCheckSelfCollisions_ ? &colliding_links_ : nullptr;
         robot_->draw(hovered_node, selected_link, draw_opts);
     }
 
