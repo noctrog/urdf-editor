@@ -533,7 +533,8 @@ TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates 
     // Atomic export replaces an existing file cleanly and leaves no temp files behind.
     const fs::path out_file = save_dir / "robot.urdf";
     {
-        std::ofstream(out_file) << "OLD_CONTENT";
+        std::ofstream seed(out_file);
+        seed << "OLD_CONTENT";
     }
     REQUIRE(urdf::exportRobot(robot, out_file.string()));
     auto reloaded = urdf::buildRobot(out_file.string().c_str());

@@ -443,7 +443,7 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
         });
 
         if (ImGui::TreeNode("Inertia")) {
-            auto inertiaField = [&](const char* lbl, float& field, float urdf::Inertia::* member) {
+            auto inertiaField = [&](const char* lbl, float& field, auto member) {
                 inputFloatUndoable(lbl, field, [link_node, member]() -> float* {
                     return link_node->link.inertial ? &(link_node->link.inertial->inertia.*member)
                                                     : nullptr;
