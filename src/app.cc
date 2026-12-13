@@ -422,8 +422,22 @@ void App::draw() {
     EndDrawing();
 }
 
-void App::guardUnsavedChanges(std::function<void()> action) {
+void App::commitActiveEdits() {
+    if (active_widget_commit_) {
+        auto commit = std::move(active_widget_commit_);
+        active_widget_commit_ = nullptr;
+        commit();
+    }
+    if (active_gizmo_commit_) {
+        auto commit = std::move(active_gizmo_commit_);
+        active_gizmo_commit_ = nullptr;
+        commit();
+    }
     command_buffer_.execute();
+}
+
+void App::guardUnsavedChanges(std::function<void()> action) {
+    commitActiveEdits();
     if (command_buffer_.isDirty()) {
         discard_action_ = std::move(action);
         pending_discard_ = true;
@@ -433,14 +447,10 @@ void App::guardUnsavedChanges(std::function<void()> action) {
 }
 
 void App::selectNode(const urdf::TreeNodePtr& node) {
+    commitActiveEdits();
     selected_node_ = node;
     selected_origin_ref_.clear();
-    gizmo_drag_resolver_ = nullptr;
-    gizmo_drag_opt_resolver_ = nullptr;
-    snapshot_gizmo_origin_.reset();
-    snapshot_gizmo_opt_origin_.reset();
     gizmo_unsnapped_origin_.reset();
-    gizmo_drag_active_ = false;
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
     gizmo_.state = RGIZMO_STATE_COLD;
     gizmo_.update.angle = 0.0f;
@@ -448,7 +458,6 @@ void App::selectNode(const urdf::TreeNodePtr& node) {
     pending_tab_ = -1;
     rename_error_.clear();
     inertial_error_.clear();
-    widget_snapshot_ = std::monostate{};
 }
 
 void App::clearSelection() {
@@ -489,6 +498,8 @@ std::function<urdf::Origin*()> App::originResolverForSelection() const {
 }
 
 void App::newRobot() {
+    active_widget_commit_ = nullptr;
+    active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
     urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
@@ -548,6 +559,8 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     new_robot->forwardKinematics();
 
     const std::string prev_disk_path = activeDiskPath();
+    active_widget_commit_ = nullptr;
+    active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
     bJointSweepActive_ = false;
@@ -666,7 +679,8 @@ void App::pollAutoReload() {
     const std::string& path = activeDiskPath();
     if (path.empty() || command_buffer_.isDirty()) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_ || ImGui::IsAnyItemActive()) {
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || active_widget_commit_ ||
+        ImGui::IsAnyItemActive()) {
         return;
     }
 
@@ -718,7 +732,33 @@ void App::openFile() {
 
 bool App::writeRobotToPath(const std::string& path) {
     if (!robot_) return false;
-    command_buffer_.execute();
+    commitActiveEdits();
+
+    // Snapshot relative asset paths before rebasing so a failed write leaves the robot unchanged.
+    const std::string target_dir = std::filesystem::path(path).parent_path().string();
+    const std::string old_dir = robot_->getUrdfDir();
+    std::vector<std::pair<std::shared_ptr<urdf::Mesh>, std::string>> saved_mesh_names;
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_tex_names;
+    const bool rebasing = !target_dir.empty() && target_dir != old_dir;
+    if (rebasing) {
+        robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
+            for (const auto& vis : link->link.visual) {
+                if (auto m = std::dynamic_pointer_cast<urdf::Mesh>(vis.geometry.type)) {
+                    saved_mesh_names.emplace_back(m, m->filename);
+                }
+            }
+            for (const auto& col : link->link.collision) {
+                if (auto m = std::dynamic_pointer_cast<urdf::Mesh>(col.geometry.type)) {
+                    saved_mesh_names.emplace_back(m, m->filename);
+                }
+            }
+        });
+        for (const auto& [name, mat] : robot_->getMaterials()) {
+            saved_tex_names.emplace_back(name, mat.texture_file);
+        }
+        robot_->rebaseRelativePaths(target_dir);
+    }
+
     if (exportRobot(*robot_, path)) {
         current_file_path_ = path;
         loaded_xacro_source_.clear();
@@ -730,6 +770,19 @@ bool App::writeRobotToPath(const std::string& path) {
         recordRecentFile(path);
         return true;
     }
+
+    if (rebasing) {
+        for (const auto& [mesh, orig_name] : saved_mesh_names) {
+            mesh->filename = orig_name;
+        }
+        auto& mats = robot_->getMutableMaterials();
+        for (const auto& [name, orig_tex] : saved_tex_names) {
+            if (auto it = mats.find(name); it != mats.end()) {
+                it->second.texture_file = orig_tex;
+            }
+        }
+        robot_->setUrdfDir(old_dir);
+    }
     save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
     pending_save_error_ = true;
     return false;
@@ -737,7 +790,7 @@ bool App::writeRobotToPath(const std::string& path) {
 
 void App::saveToPath(const std::string& path) {
     if (!robot_) return;
-    command_buffer_.execute();
+    commitActiveEdits();
     validation_results_ = robot_->validate();
     if (validation_results_.empty()) {
         if (writeRobotToPath(path)) {
@@ -816,7 +869,7 @@ void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || gizmo_drag_active_ || ImGui::IsAnyItemActive()) {
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || ImGui::IsAnyItemActive()) {
         return;
     }
 
@@ -848,8 +901,7 @@ void App::handleShortcuts() {
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_J)) {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
         if (link_node) {
-            command_buffer_.add(
-                std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
+            createJoint(link_node);
         }
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_D)) {
@@ -889,6 +941,14 @@ void App::handleShortcuts() {
     if (no_extra_mods && !opposite_mod && ImGui::IsKeyPressed(ImGuiKey_Keypad5, false)) {
         toggleCameraProjection();
     }
+}
+
+void App::createJoint(const urdf::LinkNodePtr& parent) {
+    if (!parent || !robot_) return;
+    urdf::LinkNodePtr parent_copy = parent;
+    command_buffer_.add(std::make_shared<CreateJointCommand>(
+        "new_joint", parent_copy, robot_,
+        [this](const urdf::JointNodePtr& detached) { clearSelectionIfInSubtree(detached); }));
 }
 
 void App::duplicateSubtree(const urdf::LinkNodePtr& link) {
@@ -1017,8 +1077,7 @@ void App::drawToolbar() {
             auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
             if (ImGui::MenuItem("Create Joint", fmt::format("{}+J", kModName).c_str(), false,
                                 link_node != nullptr)) {
-                command_buffer_.add(
-                    std::make_shared<CreateJointCommand>("new_joint", link_node, robot_));
+                createJoint(link_node);
             }
             bool can_duplicate = link_node && !link_node->parent.expired();
             if (ImGui::MenuItem("Duplicate", fmt::format("{}+D", kModName).c_str(), false,
@@ -1153,6 +1212,8 @@ void App::refreshAnalysisCaches() {
 
 void App::cleanup() {
     // Release commands and robot GPU resources while the OpenGL context is still alive.
+    active_widget_commit_ = nullptr;
+    active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
     robot_.reset();

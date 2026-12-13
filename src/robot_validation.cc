@@ -68,11 +68,17 @@ std::vector<ValidationMessage> Robot::validate() const {
                                         j.limit->lower, j.limit->upper)});
         }
 
-        // Mimic targets must resolve to an existing joint name.
-        if (j.mimic && joint_name_counts.count(j.mimic->joint) == 0) {
-            msgs.push_back({ValidationMessage::kWarning,
-                            fmt::format("Joint '{}': mimic references non-existent joint '{}'",
-                                        j.name, j.mimic->joint)});
+        // Mimic targets must be non-empty (parser rejects empty targets) and resolve to a joint.
+        if (j.mimic) {
+            if (j.mimic->joint.empty()) {
+                msgs.push_back(
+                    {ValidationMessage::kError,
+                     fmt::format("Joint '{}': mimic target joint cannot be empty", j.name)});
+            } else if (joint_name_counts.count(j.mimic->joint) == 0) {
+                msgs.push_back({ValidationMessage::kWarning,
+                                fmt::format("Joint '{}': mimic references non-existent joint '{}'",
+                                            j.name, j.mimic->joint)});
+            }
         }
     });
 
@@ -102,8 +108,8 @@ std::vector<ValidationMessage> Robot::validate() const {
             }
         } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geom.type)) {
             if (mesh->filename.empty()) {
-                msgs.push_back({ValidationMessage::kWarning,
-                                fmt::format("{}: mesh filename is empty", label)});
+                msgs.push_back({ValidationMessage::kError,
+                                fmt::format("{}: mesh filename cannot be empty", label)});
             } else if (!std::filesystem::is_regular_file(mesh->resolved_path)) {
                 msgs.push_back(
                     {ValidationMessage::kWarning,

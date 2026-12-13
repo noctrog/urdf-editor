@@ -121,47 +121,6 @@ class CommandBuffer {
     uint64_t revision_ = 0;
 };
 
-// Replaces the active robot with a new empty robot while preserving undo state.
-class CreateRobotCommand : public Command {
-   public:
-    CreateRobotCommand(std::shared_ptr<urdf::Robot>& robot, const Shader& shader);
-    // Registers a callback invoked whenever execute() or undo() swaps the active robot.
-    void setOnRobotChanged(std::function<void()> on_robot_changed);
-    void execute() override;
-    void undo() override;
-
-   private:
-    std::shared_ptr<urdf::Robot>& robot_;
-    std::shared_ptr<urdf::Robot> old_robot_;
-    const Shader& shader_;
-    std::function<void()> on_robot_changed_;
-};
-
-// Loads a robot from disk and swaps it into the active document.
-class LoadRobotCommand : public Command {
-   public:
-    LoadRobotCommand(std::string filename, std::shared_ptr<urdf::Robot>& robot, Shader& shader);
-    // Registers a callback invoked with the error string if parsing fails.
-    void setOnError(std::function<void(const std::string&)> on_error);
-    // Returns the most recent load error message, or an empty string on success.
-    const std::string& error() const;
-    // Registers a callback invoked whenever execute() or undo() swaps the active robot.
-    void setOnRobotChanged(std::function<void()> on_robot_changed);
-    void execute() override;
-    void undo() override;
-
-   private:
-    const std::string filename_;
-    std::shared_ptr<urdf::Robot>& robot_;
-    std::shared_ptr<urdf::Robot> old_robot_;
-    std::shared_ptr<urdf::Robot> future_robot_;
-    const Shader& shader_;
-    std::string error_;
-    std::function<void(const std::string&)> on_error_;
-    bool loaded_ = false;
-    std::function<void()> on_robot_changed_;
-};
-
 // Reparents a joint and its child subtree to a different link.
 class JointChangeParentCommand : public Command {
    public:
@@ -182,7 +141,10 @@ class JointChangeParentCommand : public Command {
 // Adds a uniquely named fixed joint and child link beneath a parent link.
 class CreateJointCommand : public Command {
    public:
-    CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent, urdf::RobotPtr& robot);
+    using DetachCallback = std::function<void(const urdf::JointNodePtr&)>;
+
+    CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent, urdf::RobotPtr& robot,
+                       DetachCallback on_detach = nullptr);
     // Releases GPU models for the created subtree if it is detached when the command is destroyed.
     ~CreateJointCommand() override;
     void execute() override;
@@ -193,6 +155,7 @@ class CreateJointCommand : public Command {
     urdf::LinkNodePtr parent_;
     urdf::JointNodePtr new_joint_;
     urdf::RobotPtr& robot_;
+    DetachCallback on_detach_;
     bool attached_ = false;
 };
 
@@ -249,6 +212,8 @@ class CreateVisualCommand : public Command {
     const urdf::RobotPtr robot_;
     const Shader shader_;
     urdf::OriginRef& selected_origin_;
+    // Retained across undo/redo so geometry object identity and edits survive replay.
+    std::optional<urdf::Visual> saved_visual_;
 };
 
 // Removes a visual element while retaining its data for undo.
@@ -280,6 +245,8 @@ class AddCollisionCommand : public Command {
     urdf::LinkNodePtr link_;
     urdf::OriginRef& selected_origin_;
     std::optional<urdf::Collision> initial_collision_;
+    // Retained across undo/redo so geometry object identity and edits survive replay.
+    std::optional<urdf::Collision> saved_collision_;
 };
 
 // Removes a collision element while retaining its data for undo.

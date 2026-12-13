@@ -446,58 +446,6 @@ TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_origin_
     CHECK(root->link.collision.size() == 1);
 }
 
-TEST_CASE("CreateRobotCommand and LoadRobotCommand invoke on_robot_changed on swap") {
-    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("initial"), nullptr);
-    auto robot = std::make_shared<urdf::Robot>(root);
-    Shader shader{};
-
-    SUBCASE("CreateRobotCommand") {
-        int callback_count = 0;
-        CreateRobotCommand cmd(robot, shader);
-        cmd.setOnRobotChanged([&]() { ++callback_count; });
-
-        cmd.execute();
-        CHECK(callback_count == 1);
-        CHECK(robot->getRoot()->link.name == "root");
-
-        cmd.undo();
-        CHECK(callback_count == 2);
-        CHECK(robot->getRoot()->link.name == "initial");
-    }
-
-    SUBCASE("LoadRobotCommand") {
-        namespace fs = std::filesystem;
-        const auto suffix =
-            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        const fs::path urdf_path =
-            fs::temp_directory_path() / ("urdf_editor_load_test_" + suffix + ".urdf");
-        {
-            std::ofstream out(urdf_path);
-            out << R"(<robot name="loaded_bot"><link name="loaded_base"/></robot>)";
-        }
-
-        int callback_count = 0;
-        LoadRobotCommand cmd(urdf_path.string(), robot, shader);
-        cmd.setOnRobotChanged([&]() { ++callback_count; });
-
-        cmd.execute();
-        CHECK(callback_count == 1);
-        REQUIRE(robot != nullptr);
-        CHECK(robot->getRoot()->link.name == "loaded_base");
-        CHECK(robot->getUrdfDir() == urdf_path.parent_path().string());
-
-        cmd.undo();
-        CHECK(callback_count == 2);
-        CHECK(robot->getRoot()->link.name == "initial");
-
-        cmd.execute();
-        CHECK(callback_count == 3);
-        CHECK(robot->getRoot()->link.name == "loaded_base");
-
-        fs::remove(urdf_path);
-    }
-}
-
 TEST_CASE("JointChangeParentCommand queued multi-reparent tracks live old_parent_ on undo") {
     auto [robot, root, joint_a, link_a, joint_b, link_b, joint_c, link_c, joint_gc, grandchild] =
         makeTreeRobot();
@@ -1101,4 +1049,78 @@ TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files d
     CHECK(mesh->filename == new_mesh_file.string());
     CHECK(mesh->resolved_path == new_mesh_file.string());
     CHECK(root->visual_models[0].meshCount == 0);
+}
+
+TEST_CASE(
+    "CreateJointCommand::undo invokes detach callback and owning resolvers stay memory-safe") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::TreeNodePtr selected;
+    urdf::JointNodePtr detached_seen;
+    CommandBuffer cb;
+
+    cb.add(std::make_shared<CreateJointCommand>("arm_joint", root, robot,
+                                                [&](const urdf::JointNodePtr& detached) {
+                                                    detached_seen = detached;
+                                                    if (selected == detached) selected.reset();
+                                                }));
+    cb.execute();
+    REQUIRE(root->children.size() == 1);
+    auto created = root->children[0];
+    selected = created;
+
+    // Undo must invoke the detach callback and clear selection.
+    cb.undo();
+    CHECK(root->children.empty());
+    CHECK(detached_seen == created);
+    CHECK(selected == nullptr);
+
+    // Branch history with an owning-resolver property edit on the created joint, then release
+    // external references and undo: must never dereference freed storage.
+    cb.add(std::make_shared<UpdatePropertyCommand<urdf::Joint::Type>>(
+        [created]() -> urdf::Joint::Type* { return &created->joint.type; }, urdf::Joint::kFixed,
+        urdf::Joint::kRevolute));
+    cb.execute();
+    CHECK(created->joint.type == urdf::Joint::kRevolute);
+    urdf::JointNode* raw_ptr = created.get();
+    created.reset();
+    detached_seen.reset();
+    cb.undo();
+    CHECK(raw_ptr != nullptr);
+}
+
+TEST_CASE("AddCollisionCommand preserves geometry identity across add -> edit -> undo -> redo") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    urdf::OriginRef origin_ref;
+
+    urdf::Collision init_col;
+    init_col.geometry.type = std::make_shared<CpuMockGeometry>();
+
+    CommandBuffer cb;
+    cb.add(std::make_shared<AddCollisionCommand>(root, origin_ref, init_col));
+    cb.execute();
+    REQUIRE(root->link.collision.size() == 1);
+    auto geom_ptr = root->link.collision[0].geometry.type;
+
+    // Edit collision name after creation, then undo both and redo both.
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
+        [root]() -> std::optional<std::string>* {
+            return !root->link.collision.empty() ? &root->link.collision[0].name : nullptr;
+        },
+        std::nullopt, std::optional<std::string>("torso_col")));
+    cb.execute();
+    CHECK(root->link.collision[0].name == std::optional<std::string>("torso_col"));
+
+    cb.undo();
+    cb.undo();
+    CHECK(root->link.collision.empty());
+
+    cb.redo();
+    REQUIRE(root->link.collision.size() == 1);
+    CHECK(root->link.collision[0].geometry.type == geom_ptr);
+
+    cb.redo();
+    CHECK(root->link.collision[0].name == std::optional<std::string>("torso_col"));
 }

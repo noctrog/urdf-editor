@@ -121,8 +121,7 @@ void App::drawMaterialEditor() {
                 return mat_it != mats.end() ? &mat_it->second.rgba : nullptr;
             };
             if (mat.rgba) {
-                inputColorEdit4UndoableWithResolver("Color", *mat.rgba, rgba_val_resolver,
-                                                    update_action);
+                inputColorEdit4Undoable("Color", *mat.rgba, rgba_val_resolver, update_action);
 
                 if (ImGui::Button("Remove Color")) {
                     auto old_rgba = mat.rgba;

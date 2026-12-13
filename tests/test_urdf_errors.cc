@@ -428,54 +428,6 @@ TEST_CASE("Robot::buildGeometry and Robot::updateMaterial guard null geometry an
     robot->updateMaterial(root);
 }
 
-TEST_CASE("LoadRobotCommand preserves existing robot and fires on_error on failure") {
-    auto initial_root = std::make_shared<urdf::LinkNode>(urdf::Link("initial_root"), nullptr);
-    auto robot = std::make_shared<urdf::Robot>(initial_root);
-    Shader shader{};
-
-    std::string callback_error;
-    LoadRobotCommand fail_cmd("/nonexistent/bad_robot.urdf", robot, shader);
-    fail_cmd.setOnError([&](const std::string& err) { callback_error = err; });
-
-    fail_cmd.execute();
-
-    CHECK(robot->getRoot() == initial_root);
-    CHECK_FALSE(fail_cmd.error().empty());
-    CHECK(callback_error == fail_cmd.error());
-
-    // undo() after failed execute() must be a no-op and keep existing robot
-    fail_cmd.undo();
-    CHECK(robot->getRoot() == initial_root);
-}
-
-TEST_CASE("LoadRobotCommand replaces robot on valid URDF and supports undo/redo") {
-    ScopedTempFile temp("urdf_editor_valid_test.urdf",
-                        R"(<?xml version="1.0"?>
-<robot name="valid_test">
-    <link name="loaded_root"/>
-</robot>)");
-
-    auto initial_root = std::make_shared<urdf::LinkNode>(urdf::Link("initial_root"), nullptr);
-    auto robot = std::make_shared<urdf::Robot>(initial_root);
-    Shader shader{};
-
-    bool on_error_called = false;
-    LoadRobotCommand ok_cmd(temp.path.string(), robot, shader);
-    ok_cmd.setOnError([&](const std::string&) { on_error_called = true; });
-
-    ok_cmd.execute();
-    CHECK_FALSE(on_error_called);
-    CHECK(ok_cmd.error().empty());
-    REQUIRE(robot != nullptr);
-    CHECK(robot->getRoot()->link.name == "loaded_root");
-
-    ok_cmd.undo();
-    CHECK(robot->getRoot() == initial_root);
-
-    ok_cmd.execute();
-    CHECK(robot->getRoot()->link.name == "loaded_root");
-}
-
 TEST_CASE("buildRobot succeeds on bundled simple.urdf and r2d2.urdf") {
     auto simple = urdf::buildRobot(findResourcePath("simple.urdf").c_str());
     CAPTURE(simple.error);
@@ -488,4 +440,130 @@ TEST_CASE("buildRobot succeeds on bundled simple.urdf and r2d2.urdf") {
     REQUIRE(r2d2.ok());
     REQUIRE(*r2d2.value != nullptr);
     CHECK((*r2d2.value)->getRoot()->link.name == "base_link");
+}
+
+TEST_CASE("Robot::validate reports errors for unloadable empty mesh filenames and mimic targets") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto child = std::make_shared<urdf::LinkNode>(urdf::Link("arm"), nullptr);
+    urdf::Joint j("j1", "base", "arm", "revolute");
+    j.limit = urdf::Limit{-1.0F, 1.0F, 10.0F, 1.0F};
+    j.mimic = urdf::Mimic{"", 1.0F, 0.0F};
+    auto jn = std::make_shared<urdf::JointNode>(j, root, child);
+    child->parent = jn;
+    root->children.push_back(jn);
+
+    urdf::Visual vis;
+    vis.geometry.type = std::make_shared<urdf::Mesh>("");
+    root->link.visual.push_back(vis);
+
+    urdf::Robot robot(root);
+    const auto msgs = robot.validate();
+
+    bool found_mimic_err = false;
+    bool found_mesh_err = false;
+    for (const auto& m : msgs) {
+        if (m.level == urdf::ValidationMessage::kError &&
+            m.message.find("mimic") != std::string::npos) {
+            found_mimic_err = true;
+        }
+        if (m.level == urdf::ValidationMessage::kError &&
+            m.message.find("mesh filename") != std::string::npos) {
+            found_mesh_err = true;
+        }
+    }
+    CHECK(found_mimic_err);
+    CHECK(found_mesh_err);
+}
+
+TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates relative assets") {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path base_dir =
+        fs::temp_directory_path() / ("urdf_editor_rebase_atomic_" + std::to_string(stamp));
+    const fs::path orig_dir = base_dir / "orig";
+    const fs::path save_dir = base_dir / "saved" / "nested";
+    const fs::path meshes_dir = orig_dir / "meshes";
+    std::error_code ec;
+    REQUIRE(fs::create_directories(meshes_dir, ec));
+    REQUIRE(fs::create_directories(save_dir, ec));
+
+    const fs::path mesh_file = meshes_dir / "part.stl";
+    const fs::path tex_file = meshes_dir / "albedo.png";
+    {
+        std::ofstream(mesh_file) << "solid";
+        std::ofstream(tex_file) << "png";
+    }
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    urdf::Visual rel_vis;
+    rel_vis.geometry.type =
+        std::make_shared<urdf::Mesh>("meshes/part.stl", mesh_file.string(), Vector3{1, 1, 1});
+    urdf::Visual pkg_vis;
+    pkg_vis.geometry.type = std::make_shared<urdf::Mesh>("package://my_pkg/meshes/part.stl",
+                                                         mesh_file.string(), Vector3{1, 1, 1});
+    urdf::Visual abs_vis;
+    abs_vis.geometry.type = std::make_shared<urdf::Mesh>(mesh_file.string().c_str(),
+                                                         mesh_file.string(), Vector3{1, 1, 1});
+    root->link.visual = {rel_vis, pkg_vis, abs_vis};
+
+    urdf::Material mat;
+    mat.name = "tex";
+    mat.texture_file = "meshes/albedo.png";
+    mat.resolved_texture_file = tex_file.string();
+
+    urdf::Robot robot(root, {{"tex", mat}});
+    robot.setUrdfDir(orig_dir.string());
+
+    // Rebase for saving into saved/nested/.
+    robot.rebaseRelativePaths(save_dir.string());
+    CHECK(robot.getUrdfDir() == save_dir.string());
+
+    auto rebased_rel = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[0].geometry.type);
+    auto rebased_pkg = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[1].geometry.type);
+    auto rebased_abs = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[2].geometry.type);
+    REQUIRE(rebased_rel);
+    REQUIRE(rebased_pkg);
+    REQUIRE(rebased_abs);
+    CHECK(rebased_rel->filename == "../../orig/meshes/part.stl");
+    CHECK(rebased_pkg->filename == "package://my_pkg/meshes/part.stl");
+    CHECK(rebased_abs->filename == mesh_file.string());
+    CHECK(robot.getMaterials().at("tex").texture_file ==
+          std::optional<std::string>("../../orig/meshes/albedo.png"));
+
+    // Atomic export replaces an existing file cleanly and leaves no temp files behind.
+    const fs::path out_file = save_dir / "robot.urdf";
+    {
+        std::ofstream(out_file) << "OLD_CONTENT";
+    }
+    REQUIRE(urdf::exportRobot(robot, out_file.string()));
+    auto reloaded = urdf::buildRobot(out_file.string().c_str());
+    REQUIRE(reloaded.ok());
+    CHECK((*reloaded.value)->getRoot()->link.name == "base");
+
+    // Verify no leftover temp files remain in save_dir.
+    size_t file_count = 0;
+    for (const auto& entry : fs::directory_iterator(save_dir)) {
+        (void)entry;
+        ++file_count;
+    }
+    CHECK(file_count == 1);
+
+    // Failed export to nonexistent directory returns false cleanly.
+    CHECK_FALSE(urdf::exportRobot(robot, (save_dir / "no_such_dir" / "out.urdf").string()));
+
+    // Virtual clone() produces independent deep copies for all 4 concrete geometry types.
+    auto box_copy = std::dynamic_pointer_cast<urdf::Box>(urdf::Box(Vector3{1, 2, 3}).clone());
+    REQUIRE(box_copy);
+    CHECK(box_copy->size.y == doctest::Approx(2.0F));
+    auto cyl_copy = std::dynamic_pointer_cast<urdf::Cylinder>(urdf::Cylinder("0.5", "2.0").clone());
+    REQUIRE(cyl_copy);
+    CHECK(cyl_copy->length == doctest::Approx(2.0F));
+    auto sph_copy = std::dynamic_pointer_cast<urdf::Sphere>(urdf::Sphere(0.75F).clone());
+    REQUIRE(sph_copy);
+    CHECK(sph_copy->radius == doctest::Approx(0.75F));
+    auto mesh_copy = std::dynamic_pointer_cast<urdf::Mesh>(rebased_rel->clone());
+    REQUIRE(mesh_copy);
+    CHECK(mesh_copy->filename == rebased_rel->filename);
+
+    fs::remove_all(base_dir, ec);
 }

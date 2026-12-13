@@ -12,27 +12,7 @@
 
 namespace urdf {
 
-GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) {
-    if (auto box = std::dynamic_pointer_cast<Box>(src)) {
-        return std::make_shared<Box>(box->size);
-    }
-    if (auto cyl = std::dynamic_pointer_cast<Cylinder>(src)) {
-        auto c = std::make_shared<Cylinder>();
-        c->radius = cyl->radius;
-        c->length = cyl->length;
-        return c;
-    }
-    if (auto sph = std::dynamic_pointer_cast<Sphere>(src)) {
-        return std::make_shared<Sphere>(sph->radius);
-    }
-    if (auto mesh = std::dynamic_pointer_cast<Mesh>(src)) {
-        return std::make_shared<Mesh>(mesh->filename.c_str(), mesh->resolved_path, mesh->scale);
-    }
-    if (src) {
-        return src->clone();
-    }
-    return nullptr;
-}
+GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) { return src ? src->clone() : nullptr; }
 
 // Returns base or a uniquely numbered suffix variant not present in existing.
 static std::string deduplicateName(const std::string& base, const std::set<std::string>& existing,

@@ -91,6 +91,8 @@ struct Box : public GeometryType {
 
     // Generates a raylib cube model with this box's dimensions.
     virtual Model generateGeometry() override;
+    // Returns a deep copy of this box.
+    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents a URDF cylinder aligned with its local Z axis.
@@ -106,6 +108,8 @@ struct Cylinder : public GeometryType {
 
     // Generates a centered Z-aligned raylib cylinder model.
     virtual Model generateGeometry() override;
+    // Returns a deep copy of this cylinder.
+    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents a URDF sphere centered at its local origin.
@@ -122,6 +126,8 @@ struct Sphere : public GeometryType {
 
     // Generates a raylib sphere model with this sphere's radius.
     virtual Model generateGeometry() override;
+    // Returns a deep copy of this sphere.
+    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents externally stored mesh geometry and its URDF scale.
@@ -139,6 +145,8 @@ struct Mesh : public GeometryType {
     virtual Model generateGeometry() override;
     // Loads mesh geometry only (skipping embedded materials/textures) for collision wireframes.
     virtual Model generateCollisionGeometry() override;
+    // Returns a deep copy of this mesh reference and scale.
+    std::shared_ptr<GeometryType> clone() const override;
 };
 
 using GeometryTypePtr = std::shared_ptr<GeometryType>;
@@ -398,12 +406,17 @@ class Robot {
 
     // Generates all visual and collision models from their URDF geometry.
     void buildGeometry();
+    // Generates visual and collision GPU models across subtree_root and all its descendants.
+    void buildSubtreeGeometry(const LinkNodePtr& subtree_root,
+                              const Shader* shader_override = nullptr);
     // Applies the link's material references to its generated visual models.
     void updateMaterial(const LinkNodePtr& link);
     // Refreshes material and texture bindings across subtree_root and all its descendants.
     void updateSubtreeMaterials(const LinkNodePtr& subtree_root);
     // Restores backed-up embedded materials, detaches shared URDF textures, and releases model.
     void unloadVisualModel(Model& model);
+    // Recursively unloads all visual and collision GPU models rooted at subtree_root.
+    void unloadSubtreeModels(const LinkNodePtr& subtree_root);
     // Unloads visual_models[i] with safe shared-texture detachment and erases visual i from link.
     void deleteVisual(const LinkNodePtr& link, int i);
 
@@ -467,6 +480,9 @@ class Robot {
     const std::string& getUrdfDir() const;
     // Sets the directory of the loaded URDF file.
     void setUrdfDir(std::string urdf_dir);
+    // Rebases relative mesh and texture paths for saving into new_urdf_dir and updates urdf_dir_.
+    // Leaves package:// URIs and absolute paths untouched.
+    void rebaseRelativePaths(const std::string& new_urdf_dir);
 
     // Loads texture resources for all global materials that reference texture files.
     void loadTextures();
@@ -502,6 +518,9 @@ class Robot {
 };
 
 using RobotPtr = std::shared_ptr<Robot>;
+
+// Draws model (solid or wireframe), flipping backface culling for negatively scaled transforms.
+void drawModelWithCull(const Model& model, Color tint, bool wires = false);
 
 // Computes the inertia tensor for a uniform-density primitive about its center of mass.
 //

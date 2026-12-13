@@ -26,8 +26,12 @@ static void unloadTargetModel(bool is_visual, urdf::Robot* robot, Model& mod) {
 static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
                                 urdf::Robot* robot = nullptr) {
     if (!subtree_root) return;
+    if (robot) {
+        robot->unloadSubtreeModels(subtree_root);
+        return;
+    }
     for (Model& mod : subtree_root->visual_models) {
-        unloadTargetModel(true, robot, mod);
+        unloadTargetModel(true, nullptr, mod);
     }
     subtree_root->visual_models.clear();
     for (Model& mod : subtree_root->collision_models) {
@@ -35,7 +39,7 @@ static void unloadSubtreeModels(const urdf::LinkNodePtr& subtree_root,
     }
     subtree_root->collision_models.clear();
     for (const auto& j : subtree_root->children) {
-        if (j && j->child) unloadSubtreeModels(j->child, robot);
+        if (j && j->child) unloadSubtreeModels(j->child, nullptr);
     }
 }
 
@@ -187,73 +191,6 @@ void CommandBuffer::reset() {
 
 uint64_t CommandBuffer::revision() const { return revision_; }
 
-CreateRobotCommand::CreateRobotCommand(std::shared_ptr<urdf::Robot>& robot, const Shader& shader)
-    : robot_(robot), shader_(shader) {}
-
-void CreateRobotCommand::setOnRobotChanged(std::function<void()> on_robot_changed) {
-    on_robot_changed_ = std::move(on_robot_changed);
-}
-
-void CreateRobotCommand::execute() {
-    old_robot_ = robot_;
-    urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
-    robot_ = std::make_shared<urdf::Robot>(root);
-    robot_->setShader(shader_);
-    if (on_robot_changed_) on_robot_changed_();
-}
-
-void CreateRobotCommand::undo() {
-    robot_ = old_robot_;
-    if (on_robot_changed_) on_robot_changed_();
-}
-
-LoadRobotCommand::LoadRobotCommand(std::string filename, std::shared_ptr<urdf::Robot>& robot,
-                                   Shader& shader)
-    : filename_(std::move(filename)), robot_(robot), shader_(shader) {}
-
-void LoadRobotCommand::setOnError(std::function<void(const std::string&)> on_error) {
-    on_error_ = std::move(on_error);
-}
-
-const std::string& LoadRobotCommand::error() const { return error_; }
-
-void LoadRobotCommand::setOnRobotChanged(std::function<void()> on_robot_changed) {
-    on_robot_changed_ = std::move(on_robot_changed);
-}
-
-void LoadRobotCommand::execute() {
-    error_.clear();
-    if (future_robot_) {
-        old_robot_ = robot_;
-        robot_ = future_robot_;
-        loaded_ = true;
-        if (on_robot_changed_) on_robot_changed_();
-    } else {
-        auto res = urdf::buildRobot(filename_.c_str());
-        if (!res.value) {
-            error_ = res.error;
-            LOG_F(ERROR, "Failed to load URDF '%s': %s", filename_.c_str(), error_.c_str());
-            if (on_error_) on_error_(error_);
-            return;
-        }
-        old_robot_ = robot_;
-        robot_ = *res.value;
-        robot_->setShader(shader_);
-        robot_->buildGeometry();
-        robot_->forwardKinematics();
-        loaded_ = true;
-        if (on_robot_changed_) on_robot_changed_();
-    }
-}
-
-void LoadRobotCommand::undo() {
-    if (!loaded_) return;
-    future_robot_ = robot_;
-    robot_ = old_robot_;
-    loaded_ = false;
-    if (on_robot_changed_) on_robot_changed_();
-}
-
 JointChangeParentCommand::JointChangeParentCommand(const urdf::JointNodePtr& node,
                                                    const urdf::LinkNodePtr& new_parent,
                                                    const urdf::RobotPtr& robot)
@@ -312,8 +249,8 @@ static std::string makeUniqueName(const std::string& base, const std::set<std::s
 }
 
 CreateJointCommand::CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent,
-                                       urdf::RobotPtr& robot)
-    : joint_name_(joint_name), parent_(parent), robot_(robot) {}
+                                       urdf::RobotPtr& robot, DetachCallback on_detach)
+    : joint_name_(joint_name), parent_(parent), robot_(robot), on_detach_(std::move(on_detach)) {}
 
 CreateJointCommand::~CreateJointCommand() {
     if (new_joint_ && !attached_) {
@@ -352,6 +289,9 @@ void CreateJointCommand::execute() {
 
 void CreateJointCommand::undo() {
     if (!attached_ || !parent_ || !new_joint_) return;
+    if (on_detach_) {
+        on_detach_(new_joint_);
+    }
     auto it = std::find(parent_->children.begin(), parent_->children.end(), new_joint_);
     if (it != parent_->children.end()) {
         parent_->children.erase(it);
@@ -450,9 +390,12 @@ CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::Ro
 
 void CreateVisualCommand::execute() {
     if (!link_) return;
-    link_->link.visual.push_back(urdf::Visual{
-        std::nullopt, std::nullopt, urdf::Geometry{std::make_shared<urdf::Box>()}, std::nullopt});
-    Model model = link_->link.visual.back().geometry.type->generateGeometry();
+    if (!saved_visual_) {
+        saved_visual_ = urdf::Visual{std::nullopt, std::nullopt,
+                                     urdf::Geometry{std::make_shared<urdf::Box>()}, std::nullopt};
+    }
+    link_->link.visual.push_back(*saved_visual_);
+    Model model = generateModelSafely(saved_visual_->geometry.type);
     applyShaderToModel(model, shader_);
     link_->visual_models.push_back(model);
     selected_origin_.clear();
@@ -464,6 +407,7 @@ void CreateVisualCommand::execute() {
 
 void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
+    saved_visual_ = link_->link.visual.back();
     const int last_idx = static_cast<int>(link_->link.visual.size()) - 1;
     if (robot_) {
         robot_->deleteVisual(link_, last_idx);
@@ -516,23 +460,28 @@ AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRe
 
 void AddCollisionCommand::execute() {
     if (!link_) return;
-    if (initial_collision_) {
-        urdf::Collision col = *initial_collision_;
-        if (col.geometry.type) {
-            col.geometry.type = urdf::cloneGeometry(col.geometry.type);
+    if (!saved_collision_) {
+        if (initial_collision_) {
+            urdf::Collision col = *initial_collision_;
+            if (col.geometry.type) {
+                col.geometry.type = urdf::cloneGeometry(col.geometry.type);
+            }
+            saved_collision_ = std::move(col);
+        } else {
+            saved_collision_ = urdf::Collision{std::nullopt, std::nullopt,
+                                               urdf::Geometry{std::make_shared<urdf::Box>()}};
         }
-        link_->link.collision.push_back(col);
-        link_->collision_models.push_back(
-            generateModelSafely(col.geometry.type, /*is_visual=*/false));
-    } else {
-        link_->addCollision();
     }
+    link_->link.collision.push_back(*saved_collision_);
+    link_->collision_models.push_back(
+        generateModelSafely(saved_collision_->geometry.type, /*is_visual=*/false));
     selected_origin_.clear();
     urdf::Robot::forwardKinematics(link_);
 }
 
 void AddCollisionCommand::undo() {
     if (!link_ || link_->link.collision.empty()) return;
+    saved_collision_ = link_->link.collision.back();
     link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
     selected_origin_.clear();
 }
@@ -669,34 +618,6 @@ void RenameMaterialCommand::execute() { renameMaterial(old_name_, new_name_); }
 
 void RenameMaterialCommand::undo() { renameMaterial(new_name_, old_name_); }
 
-namespace {
-
-// Generates visual/collision GPU models and applies shader/materials across a newly built subtree.
-void buildSubtreeModels(const urdf::LinkNodePtr& root_link, const urdf::RobotPtr& robot,
-                        const Shader& shader) {
-    std::deque<urdf::LinkNodePtr> deq{root_link};
-    while (!deq.empty()) {
-        auto link = deq.front();
-        deq.pop_front();
-
-        for (const auto& vis : link->link.visual) {
-            Model model = generateModelSafely(vis.geometry.type);
-            applyShaderToModel(model, shader);
-            link->visual_models.push_back(model);
-        }
-        robot->updateMaterial(link);
-        for (const auto& col : link->link.collision) {
-            link->collision_models.push_back(
-                generateModelSafely(col.geometry.type, /*is_visual=*/false));
-        }
-        for (const auto& j : link->children) {
-            deq.push_back(j->child);
-        }
-    }
-}
-
-}  // namespace
-
 AttachSubtreeCommand::AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot,
                                            const Shader& shader, DetachCallback on_detach)
     : source_(std::move(source)),
@@ -728,7 +649,7 @@ void AttachSubtreeCommand::execute() {
         created_joint_ = buildSubtree(source_, attach_parent_, robot_);
         if (!created_joint_) return;
         attach_parent_->children.push_back(created_joint_);
-        buildSubtreeModels(created_joint_->child, robot_, shader_);
+        robot_->buildSubtreeGeometry(created_joint_->child, &shader_);
     }
 
     attached_ = true;

@@ -13,7 +13,6 @@
 #include <nfd.hpp>
 #include <optional>
 #include <set>
-#include <variant>
 #include <vector>
 
 // Owns the editor window, UI state, rendering resources, and active robot.
@@ -167,12 +166,16 @@ class App {
     void resetAllJoints();
     // Advances continuous joint-limit sweep animation when enabled.
     void updateJointSweep();
+    // Creates a new fixed joint and child link beneath parent with undo selection cleanup.
+    void createJoint(const urdf::LinkNodePtr& parent);
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
     // Clones a non-root link subtree via CloneSubtreeCommand with undo selection cleanup.
     void duplicateSubtree(const urdf::LinkNodePtr& link);
     // Computes the clamped viewport rectangle to the right of the sidebar and below the menu bar.
     Rectangle getViewportRect() const;
+    // Commits any active widget/gizmo edit transaction and executes queued commands.
+    void commitActiveEdits();
     // Selects a tree node and resets transient origin/gizmo/error state.
     void selectNode(const urdf::TreeNodePtr& node);
     // Clears selection, hover, origin, gizmo, and active widget snapshot state.
@@ -344,48 +347,32 @@ class App {
 
     RGizmo gizmo_;
 
-    // Captures the origin once per gizmo drag so the complete drag is undoable.
+    // Tracks active gizmo snap state and unified live-edit commit transactions.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
-    std::function<urdf::Origin*()> gizmo_drag_resolver_;
-    std::function<std::optional<urdf::Origin>*()> gizmo_drag_opt_resolver_;
-    std::optional<urdf::Origin> snapshot_gizmo_origin_;
-    std::optional<urdf::Origin> snapshot_gizmo_opt_origin_;
     std::optional<urdf::Origin> gizmo_unsnapped_origin_;
     bool prev_gizmo_snap_ = false;
-    bool gizmo_drag_active_ = false;
+    std::function<void()> active_widget_commit_;
+    std::function<void()> active_gizmo_commit_;
 
-    // Captures an ImGui widget's value on activation; only one widget is active at a time.
-    using WidgetSnapshot =
-        std::variant<std::monostate, float, Vector3, std::string, urdf::Origin, Vector4>;
-    WidgetSnapshot widget_snapshot_;
-
-    // Draws an undoable numeric input and invokes post_action after each committed edit.
-    void inputFloatUndoable(const char* label, float& value, float step = 0, float step_fast = 0,
-                            const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
+    // Draws an undoable numeric input backed by an owning float* resolver.
+    void inputFloatUndoable(const char* label, float& value, std::function<float*()> resolver,
+                            float step = 0, float step_fast = 0, const char* fmt = "%.3f",
+                            std::function<void()> post_action = nullptr);
     // Draws an undoable scalar input that converts radians <-> degrees when is_angular and
     // bDisplayDegrees_ are both true, using stable "###id" ImGui labels.
     void inputAngleUndoable(const char* base_label, const char* id, float& rad_value,
-                            bool is_angular, const char* deg_suffix = "deg", float step = 0,
-                            float step_fast = 0, std::function<void()> post_action = nullptr);
-    // Draws an undoable three-component floating-point input bound to a stable Vector3 reference.
-    void inputFloat3Undoable(const char* label, Vector3& vec, const char* fmt = "%.3f",
-                             std::function<void()> post_action = nullptr);
-    // Draws an undoable three-component input backed by a container-safe Vector3* resolver.
-    void inputFloat3UndoableWithResolver(const char* label, Vector3& vec,
-                                         std::function<Vector3*()> resolver,
-                                         const char* fmt = "%.3f",
-                                         std::function<void()> post_action = nullptr);
-    // Draws an undoable text input bound to a stable std::string reference.
+                            std::function<float*()> resolver, bool is_angular,
+                            const char* deg_suffix = "deg", float step = 0, float step_fast = 0,
+                            std::function<void()> post_action = nullptr);
+    // Draws an undoable three-component input backed by an owning Vector3* resolver.
+    void inputFloat3Undoable(const char* label, Vector3& vec, std::function<Vector3*()> resolver,
+                             const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
+    // Draws an undoable text input backed by an owning std::string* resolver and optional hint.
     void inputTextUndoable(const char* label, std::string& str,
-                           std::function<void()> post_action = nullptr);
-    // Draws an undoable text input backed by a container-safe std::string* resolver and optional
-    // hint.
-    void inputTextUndoableWithResolver(const char* label, std::string& str,
-                                       std::function<std::string*()> resolver,
-                                       std::function<void()> post_action = nullptr,
-                                       const char* hint = nullptr);
-    // Draws an undoable RGBA color editor.
-    void inputColorEdit4UndoableWithResolver(const char* label, Vector4& color,
-                                             std::function<Vector4*()> resolver,
-                                             std::function<void()> post_action = nullptr);
+                           std::function<std::string*()> resolver,
+                           std::function<void()> post_action = nullptr, const char* hint = nullptr);
+    // Draws an undoable RGBA color editor backed by an owning Vector4* resolver.
+    void inputColorEdit4Undoable(const char* label, Vector4& color,
+                                 std::function<Vector4*()> resolver,
+                                 std::function<void()> post_action = nullptr);
 };

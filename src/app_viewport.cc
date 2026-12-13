@@ -133,21 +133,6 @@ struct ScopedNoDepthTest {
     ScopedNoDepthTest& operator=(const ScopedNoDepthTest&) = delete;
 };
 
-// Draws model solid, temporarily flipping backface culling when its transform has negative det.
-void drawModelWithCull(const Model& model, Color tint) {
-    if (model.meshCount <= 0) return;
-    const bool flipped = MatrixDeterminant(model.transform) < 0.0F;
-    if (flipped) {
-        rlDrawRenderBatchActive();
-        rlSetCullFace(RL_CULL_FACE_FRONT);
-    }
-    DrawModel(model, Vector3Zero(), 1.0F, tint);
-    if (flipped) {
-        rlDrawRenderBatchActive();
-        rlSetCullFace(RL_CULL_FACE_BACK);
-    }
-}
-
 // Computes the center of the combined local bounding box across all meshes in model.
 Vector3 getModelBoundingBoxCenter(const Model& model) {
     BoundingBox bbox = GetMeshBoundingBox(model.meshes[0]);
@@ -435,7 +420,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
 
     rlDrawRenderBatchActive();
     for (const Model& vm : link->visual_models) {
-        drawModelWithCull(vm, WHITE);
+        urdf::drawModelWithCull(vm, WHITE);
     }
     rlDrawRenderBatchActive();
 
@@ -464,7 +449,7 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
             vm.materials[i].shader = outline_shader_;
         }
 
-        drawModelWithCull(vm, WHITE);
+        urdf::drawModelWithCull(vm, WHITE);
 
         for (int i = 0; i < vm.materialCount; i++) {
             vm.materials[i].shader = prev_shaders[static_cast<size_t>(i)];
@@ -755,58 +740,58 @@ void App::drawScene(Rectangle viewport) {
     const bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
 
     if (!was_active && is_active && gizmo_target.valid) {
-        // Drag just started — snapshot the pre-update origin and a container-safe resolver.
+        // Drag just started — install an active-edit commit transaction capturing the pre-update
+        // origin and an owning container-safe resolver.
+        auto fk = [robot = robot_]() {
+            if (robot) robot->forwardKinematics();
+        };
         if (selected_link) {
             const urdf::OriginRef ref = selected_origin_ref_;
             if (link_opt_origin) {
-                gizmo_drag_opt_resolver_ = [selected_link, ref]() -> std::optional<urdf::Origin>* {
+                auto resolver = [selected_link, ref]() -> std::optional<urdf::Origin>* {
                     return ref.resolveOptional(selected_link);
                 };
-                gizmo_drag_resolver_ = nullptr;
-                snapshot_gizmo_opt_origin_ = gizmo_target.had_origin
-                                                 ? std::optional<urdf::Origin>(pre_gizmo_origin)
-                                                 : std::nullopt;
-                gizmo_drag_active_ = true;
+                const std::optional<urdf::Origin> snap =
+                    gizmo_target.had_origin ? std::optional<urdf::Origin>(pre_gizmo_origin)
+                                            : std::nullopt;
+                active_gizmo_commit_ = [this, resolver, snap, fk]() {
+                    if (auto* cur_opt = resolver(); cur_opt && cur_opt->has_value()) {
+                        command_buffer_.add(
+                            std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                                resolver, snap, *cur_opt, fk));
+                    }
+                };
             } else if (link_origin) {
-                gizmo_drag_resolver_ = originResolverForSelection();
-                gizmo_drag_opt_resolver_ = nullptr;
-                snapshot_gizmo_origin_ = pre_gizmo_origin;
-                gizmo_drag_active_ = true;
+                auto resolver = originResolverForSelection();
+                const urdf::Origin snap = pre_gizmo_origin;
+                active_gizmo_commit_ = [this, resolver, snap, fk]() {
+                    if (auto* cur = resolver ? resolver() : nullptr) {
+                        command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                            resolver, snap, *cur, fk));
+                    }
+                };
             }
         } else if (selected_joint) {
-            gizmo_drag_opt_resolver_ = [selected_joint]() -> std::optional<urdf::Origin>* {
+            auto resolver = [selected_joint]() -> std::optional<urdf::Origin>* {
                 return &selected_joint->joint.origin;
             };
-            gizmo_drag_resolver_ = nullptr;
-            snapshot_gizmo_opt_origin_ = gizmo_target.had_origin
-                                             ? std::optional<urdf::Origin>(pre_gizmo_origin)
-                                             : std::nullopt;
-            gizmo_drag_active_ = true;
+            const std::optional<urdf::Origin> snap =
+                gizmo_target.had_origin ? std::optional<urdf::Origin>(pre_gizmo_origin)
+                                        : std::nullopt;
+            active_gizmo_commit_ = [this, resolver, snap, fk]() {
+                if (auto* cur_opt = resolver(); cur_opt && cur_opt->has_value()) {
+                    command_buffer_.add(
+                        std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                            resolver, snap, *cur_opt, fk));
+                }
+            };
         }
     }
 
-    if (was_active && !is_active && gizmo_drag_active_) {
-        // Drag just ended — create undo command
-        auto fk = [this]() {
-            if (robot_) robot_->forwardKinematics();
-        };
-        if (gizmo_drag_opt_resolver_) {
-            if (auto* cur_opt = gizmo_drag_opt_resolver_(); cur_opt && cur_opt->has_value()) {
-                command_buffer_.add(
-                    std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
-                        gizmo_drag_opt_resolver_, snapshot_gizmo_opt_origin_, *cur_opt, fk));
-            }
-        } else if (gizmo_drag_resolver_ && snapshot_gizmo_origin_) {
-            if (auto* cur = gizmo_drag_resolver_()) {
-                command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-                    gizmo_drag_resolver_, *snapshot_gizmo_origin_, *cur, fk));
-            }
-        }
-        gizmo_drag_resolver_ = nullptr;
-        gizmo_drag_opt_resolver_ = nullptr;
-        snapshot_gizmo_origin_.reset();
-        snapshot_gizmo_opt_origin_.reset();
-        gizmo_drag_active_ = false;
+    if (was_active && !is_active && active_gizmo_commit_) {
+        auto commit = std::move(active_gizmo_commit_);
+        active_gizmo_commit_ = nullptr;
+        commit();
     }
 
     if (!is_active) {

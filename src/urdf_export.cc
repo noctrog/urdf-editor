@@ -2,7 +2,11 @@
 #include <raylib.h>
 #include <robot.h>
 
+#include <atomic>
+#include <chrono>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <loguru.hpp>
 #include <sstream>
 #include <string>
@@ -78,11 +82,53 @@ std::string exportRobotToString(const Robot& robot) {
 }
 
 bool exportRobot(const Robot& robot, const std::string& out_filename) {
-    pugi::xml_document out_doc;
-    serializeRobotToDoc(robot, out_doc);
+    if (out_filename.empty()) {
+        LOG_F(ERROR, "Export filename cannot be empty.");
+        return false;
+    }
 
-    if (!out_doc.save_file(out_filename.c_str())) {
-        LOG_F(ERROR, "File %s could not be opened or written!", out_filename.c_str());
+    const std::string xml = exportRobotToString(robot);
+    const std::filesystem::path target_path(out_filename);
+    const std::filesystem::path dir =
+        target_path.has_parent_path() ? target_path.parent_path() : std::filesystem::path(".");
+
+    // Write to a sibling temporary file first and rename into place so interrupted or disk-full
+    // writes never truncate an existing destination file.
+    static std::atomic<uint64_t> counter{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tmp_path =
+        dir / fmt::format(".{}.tmp.{}.{}", target_path.filename().string(), stamp, ++counter);
+
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            LOG_F(ERROR, "File %s could not be opened for writing!", out_filename.c_str());
+            return false;
+        }
+        out.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            LOG_F(ERROR, "Failed while writing URDF to %s!", out_filename.c_str());
+            return false;
+        }
+        out.close();
+        if (out.fail()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            LOG_F(ERROR, "Failed closing temporary URDF file for %s!", out_filename.c_str());
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        LOG_F(ERROR, "Could not replace %s: %s", out_filename.c_str(), ec.message().c_str());
         return false;
     }
     return true;

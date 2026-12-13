@@ -83,6 +83,8 @@ Model Box::generateGeometry() {
     return LoadModelFromMesh(mesh);
 }
 
+std::shared_ptr<GeometryType> Box::clone() const { return std::make_shared<Box>(size); }
+
 Cylinder::Cylinder() { radius = length = kDefaultGeometrySize; }
 
 Cylinder::Cylinder(const char* _radius, const char* _length) {
@@ -98,6 +100,13 @@ Cylinder::Cylinder(const char* _radius, const char* _length) {
 Model Cylinder::generateGeometry() {
     ::Mesh mesh = GenMeshCenteredCylinder(radius, length, kMeshSubdivisions);
     return LoadModelFromMesh(mesh);
+}
+
+std::shared_ptr<GeometryType> Cylinder::clone() const {
+    auto c = std::make_shared<Cylinder>();
+    c->radius = radius;
+    c->length = length;
+    return c;
 }
 
 Sphere::Sphere() { radius = kDefaultGeometrySize; }
@@ -116,6 +125,8 @@ Model Sphere::generateGeometry() {
     return LoadModelFromMesh(mesh);
 }
 
+std::shared_ptr<GeometryType> Sphere::clone() const { return std::make_shared<Sphere>(radius); }
+
 Mesh::Mesh(const char* filename_in, const std::string& resolved_path_in, const Vector3& scale_in)
     : filename(filename_in ? filename_in : ""),
       resolved_path(resolved_path_in.empty() ? (filename_in ? filename_in : "") : resolved_path_in),
@@ -131,6 +142,10 @@ Model Mesh::generateCollisionGeometry() {
     Model model = LoadModelFromFile(resolved_path, /*load_materials=*/false);
     model.transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model.transform);
     return model;
+}
+
+std::shared_ptr<GeometryType> Mesh::clone() const {
+    return std::make_shared<Mesh>(filename.c_str(), resolved_path, scale);
 }
 
 Inertia::Inertia(float ixx_in, float iyy_in, float izz_in, float ixy_in, float ixz_in, float iyz_in)
@@ -255,32 +270,29 @@ std::optional<Origin>* OriginRef::resolveOptional(const LinkNodePtr& link) const
 Robot::Robot(LinkNodePtr root, const std::map<std::string, Material>& materials)
     : root_(std::move(root)), materials_(materials) {}
 
-namespace {
-
-// Recursively unloads all visual and collision GPU models rooted at link.
-void unloadLinkTree(const LinkNodePtr& link, Robot& robot) {
-    if (!link) return;
-    for (Model& mod : link->visual_models) {
-        robot.unloadVisualModel(mod);
-    }
-    for (Model& mod : link->collision_models) {
-        UnloadModel(mod);
-        mod = Model{};
-    }
-    for (const auto& j : link->children) {
-        if (j && j->child) {
-            unloadLinkTree(j->child, robot);
-        }
-    }
-}
-
-}  // namespace
-
 Robot::~Robot() {
-    unloadLinkTree(root_, *this);
+    unloadSubtreeModels(root_);
 
     for (auto& [name, tex] : loaded_textures_) {
         UnloadTexture(tex);
+    }
+}
+
+void Robot::unloadSubtreeModels(const LinkNodePtr& subtree_root) {
+    if (!subtree_root) return;
+    for (Model& mod : subtree_root->visual_models) {
+        unloadVisualModel(mod);
+    }
+    subtree_root->visual_models.clear();
+    for (Model& mod : subtree_root->collision_models) {
+        UnloadModel(mod);
+        mod = Model{};
+    }
+    subtree_root->collision_models.clear();
+    for (const auto& j : subtree_root->children) {
+        if (j && j->child) {
+            unloadSubtreeModels(j->child);
+        }
     }
 }
 
@@ -401,22 +413,37 @@ Matrix Robot::originToMatrix(const std::optional<Origin>& origin) {
     return origin ? origin->toMatrix() : MatrixIdentity();
 }
 
-void Robot::buildGeometry() {
-    loadTextures();
+void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* shader_override) {
+    if (!subtree_root) return;
+    const Shader& active_shader = shader_override ? *shader_override : visual_shader_;
+    auto canGenerate = [](const GeometryTypePtr& geom) {
+        if (!geom) return false;
+        if (const auto* mesh = dynamic_cast<const Mesh*>(geom.get())) {
+            std::error_code ec;
+            return !mesh->resolved_path.empty() &&
+                   std::filesystem::is_regular_file(mesh->resolved_path, ec);
+        }
+        return true;
+    };
 
-    auto func = [&](const LinkNodePtr& link) {
+    std::deque<LinkNodePtr> deq{subtree_root};
+    while (!deq.empty()) {
+        auto link = deq.front();
+        deq.pop_front();
+
         // Visuals use the common shader and any referenced material.
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
-            if (!link->link.visual[i].geometry.type) {
+            const auto& geom = link->link.visual[i].geometry.type;
+            if (!geom) {
                 LOG_F(WARNING, "Link '%s': visual %zu has null geometry", link->link.name.c_str(),
                       i);
                 link->visual_models.push_back(Model{});
                 continue;
             }
-            Model model = link->link.visual[i].geometry.type->generateGeometry();
+            Model model = canGenerate(geom) ? geom->generateGeometry() : Model{};
             if (model.materials != nullptr) {
                 for (int m = 0; m < model.materialCount; ++m) {
-                    model.materials[m].shader = visual_shader_;
+                    model.materials[m].shader = active_shader;
                 }
             }
             link->visual_models.push_back(model);
@@ -425,18 +452,26 @@ void Robot::buildGeometry() {
 
         // Collision models deliberately keep raylib's default material (geometry-only load).
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
-            const Collision& col = link->link.collision[i];
-            if (!col.geometry.type) {
+            const auto& geom = link->link.collision[i].geometry.type;
+            if (!geom) {
                 LOG_F(WARNING, "Link '%s': collision %zu has null geometry",
                       link->link.name.c_str(), i);
                 link->collision_models.push_back(Model{});
                 continue;
             }
-            link->collision_models.push_back(col.geometry.type->generateCollisionGeometry());
+            link->collision_models.push_back(canGenerate(geom) ? geom->generateCollisionGeometry()
+                                                               : Model{});
         }
-    };
 
-    forEveryLink(func);
+        for (const auto& j : link->children) {
+            if (j && j->child) deq.push_back(j->child);
+        }
+    }
+}
+
+void Robot::buildGeometry() {
+    loadTextures();
+    buildSubtreeGeometry(root_);
 }
 
 void Robot::loadTextures() {
@@ -630,9 +665,6 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
     }
 }
 
-namespace {
-
-// Draws model (solid or wireframe), flipping backface culling for negatively scaled transforms.
 void drawModelWithCull(const Model& model, Color tint, bool wires) {
     if (model.meshCount <= 0) return;
     const bool flipped = MatrixDeterminant(model.transform) < 0.0F;
@@ -650,8 +682,6 @@ void drawModelWithCull(const Model& model, Color tint, bool wires) {
         rlSetCullFace(RL_CULL_FACE_BACK);
     }
 }
-
-}  // namespace
 
 void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
                  const DrawOptions& options) const {
@@ -815,6 +845,72 @@ void Robot::setExtraXml(std::vector<std::string> extra_xml) { extra_xml_ = std::
 const std::string& Robot::getUrdfDir() const { return urdf_dir_; }
 
 void Robot::setUrdfDir(std::string urdf_dir) { urdf_dir_ = std::move(urdf_dir); }
+
+namespace {
+
+// Rebases a relative asset filename from its resolved path so it resolves cleanly from new_dir.
+// Preserves empty strings, package:// URIs, and absolute paths verbatim.
+std::string rebaseRelativeAssetPath(const std::string& original, const std::string& resolved,
+                                    const std::string& old_dir, const std::string& new_dir) {
+    namespace fs = std::filesystem;
+    if (original.empty() || original.rfind("package://", 0) == 0) return original;
+    if (fs::path(original).is_absolute() || new_dir.empty()) return original;
+
+    const std::string effective_resolved =
+        !resolved.empty() ? resolved : resolveFilePath(original, old_dir);
+    if (effective_resolved.empty()) return original;
+
+    auto toCanonicalOrAbs = [](const fs::path& p) -> fs::path {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(p, ec);
+        if (!ec && !canon.empty()) return canon;
+        ec.clear();
+        fs::path abs = fs::absolute(p, ec);
+        return (!ec && !abs.empty()) ? abs.lexically_normal() : p.lexically_normal();
+    };
+
+    const fs::path abs_asset = toCanonicalOrAbs(fs::path(effective_resolved));
+    const fs::path abs_new_dir = toCanonicalOrAbs(fs::path(new_dir));
+    const fs::path rel = abs_asset.lexically_relative(abs_new_dir);
+    if (rel.empty()) return original;
+    return rel.generic_string();
+}
+
+}  // namespace
+
+void Robot::rebaseRelativePaths(const std::string& new_urdf_dir) {
+    if (new_urdf_dir.empty()) return;
+    const std::string old_dir = urdf_dir_;
+
+    auto rebaseGeom = [&](const GeometryTypePtr& geom) {
+        if (auto mesh = std::dynamic_pointer_cast<Mesh>(geom)) {
+            if (mesh->resolved_path.empty() && !mesh->filename.empty()) {
+                mesh->resolved_path = resolveFilePath(mesh->filename, old_dir);
+            }
+            mesh->filename =
+                rebaseRelativeAssetPath(mesh->filename, mesh->resolved_path, old_dir, new_urdf_dir);
+        }
+    };
+
+    forEveryLink([&](const LinkNodePtr& link) {
+        for (const auto& vis : link->link.visual) rebaseGeom(vis.geometry.type);
+        for (const auto& col : link->link.collision) rebaseGeom(col.geometry.type);
+    });
+
+    for (auto& [name, mat] : materials_) {
+        if (mat.texture_file && !mat.texture_file->empty()) {
+            const std::string resolved =
+                (mat.resolved_texture_file && !mat.resolved_texture_file->empty())
+                    ? *mat.resolved_texture_file
+                    : resolveFilePath(*mat.texture_file, old_dir);
+            mat.resolved_texture_file = resolved;
+            mat.texture_file =
+                rebaseRelativeAssetPath(*mat.texture_file, resolved, old_dir, new_urdf_dir);
+        }
+    }
+
+    urdf_dir_ = new_urdf_dir;
+}
 
 void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};
