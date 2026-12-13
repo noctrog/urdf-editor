@@ -171,14 +171,14 @@ class App {
 
     // Draws controls for optional URDF properties and creates/removes them on demand.
     void menuName(std::optional<std::string>& name,
-                  std::function<std::optional<std::string>*()> resolver);
+                  const std::function<std::optional<std::string>*()>& resolver);
     void menuOrigin(std::optional<urdf::Origin>& origin,
-                    std::function<std::optional<urdf::Origin>*()> resolver);
+                    const std::function<std::optional<urdf::Origin>*()>& resolver);
     void menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index);
     void menuGeometry(const ModelTarget& target);
 
-    void menuPropertiesInertial(urdf::LinkNodePtr link_node);
-    void menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i);
+    void menuPropertiesInertial(const urdf::LinkNodePtr& link_node);
+    void menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i);
 
     static constexpr float kMinSidePanelWidth = 220.0F;
     static constexpr float kMinViewportWidth = 100.0F;

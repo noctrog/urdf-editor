@@ -76,7 +76,7 @@ std::string exportRobotToString(const Robot& robot) {
     return oss.str();
 }
 
-bool exportRobot(const Robot& robot, std::string out_filename) {
+bool exportRobot(const Robot& robot, const std::string& out_filename) {
     pugi::xml_document out_doc;
     serializeRobotToDoc(robot, out_doc);
 

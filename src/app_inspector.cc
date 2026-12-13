@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -191,9 +192,10 @@ void App::drawRobotTree() {
                 // Drop target for joint node
                 if (ImGui::BeginDragDropTarget()) {
                     if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("JOINT_NODE")) {
-                        if (payload->DataSize == sizeof(urdf::JointNode*)) {
-                            urdf::JointNode* raw_joint =
-                                *static_cast<urdf::JointNode* const*>(payload->Data);
+                        if (payload->DataSize == sizeof(std::uintptr_t)) {
+                            std::uintptr_t joint_addr = 0;
+                            std::memcpy(&joint_addr, payload->Data, sizeof(joint_addr));
+                            auto* raw_joint = reinterpret_cast<urdf::JointNode*>(joint_addr);
                             urdf::JointNodePtr dropped_joint_node;
                             robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
                                 if (j.get() == raw_joint) dropped_joint_node = j;
@@ -259,8 +261,9 @@ void App::drawRobotTree() {
 
                         // Drag source for joint node
                         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
-                            urdf::JointNode* joint_ptr = joint.get();
-                            ImGui::SetDragDropPayload("JOINT_NODE", &joint_ptr, sizeof(joint_ptr));
+                            const auto joint_addr = reinterpret_cast<std::uintptr_t>(joint.get());
+                            ImGui::SetDragDropPayload("JOINT_NODE", &joint_addr,
+                                                      sizeof(joint_addr));
                             ImGui::Text("Moving %s", joint->joint.name.c_str());
                             ImGui::EndDragDropSource();
                         }
@@ -337,7 +340,7 @@ void App::drawSideMenu() {
     ImGui::PopStyleVar(2);
 }
 
-void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
+void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
     selected_origin_ref_ = {urdf::OriginRef::Kind::kInertial, 0};
     if (auto& inertial = link_node->link.inertial) {
         inputFloatUndoable("Mass", inertial->mass);
@@ -429,7 +432,7 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
     }
 }
 
-void App::menuPropertiesCollisions(urdf::LinkNodePtr link_node, int i) {
+void App::menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i) {
     urdf::Collision& col = link_node->link.collision[i];
     const size_t idx = static_cast<size_t>(i);
     selected_origin_ref_ = {urdf::OriginRef::Kind::kCollision, idx};
@@ -654,9 +657,8 @@ void App::drawNodeProperties() {
 
         if (joint_node->joint.isArticulated()) {
             drawJointPoseSlider(joint_node, "Position##joint_q");
-            if (joint_node->joint.isMimic()) {
-                ImGui::TextDisabled("(driven by mimic '%s')",
-                                    joint_node->joint.mimic->joint.c_str());
+            if (const auto& mimic = joint_node->joint.mimic; mimic && !mimic->joint.empty()) {
+                ImGui::TextDisabled("(driven by mimic '%s')", mimic->joint.c_str());
             }
         }
 
@@ -757,12 +759,15 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
 }
 
 void App::menuName(std::optional<std::string>& name,
-                   std::function<std::optional<std::string>*()> resolver) {
+                   const std::function<std::optional<std::string>*()>& resolver) {
     if (name) {
+        // libstdc++ std::function copy via type-erased _M_manager triggers a CSA false positive.
+        // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
         auto str_resolver = [resolver]() -> std::string* {
             auto* opt = resolver ? resolver() : nullptr;
             return (opt && opt->has_value()) ? &(**opt) : nullptr;
         };
+        // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
         inputTextUndoableWithResolver("Name", *name, str_resolver);
         if (ImGui::Button("Delete name")) {
             auto old_name = name;
@@ -778,15 +783,18 @@ void App::menuName(std::optional<std::string>& name,
 }
 
 void App::menuOrigin(std::optional<urdf::Origin>& origin,
-                     std::function<std::optional<urdf::Origin>*()> resolver) {
+                     const std::function<std::optional<urdf::Origin>*()>& resolver) {
     auto origin_post = [this]() {
         if (robot_) robot_->forwardKinematics();
     };
     if (origin) {
+        // libstdc++ std::function copy via type-erased _M_manager triggers a CSA false positive.
+        // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
         auto origin_resolver = [resolver]() -> urdf::Origin* {
             auto* opt = resolver ? resolver() : nullptr;
             return (opt && opt->has_value()) ? &(**opt) : nullptr;
         };
+        // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
         originGui(*origin, origin_resolver);
         if (ImGui::Button("Delete origin")) {
             auto old_origin = origin;

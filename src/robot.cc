@@ -57,7 +57,7 @@ Origin::Origin(const char* xyz_s, const char* rpy_s) {
     }
 }
 
-Origin::Origin(const Vector3& xyz, const Vector3& rpy) : xyz(xyz), rpy(rpy) {}
+Origin::Origin(const Vector3& xyz_in, const Vector3& rpy_in) : xyz(xyz_in), rpy(rpy_in) {}
 
 Matrix Origin::toMatrix() const {
     Matrix rot_mat{MatrixRotateZYX(rpy)};
@@ -74,7 +74,7 @@ Box::Box(const char* _size) {
     }
 }
 
-Box::Box(const Vector3& size) : size(size) {}
+Box::Box(const Vector3& size_in) : size(size_in) {}
 
 Model Box::generateGeometry() {
     ::Mesh mesh = GenMeshCube(size.x, size.y, size.z);
@@ -114,10 +114,10 @@ Model Sphere::generateGeometry() {
     return LoadModelFromMesh(mesh);
 }
 
-Mesh::Mesh(const char* filename, const std::string& resolved_path, const Vector3& scale)
-    : filename(filename ? filename : ""),
-      resolved_path(resolved_path.empty() ? (filename ? filename : "") : resolved_path),
-      scale(scale) {}
+Mesh::Mesh(const char* filename_in, const std::string& resolved_path_in, const Vector3& scale_in)
+    : filename(filename_in ? filename_in : ""),
+      resolved_path(resolved_path_in.empty() ? (filename_in ? filename_in : "") : resolved_path_in),
+      scale(scale_in) {}
 
 Model Mesh::generateGeometry() {
     Model model = LoadModelFromFile(resolved_path);
@@ -125,12 +125,14 @@ Model Mesh::generateGeometry() {
     return model;
 }
 
-Inertia::Inertia(float ixx, float iyy, float izz, float ixy, float ixz, float iyz)
-    : ixx(ixx), iyy(iyy), izz(izz), ixy(ixy), ixz(ixz), iyz(iyz) {}
+Inertia::Inertia(float ixx_in, float iyy_in, float izz_in, float ixy_in, float ixz_in, float iyz_in)
+    : ixx(ixx_in), iyy(iyy_in), izz(izz_in), ixy(ixy_in), ixz(ixz_in), iyz(iyz_in) {}
 
-Inertial::Inertial(const char* xyz, const char* rpy, float mass, float ixx, float iyy, float izz,
-                   float ixy, float ixz, float iyz)
-    : origin(xyz, rpy), mass(mass), inertia(ixx, iyy, izz, ixy, ixz, iyz) {}
+Inertial::Inertial(const char* xyz_in, const char* rpy_in, float mass_in, float ixx_in,
+                   float iyy_in, float izz_in, float ixy_in, float ixz_in, float iyz_in)
+    : origin(xyz_in, rpy_in),
+      mass(mass_in),
+      inertia(ixx_in, iyy_in, izz_in, ixy_in, ixz_in, iyz_in) {}
 
 Axis::Axis() : xyz{1.0F, 0.0F, 0.0F} {}
 
@@ -149,7 +151,7 @@ Dynamics::Dynamics(float _damping, float _friction) : damping(_damping), frictio
 Limit::Limit(float _lower, float _upper, float _effort, float _velocity)
     : lower(_lower), upper(_upper), effort(_effort), velocity(_velocity) {}
 
-Link::Link(string name) : name(std::move(name)) {}
+Link::Link(string name_in) : name(std::move(name_in)) {}
 
 Joint::Joint(const char* _name, const char* _parent, const char* _child, const char* _type)
     : name(_name ? _name : ""), parent(_parent ? _parent : ""), child(_child ? _child : "") {
@@ -174,8 +176,8 @@ Joint::Joint(const char* _name, const char* _parent, const char* _child, const c
 
 LinkNode::LinkNode() : link("New link"), w_T_l(MatrixIdentity()) {}
 
-LinkNode::LinkNode(Link link, JointNodePtr parent_joint)
-    : link(std::move(link)), parent(parent_joint), w_T_l(MatrixIdentity()) {}
+LinkNode::LinkNode(Link link_in, const JointNodePtr& parent_joint)
+    : link(std::move(link_in)), parent(parent_joint), w_T_l(MatrixIdentity()) {}
 
 void LinkNode::addVisual() {
     link.visual.emplace_back();
@@ -201,22 +203,26 @@ void LinkNode::deleteCollision(int i) {
     collision_models.erase(collision_models.begin() + i);
 }
 
-JointNode::JointNode(Joint joint, LinkNodePtr parent, LinkNodePtr child)
-    : joint(std::move(joint)), parent(parent), child(std::move(child)) {}
+JointNode::JointNode(Joint joint_in, const LinkNodePtr& parent_in, LinkNodePtr child_in)
+    : joint(std::move(joint_in)), parent(parent_in), child(std::move(child_in)) {}
 
 Origin* OriginRef::resolve(const LinkNodePtr& link) const {
     if (!link) return nullptr;
     switch (kind) {
-        case Kind::kInertial:
-            return link->link.inertial ? &link->link.inertial->origin : nullptr;
-        case Kind::kVisual:
-            return (index < link->link.visual.size() && link->link.visual[index].origin)
-                       ? &*link->link.visual[index].origin
-                       : nullptr;
-        case Kind::kCollision:
-            return (index < link->link.collision.size() && link->link.collision[index].origin)
-                       ? &*link->link.collision[index].origin
-                       : nullptr;
+        case Kind::kInertial: {
+            auto& inertial = link->link.inertial;
+            return inertial ? &inertial->origin : nullptr;
+        }
+        case Kind::kVisual: {
+            if (index >= link->link.visual.size()) return nullptr;
+            auto& origin = link->link.visual[index].origin;
+            return origin ? &*origin : nullptr;
+        }
+        case Kind::kCollision: {
+            if (index >= link->link.collision.size()) return nullptr;
+            auto& origin = link->link.collision[index].origin;
+            return origin ? &*origin : nullptr;
+        }
         case Kind::kNone:
             return nullptr;
     }
@@ -426,9 +432,9 @@ void Robot::reloadTexture(const std::string& material_name) {
 
     auto mat_it = materials_.find(material_name);
     if (mat_it != materials_.end()) {
-        if (mat_it->second.texture_file && !mat_it->second.texture_file->empty()) {
-            mat_it->second.resolved_texture_file =
-                resolveFilePath(*mat_it->second.texture_file, urdf_dir_);
+        const auto& tex_file = mat_it->second.texture_file;
+        if (tex_file && !tex_file->empty()) {
+            mat_it->second.resolved_texture_file = resolveFilePath(*tex_file, urdf_dir_);
         } else {
             mat_it->second.resolved_texture_file = std::nullopt;
         }
@@ -486,8 +492,10 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
         const auto& mat_name = link->link.visual[i].material_name;
         if (mat_name) {
             auto it = materials_.find(*mat_name);
-            if (it != materials_.end() && it->second.rgba) {
-                color = *it->second.rgba;
+            if (it != materials_.end()) {
+                if (const auto& rgba = it->second.rgba) {
+                    color = *rgba;
+                }
             }
 
             auto tex_it = loaded_textures_.find(*mat_name);

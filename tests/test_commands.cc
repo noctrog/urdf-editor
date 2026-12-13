@@ -951,4 +951,7 @@ TEST_CASE("AddCollisionCommand with initial_collision clones geometry, runs FK, 
     cmd.execute();
     CHECK(root->link.collision.size() == 1);
     CHECK(root->collision_models.size() == 1);
+
+    // Release the CPU-only mock model so LeakSanitizer stays clean.
+    root->deleteCollision(0);
 }

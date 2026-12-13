@@ -307,8 +307,8 @@ void App::drawJointStatesPanel() {
                     ImGui::SameLine(0.0F, 0.0F);
                     ImGui::TextUnformatted(display_name);
 
-                    if (j->joint.isMimic()) {
-                        ImGui::TextDisabled("  mimic: %s", j->joint.mimic->joint.c_str());
+                    if (const auto& mimic = j->joint.mimic; mimic && !mimic->joint.empty()) {
+                        ImGui::TextDisabled("  mimic: %s", mimic->joint.c_str());
                     }
 
                     drawJointPoseSlider(j, "##q", true);

@@ -310,7 +310,7 @@ struct HitResult {
 // A link node in the editor tree, including children and generated models.
 struct LinkNode : TreeNode {
     LinkNode();
-    LinkNode(Link link, JointNodePtr parent_joint);
+    LinkNode(Link link, const JointNodePtr& parent_joint);
 
     // Appends a default visual and its matching render-model slot.
     void addVisual();
@@ -335,7 +335,7 @@ struct LinkNode : TreeNode {
 
 // A joint node linking a parent link to its child link in the editor tree.
 struct JointNode : TreeNode {
-    JointNode(Joint joint, LinkNodePtr parent, LinkNodePtr child);
+    JointNode(Joint joint, const LinkNodePtr& parent, LinkNodePtr child);
 
     Joint joint;
     LinkNodeWeakPtr parent;
@@ -604,7 +604,7 @@ ParseResult<RobotPtr> buildRobotFromString(const std::string& xml,
 std::string exportRobotToString(const Robot& robot);
 
 // Serializes a robot to a URDF file. Returns true if the file was written successfully.
-bool exportRobot(const Robot& robot, std::string out_filename);
+bool exportRobot(const Robot& robot, const std::string& out_filename);
 
 // Returns the document's <robot> root node, including namespace-tolerant matches.
 pugi::xml_node findRoot(const pugi::xml_document& doc);

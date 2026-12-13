@@ -415,7 +415,7 @@ static ParseResult<Link> parseLinkInternal(
     Link link(name_attr.as_string());
 
     auto inertial_res = parseInertial(xml_node.child("inertial"));
-    if (!inertial_res) {
+    if (!inertial_res.value) {
         return {std::nullopt, fmt::format("Link '{}': {}", link.name, inertial_res.error)};
     }
     link.inertial = *inertial_res.value;
@@ -429,14 +429,14 @@ static ParseResult<Link> parseLinkInternal(
 
         // --- Origin
         auto ori_res = parseOrigin(vis_node.child("origin"));
-        if (!ori_res) {
+        if (!ori_res.value) {
             return {std::nullopt, fmt::format("Link '{}': visual {}", link.name, ori_res.error)};
         }
         vis.origin = *ori_res.value;
 
         // --- Geometry
         auto geom_res = parseGeometry(vis_node.child("geometry"), urdf_dir);
-        if (!geom_res) {
+        if (!geom_res.value) {
             return {std::nullopt, fmt::format("Link '{}': visual {}", link.name, geom_res.error)};
         }
         vis.geometry = *geom_res.value;
@@ -481,14 +481,14 @@ static ParseResult<Link> parseLinkInternal(
 
         // --- Origin
         auto ori_res = parseOrigin(col_node.child("origin"));
-        if (!ori_res) {
+        if (!ori_res.value) {
             return {std::nullopt, fmt::format("Link '{}': collision {}", link.name, ori_res.error)};
         }
         col.origin = *ori_res.value;
 
         // --- Geometry
         auto geom_res = parseGeometry(col_node.child("geometry"), urdf_dir);
-        if (!geom_res) {
+        if (!geom_res.value) {
             return {std::nullopt,
                     fmt::format("Link '{}': collision {}", link.name, geom_res.error)};
         }
@@ -534,7 +534,7 @@ ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node) {
     Joint joint(joint_name, parent_attr.as_string(), child_attr.as_string(), type_attr.as_string());
 
     auto origin_res = parseOrigin(xml_node.child("origin"));
-    if (!origin_res) {
+    if (!origin_res.value) {
         return {std::nullopt, fmt::format("Joint '{}': {}", joint_name, origin_res.error)};
     }
     joint.origin = *origin_res.value;
@@ -689,7 +689,7 @@ ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_nod
     if (!xml_node) return {std::optional<Inertial>{std::nullopt}, ""};
 
     auto origin_res = parseOrigin(xml_node.child("origin"));
-    if (!origin_res) return {std::nullopt, origin_res.error};
+    if (!origin_res.value) return {std::nullopt, origin_res.error};
 
     pugi::xml_node mass_node = xml_node.child("mass");
     if (!mass_node || !mass_node.attribute("value")) {
@@ -847,7 +847,7 @@ ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& mat_nod
 
 Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
     auto res = parseLink(xml_node, urdf_dir);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToLink failed: %s", res.error.c_str());
         return Link{};
     }
@@ -856,7 +856,7 @@ Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) 
 
 Joint xmlNodeToJoint(const pugi::xml_node& xml_node) {
     auto res = parseJoint(xml_node);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToJoint failed: %s", res.error.c_str());
         return Joint("", "", "", "fixed");
     }
@@ -865,7 +865,7 @@ Joint xmlNodeToJoint(const pugi::xml_node& xml_node) {
 
 std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node) {
     auto res = parseOrigin(xml_node);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToOrigin failed: %s", res.error.c_str());
         return std::nullopt;
     }
@@ -874,7 +874,7 @@ std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node) {
 
 std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node) {
     auto res = parseInertial(xml_node);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToInertial failed: %s", res.error.c_str());
         return std::nullopt;
     }
@@ -883,7 +883,7 @@ std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node) {
 
 Geometry xmlNodeToGeometry(const pugi::xml_node& geom_node, const std::string& urdf_dir) {
     auto res = parseGeometry(geom_node, urdf_dir);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToGeometry failed: %s", res.error.c_str());
         return Geometry{};
     }
@@ -892,7 +892,7 @@ Geometry xmlNodeToGeometry(const pugi::xml_node& geom_node, const std::string& u
 
 std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& mat_node) {
     auto res = parseMaterial(mat_node);
-    if (!res) {
+    if (!res.value) {
         LOG_F(WARNING, "xmlNodeToMaterial failed: %s", res.error.c_str());
         return std::nullopt;
     }

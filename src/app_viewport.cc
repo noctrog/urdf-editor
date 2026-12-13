@@ -321,7 +321,8 @@ void App::focusSelected() {
         }
     } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
         if (auto parent_link = joint->parent.lock()) {
-            Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
+            const auto& joint_origin = joint->joint.origin;
+            Matrix p_t_j = joint_origin ? joint_origin->toMatrix() : MatrixIdentity();
             target = urdf::PosFromMatrix(MatrixMultiply(p_t_j, parent_link->w_T_l));
         }
     }
@@ -485,13 +486,15 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     auto parent_link = joint->parent.lock();
     if (!parent_link) return;
     const Matrix& w_t_p = parent_link->w_T_l;
-    Matrix p_t_j = joint->joint.origin ? joint->joint.origin->toMatrix() : MatrixIdentity();
+    const auto& joint_origin = joint->joint.origin;
+    Matrix p_t_j = joint_origin ? joint_origin->toMatrix() : MatrixIdentity();
     Matrix w_t_j = MatrixMultiply(p_t_j, w_t_p);
 
     Vector3 origin = urdf::PosFromMatrix(w_t_j);
 
     // Rotate local axis into world space (strip translation to get rotation only)
-    Vector3 local_axis = joint->joint.axis ? joint->joint.axis->xyz : kUrdfDefaultAxis;
+    const auto& joint_axis = joint->joint.axis;
+    Vector3 local_axis = joint_axis ? joint_axis->xyz : kUrdfDefaultAxis;
     Matrix w_rot_j = w_t_j;
     w_rot_j.m12 = 0.0F;
     w_rot_j.m13 = 0.0F;
@@ -513,10 +516,10 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
             DrawCylinderEx(line_end, tip_end, kAxisTipRadius, 0.0F, 8, YELLOW);
 
             // For revolute joints with finite limits, draw an angular limit arc and current q tick.
-            if (joint->joint.type == urdf::Joint::kRevolute && joint->joint.limit &&
-                joint->joint.limit->upper > joint->joint.limit->lower) {
-                const float lower = joint->joint.limit->lower;
-                const float upper = joint->joint.limit->upper;
+            if (const auto& lim = joint->joint.limit;
+                joint->joint.type == urdf::Joint::kRevolute && lim && lim->upper > lim->lower) {
+                const float lower = lim->lower;
+                const float upper = lim->upper;
                 const float span = std::min(upper - lower, 2.0F * PI);
                 const float arc_r = kAxisLength * 0.6F;
 
@@ -550,9 +553,9 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
             // Line segment along axis between lower/upper limits, with spheres at endpoints
             float lower = -kPrismaticDefaultRange;
             float upper = kPrismaticDefaultRange;
-            if (joint->joint.limit && joint->joint.limit->upper > joint->joint.limit->lower) {
-                lower = joint->joint.limit->lower;
-                upper = joint->joint.limit->upper;
+            if (const auto& lim = joint->joint.limit; lim && lim->upper > lim->lower) {
+                lower = lim->lower;
+                upper = lim->upper;
             }
 
             Vector3 start = Vector3Add(origin, Vector3Scale(world_axis, lower));
@@ -768,9 +771,8 @@ void App::drawScene(Rectangle viewport) {
                 gizmo_drag_active_ = true;
             }
         } else if (selected_joint) {
-            auto joint = selected_joint;
-            gizmo_drag_opt_resolver_ = [joint]() -> std::optional<urdf::Origin>* {
-                return &joint->joint.origin;
+            gizmo_drag_opt_resolver_ = [selected_joint]() -> std::optional<urdf::Origin>* {
+                return &selected_joint->joint.origin;
             };
             gizmo_drag_resolver_ = nullptr;
             snapshot_gizmo_opt_origin_ = gizmo_target.had_origin

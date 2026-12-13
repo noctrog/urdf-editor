@@ -533,7 +533,7 @@ void App::loadFile(const std::string& path) {
     }
 
     auto res = urdf::buildRobot(path.c_str());
-    if (!res) {
+    if (!res.value) {
         queueLoadError(res.error);
         return;
     }
@@ -550,7 +550,7 @@ void App::loadXacroFile(const std::string& path,
 
     const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
     auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
-    if (!res) {
+    if (!res.value) {
         queueLoadError(res.error);
         return;
     }

@@ -205,7 +205,7 @@ void LoadRobotCommand::execute() {
         if (on_robot_changed_) on_robot_changed_();
     } else {
         auto res = urdf::buildRobot(filename_.c_str());
-        if (!res) {
+        if (!res.value) {
             error_ = res.error;
             LOG_F(ERROR, "Failed to load URDF '%s': %s", filename_.c_str(), error_.c_str());
             if (on_error_) on_error_(error_);

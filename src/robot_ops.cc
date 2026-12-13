@@ -241,10 +241,10 @@ JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& atta
 
     // Remap any <mimic> references that pointed to another joint inside the cloned subtree.
     for (const auto& jn : created_joints) {
-        if (jn->joint.mimic) {
-            auto it = joint_name_map.find(jn->joint.mimic->joint);
+        if (auto& mimic = jn->joint.mimic) {
+            auto it = joint_name_map.find(mimic->joint);
             if (it != joint_name_map.end()) {
-                jn->joint.mimic->joint = it->second;
+                mimic->joint = it->second;
             }
         }
     }

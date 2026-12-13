@@ -181,17 +181,17 @@ jobs:
           gcovr -r . build-cov \
             --filter '^src/(command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
             --filter '^include/(command|editor_utils|robot|xacro)\.h$' \
-            --branches \
             --txt-metric line \
             --print-summary \
+            --txt build-cov/coverage.txt \
             --json-summary build-cov/coverage-summary.json
+          cat build-cov/coverage.txt
           {
             echo "## urdf_core Test Coverage"
             echo ""
-            gcovr -r . build-cov \
-              --filter '^src/(command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
-              --filter '^include/(command|editor_utils|robot|xacro)\.h$' \
-              --markdown-summary-pretty
+            echo '```text'
+            cat build-cov/coverage.txt
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Update coverage badge on badges branch
