@@ -341,9 +341,16 @@ void App::drawMenu() {
             ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to load URDF file:");
         }
         ImGui::Spacing();
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0F);
-        ImGui::TextWrapped("%s", load_error_message_.c_str());
-        ImGui::PopTextWrapPos();
+        const float wrap_w = ImGui::GetFontSize() * 38.0F;
+        const ImVec2 text_sz =
+            ImGui::CalcTextSize(load_error_message_.c_str(), nullptr, false, wrap_w);
+        const float box_h = std::min(300.0F, std::max(40.0F, text_sz.y + 12.0F));
+        if (ImGui::BeginChild("##LoadErrorMsg", ImVec2(wrap_w + 20.0F, box_h), false)) {
+            ImGui::PushTextWrapPos(wrap_w);
+            ImGui::TextUnformatted(load_error_message_.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::EndChild();
         ImGui::Separator();
         if (load_error_missing_xacro_) {
             const std::string install_cmd = urdf::xacroInstallCommand();
@@ -357,7 +364,7 @@ void App::drawMenu() {
             }
             ImGui::SameLine();
         }
-        if (ImGui::Button("OK")) {
+        if (ImGui::Button("OK") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -507,12 +514,37 @@ void App::newRobot() {
     loaded_xacro_source_.clear();
 }
 
+void App::queueLoadError(std::string message, bool missing_xacro) {
+    load_error_missing_xacro_ = missing_xacro;
+    xacro_cmd_copied_until_ = 0.0;
+    load_error_message_ = std::move(message);
+    pending_load_error_ = true;
+}
+
+void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_path,
+                              const std::string& xacro_source) {
+    clearSelection();
+    command_buffer_.reset();
+    robot_ = std::move(new_robot);
+    robot_->buildGeometry();
+    robot_->forwardKinematics();
+    robot_->setShader(shader_);
+    current_file_path_ = file_path;
+    loaded_xacro_source_ = xacro_source;
+    recordRecentFile(!file_path.empty() ? file_path : xacro_source);
+}
+
 void App::loadFile(const std::string& path) {
     if (editor::isXacroPath(path)) {
-        std::vector<urdf::XacroArg> args = urdf::parseXacroArgs(path);
+        const std::vector<urdf::XacroArg> args = urdf::parseXacroArgs(path);
         if (!args.empty()) {
             pending_xacro_path_ = path;
-            pending_xacro_args_list_ = std::move(args);
+            pending_xacro_args_list_.clear();
+            pending_xacro_args_list_.reserve(args.size());
+            for (const auto& arg : args) {
+                pending_xacro_args_list_.push_back(
+                    {arg.name, arg.default_value, arg.default_value, arg.has_default});
+            }
             pending_xacro_args_ = true;
             return;
         }
@@ -522,51 +554,29 @@ void App::loadFile(const std::string& path) {
 
     auto res = urdf::buildRobot(path.c_str());
     if (!res) {
-        load_error_missing_xacro_ = false;
-        load_error_message_ = res.error;
-        pending_load_error_ = true;
+        queueLoadError(res.error);
         return;
     }
-    clearSelection();
-    command_buffer_.reset();
-    robot_ = *res.value;
-    robot_->buildGeometry();
-    robot_->forwardKinematics();
-    robot_->setShader(shader_);
-    current_file_path_ = path;
-    loaded_xacro_source_.clear();
-    recordRecentFile(path);
+    activateLoadedRobot(*res.value, path, "");
 }
 
 void App::loadXacroFile(const std::string& path,
                         const std::vector<std::pair<std::string, std::string>>& args) {
     const urdf::XacroResult xacro_res = urdf::expandXacroFile(path, args);
     if (!xacro_res.ok) {
-        load_error_missing_xacro_ = xacro_res.executable_not_found;
-        load_error_message_ = xacro_res.error;
-        pending_load_error_ = true;
+        queueLoadError(xacro_res.error, xacro_res.executable_not_found);
         return;
     }
 
     const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
     auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
     if (!res) {
-        load_error_missing_xacro_ = false;
-        load_error_message_ = res.error;
-        pending_load_error_ = true;
+        queueLoadError(res.error);
         return;
     }
 
-    clearSelection();
-    command_buffer_.reset();
-    robot_ = *res.value;
-    robot_->buildGeometry();
-    robot_->forwardKinematics();
-    robot_->setShader(shader_);
     // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting .xacro.
-    current_file_path_.clear();
-    loaded_xacro_source_ = path;
-    recordRecentFile(path);
+    activateLoadedRobot(*res.value, "", path);
 }
 
 void App::openFile() {
@@ -1259,27 +1269,41 @@ void App::drawXacroArgsModal() {
             "Override <xacro:arg> values if needed. Saving later writes a new .urdf file.");
         ImGui::Separator();
 
+        const float row_h = ImGui::GetFrameHeightWithSpacing();
         const float list_h =
-            std::min(240.0F, static_cast<float>(pending_xacro_args_list_.size()) * 28.0F + 10.0F);
-        if (ImGui::BeginChild("##XacroArgsList", ImVec2(420.0F, list_h), false)) {
+            std::min(260.0F, static_cast<float>(pending_xacro_args_list_.size()) * row_h + 12.0F);
+        if (ImGui::BeginTable("##XacroArgsTable", 2,
+                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                              ImVec2(460.0F, list_h))) {
+            ImGui::TableSetupColumn("Arg", ImGuiTableColumnFlags_WidthStretch, 0.45F);
+            ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55F);
             for (size_t i = 0; i < pending_xacro_args_list_.size(); ++i) {
                 ImGui::PushID(static_cast<int>(i));
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted(pending_xacro_args_list_[i].name.c_str());
-                ImGui::SameLine(180.0F);
+                ImGui::TableNextColumn();
                 ImGui::SetNextItemWidth(-1.0F);
-                ImGui::InputText("##val", &pending_xacro_args_list_[i].default_value);
+                const char* hint = pending_xacro_args_list_[i].has_default ? nullptr : "(unset)";
+                ImGui::InputTextWithHint("##val", hint ? hint : "",
+                                         &pending_xacro_args_list_[i].current_value);
                 ImGui::PopID();
             }
+            ImGui::EndTable();
         }
-        ImGui::EndChild();
 
         ImGui::Separator();
         if (ImGui::Button("Expand & Open")) {
+            // Only forward arguments the user explicitly modified (or filled in when unset) so
+            // expression defaults like "$(find pkg)/..." or "${2*pi}" still evaluate in xacro.
             std::vector<std::pair<std::string, std::string>> overrides;
-            overrides.reserve(pending_xacro_args_list_.size());
             for (const auto& arg : pending_xacro_args_list_) {
-                overrides.emplace_back(arg.name, arg.default_value);
+                const bool changed = arg.has_default ? (arg.current_value != arg.original_default)
+                                                     : !arg.current_value.empty();
+                if (changed) {
+                    overrides.emplace_back(arg.name, arg.current_value);
+                }
             }
             const std::string path = std::move(pending_xacro_path_);
             pending_xacro_path_.clear();
@@ -1288,7 +1312,7 @@ void App::drawXacroArgsModal() {
             loadXacroFile(path, overrides);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             pending_xacro_path_.clear();
             pending_xacro_args_list_.clear();
             ImGui::CloseCurrentPopup();

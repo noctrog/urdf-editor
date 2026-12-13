@@ -228,14 +228,21 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
     // origin CAD meshes.
     double ref[3] = {0.0, 0.0, 0.0};
     bool has_ref = false;
-    forEachScaledVertex(meshes, scale, [&](const Vector3& p) {
-        if (!has_ref) {
-            ref[0] = p.x;
-            ref[1] = p.y;
-            ref[2] = p.z;
-            has_ref = true;
+    for (const ::Mesh& m : meshes) {
+        if (!m.vertices || m.vertexCount <= 0) continue;
+        for (int i = 0; i < m.vertexCount; ++i) {
+            const Vector3 p = {m.vertices[i * 3] * scale.x, m.vertices[i * 3 + 1] * scale.y,
+                               m.vertices[i * 3 + 2] * scale.z};
+            if (isFiniteVec3(p)) {
+                ref[0] = p.x;
+                ref[1] = p.y;
+                ref[2] = p.z;
+                has_ref = true;
+                break;
+            }
         }
-    });
+        if (has_ref) break;
+    }
     if (!has_ref) return result;
 
     double total_vol = 0.0;

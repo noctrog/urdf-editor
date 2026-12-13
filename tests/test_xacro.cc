@@ -60,10 +60,13 @@ TEST_CASE("urdf::parseXacroArgs extracts unique xacro:arg declarations in order"
     REQUIRE(args.size() == 3);
     CHECK(args[0].name == "prefix");
     CHECK(args[0].default_value == "left_");
+    CHECK(args[0].has_default);
     CHECK(args[1].name == "use_sim");
     CHECK(args[1].default_value == "true");
+    CHECK(args[1].has_default);
     CHECK(args[2].name == "empty_default");
     CHECK(args[2].default_value.empty());
+    CHECK_FALSE(args[2].has_default);
 
     // Missing file safely returns empty.
     CHECK(urdf::parseXacroArgs((tmp.dir / "missing.xacro").string()).empty());
@@ -100,19 +103,22 @@ TEST_CASE("urdf::expandXacroFile expands via executable, passes args safely, and
         out << "<robot name='stub'/>\n";
     }
 
-    // Mock xacro executable that echoes a valid URDF using the passed argument values.
+    // Mock xacro executable that verifies spaced path + verbatim arg passing and ignores flag-like
+    // invalid arg names.
     const auto mock_ok = tmp.dir / "mock_xacro.sh";
     {
         std::ofstream out(mock_ok);
         out << "#!/bin/sh\n"
             << "if [ ! -f \"$1\" ]; then echo \"missing input\" >&2; exit 2; fi\n"
-            << "echo '<robot name=\"expanded_bot\"><link name=\"base_link\"/></robot>'\n"
-            << "echo \"arg2=$2\" >&2\n";
+            << "if [ \"$#\" -ne 2 ]; then echo \"unexpected arg count: $#\" >&2; exit 3; fi\n"
+            << "if [ \"$2\" != \"prefix:=a b\" ]; then echo \"bad arg: $2\" >&2; exit 4; fi\n"
+            << "echo '<robot name=\"expanded_bot\"><link name=\"base_link\"/></robot>'\n";
     }
     REQUIRE(chmod(mock_ok.c_str(), 0755) == 0);
 
-    const auto res =
-        urdf::expandXacroFile(xacro_file.string(), {{"prefix", "a b"}}, mock_ok.string());
+    const auto res = urdf::expandXacroFile(xacro_file.string(),
+                                           {{"prefix", "a b"}, {"-o", "evil"}, {"bad:=name", "1"}},
+                                           mock_ok.string());
     REQUIRE(res.ok);
     CHECK_FALSE(res.executable_not_found);
     auto parsed = urdf::buildRobotFromString(res.xml, tmp.dir.string());

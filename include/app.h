@@ -121,6 +121,11 @@ class App {
     // Expands and loads a .xacro file using the supplied (name, value) overrides.
     void loadXacroFile(const std::string& path,
                        const std::vector<std::pair<std::string, std::string>>& args = {});
+    // Activates a newly parsed robot, builds GPU geometry/FK, updates paths, and records history.
+    void activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_path,
+                             const std::string& xacro_source);
+    // Queues the Load Error modal with the given message and optional missing-xacro hint state.
+    void queueLoadError(std::string message, bool missing_xacro = false);
     // Opens a URDF file after confirming that unsaved work can be discarded.
     void openFile();
     // Saves to the current file path, or delegates to Save As if none is set.
@@ -239,9 +244,15 @@ class App {
     std::string load_error_message_;
 
     // Tracks pending .xacro argument overrides before invoking the xacro CLI.
+    struct PendingXacroArgRow {
+        std::string name;
+        std::string original_default;
+        std::string current_value;
+        bool has_default = false;
+    };
     bool pending_xacro_args_ = false;
     std::string pending_xacro_path_;
-    std::vector<urdf::XacroArg> pending_xacro_args_list_;
+    std::vector<PendingXacroArgRow> pending_xacro_args_list_;
 
     // Tracks a URDF save failure to display in the Save Error modal.
     bool pending_save_error_ = false;

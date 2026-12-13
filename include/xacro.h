@@ -10,6 +10,7 @@ namespace urdf {
 struct XacroArg {
     std::string name;
     std::string default_value;
+    bool has_default = false;
 };
 
 // Result of invoking the external xacro CLI on a .xacro file.

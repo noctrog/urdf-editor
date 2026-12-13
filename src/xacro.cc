@@ -11,6 +11,7 @@
 #include <pugixml.hpp>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,8 +20,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-
-#include <thread>
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -60,7 +59,8 @@ void collectXacroArgs(const pugi::xml_node& node, std::set<std::string>& seen,
         if (std::strcmp(child.name(), "xacro:arg") == 0) {
             const std::string name = child.attribute("name").as_string();
             if (!name.empty() && seen.insert(name).second) {
-                out.push_back(XacroArg{name, child.attribute("default").as_string()});
+                const pugi::xml_attribute def_attr = child.attribute("default");
+                out.push_back(XacroArg{name, def_attr.as_string(), !def_attr.empty()});
             }
         }
         collectXacroArgs(child, seen, out);
@@ -78,6 +78,28 @@ std::wstring utf8ToWide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
     return out;
 }
+
+std::filesystem::path toFsPath(const std::string& utf8_path) {
+    return std::filesystem::path(utf8ToWide(utf8_path));
+}
+
+struct ScopedHandle {
+    HANDLE h = nullptr;
+
+    ScopedHandle() = default;
+    explicit ScopedHandle(HANDLE handle) : h(handle) {}
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+    ~ScopedHandle() { reset(); }
+
+    void reset(HANDLE next = nullptr) {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+        h = next;
+    }
+    bool valid() const { return h != nullptr && h != INVALID_HANDLE_VALUE; }
+};
 
 // Quotes a single command-line argument according to Win32 CommandLineToArgvW rules.
 std::wstring quoteWinArg(const std::wstring& arg) {
@@ -129,21 +151,30 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
-    HANDLE stdout_r = nullptr;
-    HANDLE stdout_w = nullptr;
-    HANDLE stderr_r = nullptr;
-    HANDLE stderr_w = nullptr;
-    if (!CreatePipe(&stdout_r, &stdout_w, &sa, 0) || !CreatePipe(&stderr_r, &stderr_w, &sa, 0)) {
-        if (stdout_r) CloseHandle(stdout_r);
-        if (stdout_w) CloseHandle(stdout_w);
-        if (stderr_r) CloseHandle(stderr_r);
-        if (stderr_w) CloseHandle(stderr_w);
+    ScopedHandle stdout_r;
+    ScopedHandle stdout_w;
+    ScopedHandle stderr_r;
+    ScopedHandle stderr_w;
+    if (!CreatePipe(&stdout_r.h, &stdout_w.h, &sa, 0) ||
+        !CreatePipe(&stderr_r.h, &stderr_w.h, &sa, 0)) {
         res.spawn_error = true;
         res.spawn_error_msg = "Failed to create subprocess pipes.";
         return res;
     }
-    SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(stdout_r.h, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(stderr_r.h, HANDLE_FLAG_INHERIT, 0);
+
+    ScopedHandle nul_in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                    OPEN_EXISTING, 0, nullptr));
+
+    // Kill the entire process tree when the Job Object closes so grandchildren cannot keep pipe
+    // write ends open after a timeout.
+    ScopedHandle job(CreateJobObjectW(nullptr, nullptr));
+    if (job.valid()) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
 
     std::wstring cmdline;
     for (size_t i = 0; i < argv.size(); ++i) {
@@ -154,21 +185,22 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = stdout_w;
-    si.hStdError = stderr_w;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = stdout_w.h;
+    si.hStdError = stderr_w.h;
+    si.hStdInput = nul_in.valid() ? nul_in.h : nullptr;
 
     PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(stdout_w);
-    CloseHandle(stderr_w);
+    const BOOL created =
+        CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    stdout_w.reset();
+    stderr_w.reset();
+    nul_in.reset();
 
     if (!created) {
         const DWORD err = GetLastError();
-        CloseHandle(stdout_r);
-        CloseHandle(stderr_r);
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+            err == ERROR_CANT_ACCESS_FILE) {
             res.not_found = true;
         } else {
             res.spawn_error = true;
@@ -178,37 +210,73 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
         return res;
     }
 
-    std::thread out_thread(readWinPipe, stdout_r, std::ref(res.stdout_data));
-    std::thread err_thread(readWinPipe, stderr_r, std::ref(res.stderr_data));
+    ScopedHandle proc_h(pi.hProcess);
+    ScopedHandle thread_h(pi.hThread);
+    if (job.valid()) {
+        AssignProcessToJobObject(job.h, proc_h.h);
+    }
+    ResumeThread(thread_h.h);
 
-    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(kXacroTimeoutMs));
-    if (wait_rc == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 2000);
-        res.timed_out = true;
-    } else {
+    std::thread out_thread(readWinPipe, stdout_r.h, std::ref(res.stdout_data));
+    std::thread err_thread(readWinPipe, stderr_r.h, std::ref(res.stderr_data));
+
+    const DWORD wait_rc = WaitForSingleObject(proc_h.h, static_cast<DWORD>(kXacroTimeoutMs));
+    if (wait_rc == WAIT_OBJECT_0) {
         DWORD code = 1;
-        if (GetExitCodeProcess(pi.hProcess, &code)) {
+        if (GetExitCodeProcess(proc_h.h, &code)) {
             res.exit_code = static_cast<int>(code);
+        }
+    } else {
+        // Terminate entire tree via Job Object (falling back to TerminateProcess) so pipe readers
+        // always observe EOF and join cleanly.
+        if (job.valid()) {
+            job.reset();
+        } else {
+            TerminateProcess(proc_h.h, 1);
+        }
+        WaitForSingleObject(proc_h.h, 2000);
+        if (wait_rc == WAIT_TIMEOUT) {
+            res.timed_out = true;
+        } else {
+            res.spawn_error = true;
+            res.spawn_error_msg = fmt::format("Failed waiting for '{}' (Win32 wait status {}).",
+                                              argv[0], static_cast<unsigned long>(wait_rc));
         }
     }
 
     out_thread.join();
     err_thread.join();
-    CloseHandle(stdout_r);
-    CloseHandle(stderr_r);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
     return res;
 }
 
 #else
 
-void closeFd(int& fd) {
-    if (fd >= 0) {
-        close(fd);
-        fd = -1;
+std::filesystem::path toFsPath(const std::string& utf8_path) {
+    return std::filesystem::path(utf8_path);
+}
+
+struct ScopedFd {
+    int fd = -1;
+
+    ScopedFd() = default;
+    explicit ScopedFd(int f) : fd(f) {}
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ~ScopedFd() { reset(); }
+
+    void reset(int next = -1) {
+        if (fd >= 0) close(fd);
+        fd = next;
     }
+};
+
+// Creates a pipe and binds both ends to ScopedFd instances.
+bool makePipe(ScopedFd& read_end, ScopedFd& write_end) {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return false;
+    read_end.reset(fds[0]);
+    write_end.reset(fds[1]);
+    return true;
 }
 
 ProcessResult runProcess(const std::vector<std::string>& argv) {
@@ -219,21 +287,31 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
         return res;
     }
 
-    int stdout_pipe[2] = {-1, -1};
-    int stderr_pipe[2] = {-1, -1};
-    int exec_err_pipe[2] = {-1, -1};
-    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 || pipe(exec_err_pipe) != 0) {
-        closeFd(stdout_pipe[0]);
-        closeFd(stdout_pipe[1]);
-        closeFd(stderr_pipe[0]);
-        closeFd(stderr_pipe[1]);
-        closeFd(exec_err_pipe[0]);
-        closeFd(exec_err_pipe[1]);
+    ScopedFd stdout_r;
+    ScopedFd stdout_w;
+    ScopedFd stderr_r;
+    ScopedFd stderr_w;
+    ScopedFd exec_err_r;
+    ScopedFd exec_err_w;
+    if (!makePipe(stdout_r, stdout_w) || !makePipe(stderr_r, stderr_w) ||
+        !makePipe(exec_err_r, exec_err_w)) {
         res.spawn_error = true;
         res.spawn_error_msg = fmt::format("Failed to create pipes: {}", std::strerror(errno));
         return res;
     }
-    fcntl(exec_err_pipe[1], F_SETFD, FD_CLOEXEC);
+    // Keep exec_err_w >= 3 so dup2(1/2) in the child can never clobber it even if the parent
+    // started with stdout/stderr closed (e.g. macOS Finder / desktop launchers).
+    if (exec_err_w.fd < 3) {
+        const int moved = fcntl(exec_err_w.fd, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0) {
+            res.spawn_error = true;
+            res.spawn_error_msg = fmt::format("Failed to dup error pipe: {}", std::strerror(errno));
+            return res;
+        }
+        exec_err_w.reset(moved);
+    } else {
+        fcntl(exec_err_w.fd, F_SETFD, FD_CLOEXEC);
+    }
 
     std::vector<char*> c_argv;
     c_argv.reserve(argv.size() + 1);
@@ -244,47 +322,64 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
 
     const pid_t pid = fork();
     if (pid < 0) {
-        const int err = errno;
-        closeFd(stdout_pipe[0]);
-        closeFd(stdout_pipe[1]);
-        closeFd(stderr_pipe[0]);
-        closeFd(stderr_pipe[1]);
-        closeFd(exec_err_pipe[0]);
-        closeFd(exec_err_pipe[1]);
         res.spawn_error = true;
-        res.spawn_error_msg = fmt::format("Failed to fork process: {}", std::strerror(err));
+        res.spawn_error_msg = fmt::format("Failed to fork process: {}", std::strerror(errno));
         return res;
     }
 
     if (pid == 0) {
-        close(stdout_pipe[0]);
-        close(stderr_pipe[0]);
-        close(exec_err_pipe[0]);
-        dup2(stdout_pipe[1], STDOUT_FILENO);
-        dup2(stderr_pipe[1], STDERR_FILENO);
-        close(stdout_pipe[1]);
-        close(stderr_pipe[1]);
+        setpgid(0, 0);
+        stdout_r.reset();
+        stderr_r.reset();
+        exec_err_r.reset();
+
+        const int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            if (devnull != STDIN_FILENO) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
+
+        // Handle rare case where stdout_w == STDERR_FILENO before dup2.
+        int out_fd = stdout_w.fd;
+        int err_fd = stderr_w.fd;
+        if (err_fd == STDOUT_FILENO) {
+            const int tmp = dup(err_fd);
+            if (tmp >= 0) {
+                close(err_fd);
+                err_fd = tmp;
+            }
+        }
+        if (out_fd != STDOUT_FILENO) {
+            dup2(out_fd, STDOUT_FILENO);
+            close(out_fd);
+        }
+        if (err_fd != STDERR_FILENO) {
+            dup2(err_fd, STDERR_FILENO);
+            close(err_fd);
+        }
 
         execvp(c_argv[0], c_argv.data());
         const int exec_errno = errno;
-        const ssize_t ignored = write(exec_err_pipe[1], &exec_errno, sizeof(exec_errno));
+        const ssize_t ignored = write(exec_err_w.fd, &exec_errno, sizeof(exec_errno));
         (void)ignored;
         _exit(127);
     }
 
-    closeFd(stdout_pipe[1]);
-    closeFd(stderr_pipe[1]);
-    closeFd(exec_err_pipe[1]);
+    stdout_w.reset();
+    stderr_w.reset();
+    exec_err_w.reset();
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(kXacroTimeoutMs);
     std::array<char, 4096> buf{};
 
-    while (stdout_pipe[0] >= 0 || stderr_pipe[0] >= 0) {
+    while (stdout_r.fd >= 0 || stderr_r.fd >= 0) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             res.timed_out = true;
-            kill(pid, SIGKILL);
+            kill(-pid, SIGKILL);
             break;
         }
         const int remaining_ms = static_cast<int>(
@@ -294,13 +389,13 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
         nfds_t nfds = 0;
         int out_idx = -1;
         int err_idx = -1;
-        if (stdout_pipe[0] >= 0) {
+        if (stdout_r.fd >= 0) {
             out_idx = static_cast<int>(nfds);
-            fds[nfds++] = {stdout_pipe[0], POLLIN, 0};
+            fds[nfds++] = {stdout_r.fd, POLLIN, 0};
         }
-        if (stderr_pipe[0] >= 0) {
+        if (stderr_r.fd >= 0) {
             err_idx = static_cast<int>(nfds);
-            fds[nfds++] = {stderr_pipe[0], POLLIN, 0};
+            fds[nfds++] = {stderr_r.fd, POLLIN, 0};
         }
 
         const int ready = poll(fds.data(), nfds, std::max(1, remaining_ms));
@@ -310,15 +405,15 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
         }
         if (ready == 0) {
             res.timed_out = true;
-            kill(pid, SIGKILL);
+            kill(-pid, SIGKILL);
             break;
         }
 
-        auto drain = [&](int idx, int& fd, std::string& dst) {
+        auto drain = [&](int idx, ScopedFd& sfd, std::string& dst) {
             if (idx < 0) return;
             const short revents = fds[static_cast<size_t>(idx)].revents;
-            if ((revents & (POLLIN | POLLHUP | POLLERR)) == 0) return;
-            const ssize_t n = read(fd, buf.data(), buf.size());
+            if ((revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) return;
+            const ssize_t n = read(sfd.fd, buf.data(), buf.size());
             if (n > 0) {
                 if (dst.size() < kMaxOutputBytes) {
                     const size_t take =
@@ -326,26 +421,53 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
                     dst.append(buf.data(), take);
                 }
             } else if (n == 0 || (n < 0 && errno != EINTR)) {
-                closeFd(fd);
+                sfd.reset();
             }
         };
 
-        drain(out_idx, stdout_pipe[0], res.stdout_data);
-        drain(err_idx, stderr_pipe[0], res.stderr_data);
+        drain(out_idx, stdout_r, res.stdout_data);
+        drain(err_idx, stderr_r, res.stderr_data);
     }
 
-    closeFd(stdout_pipe[0]);
-    closeFd(stderr_pipe[0]);
+    stdout_r.reset();
+    stderr_r.reset();
 
+    // Read exec_err_pipe completely (handling EINTR and short reads).
     int exec_errno = 0;
-    const ssize_t err_bytes = read(exec_err_pipe[0], &exec_errno, sizeof(exec_errno));
-    closeFd(exec_err_pipe[0]);
+    size_t err_read = 0;
+    while (err_read < sizeof(exec_errno)) {
+        const ssize_t n = read(exec_err_r.fd, reinterpret_cast<char*>(&exec_errno) + err_read,
+                               sizeof(exec_errno) - err_read);
+        if (n > 0) {
+            err_read += static_cast<size_t>(n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    exec_err_r.reset();
 
+    // Wait with deadline even if the child closed stdout/stderr before hanging.
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    for (;;) {
+        const pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            res.timed_out = true;
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
-    if (err_bytes == static_cast<ssize_t>(sizeof(exec_errno)) && exec_errno != 0) {
+    if (err_read == sizeof(exec_errno) && exec_errno != 0) {
         if (exec_errno == ENOENT) {
             res.not_found = true;
         } else {
@@ -366,16 +488,33 @@ ProcessResult runProcess(const std::vector<std::string>& argv) {
 
 #endif
 
-bool isMissingPythonModule(const ProcessResult& proc) {
-    return proc.stderr_data.find("No module named") != std::string::npos;
+bool isMissingXacroFallback(const ProcessResult& proc) {
+    if (proc.not_found) return true;
+    if (proc.exit_code == 0) return false;
+    if (proc.stderr_data.find("No module named 'xacro'") != std::string::npos ||
+        proc.stderr_data.find("No module named xacro") != std::string::npos) {
+        return true;
+    }
+#ifdef _WIN32
+    // Windows 10/11 Microsoft Store python.exe App Execution Alias exits 9009 with a stub message.
+    if (proc.exit_code == 9009 &&
+        proc.stderr_data.find("Python was not found") != std::string::npos) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 }  // namespace
 
 std::vector<XacroArg> parseXacroArgs(const std::string& xacro_path) {
     std::vector<XacroArg> args;
+    std::error_code ec;
+    const std::filesystem::path fs_path = toFsPath(xacro_path);
+    if (xacro_path.empty() || !std::filesystem::is_regular_file(fs_path, ec)) return args;
+
     pugi::xml_document doc;
-    if (!doc.load_file(xacro_path.c_str())) return args;
+    if (!doc.load_file(fs_path.c_str())) return args;
     std::set<std::string> seen;
     collectXacroArgs(doc, seen, args);
     return args;
@@ -418,7 +557,7 @@ XacroResult expandXacroFile(const std::string& xacro_path,
                             const std::string& executable) {
     XacroResult out;
     std::error_code ec;
-    if (xacro_path.empty() || !std::filesystem::is_regular_file(xacro_path, ec)) {
+    if (xacro_path.empty() || !std::filesystem::is_regular_file(toFsPath(xacro_path), ec)) {
         out.error = fmt::format("Xacro file not found: '{}'", xacro_path);
         return out;
     }
@@ -426,7 +565,8 @@ XacroResult expandXacroFile(const std::string& xacro_path,
     auto makeArgv = [&](std::vector<std::string> prefix) {
         prefix.push_back(xacro_path);
         for (const auto& [k, v] : args) {
-            if (!k.empty()) {
+            // Skip invalid arg names (e.g. leading '-' could be parsed as a CLI flag by xacro).
+            if (!k.empty() && k[0] != '-' && k.find(":=") == std::string::npos) {
                 prefix.push_back(fmt::format("{}:={}", k, v));
             }
         }
@@ -450,7 +590,7 @@ XacroResult expandXacroFile(const std::string& xacro_path,
 #endif
         for (const auto& fb : fallbacks) {
             ProcessResult fb_proc = runProcess(makeArgv(fb));
-            if (fb_proc.not_found || isMissingPythonModule(fb_proc)) {
+            if (isMissingXacroFallback(fb_proc)) {
                 continue;
             }
             proc = std::move(fb_proc);

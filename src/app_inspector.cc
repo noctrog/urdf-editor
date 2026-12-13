@@ -385,13 +385,14 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
 
         const bool has_collision = !link_node->link.collision.empty();
         const bool has_visual = !link_node->link.visual.empty();
-        const bool mass_ok = inertial->mass > 0.0F;
+        const bool mass_ok = std::isfinite(inertial->mass) && inertial->mass > 0.0F;
 
-        auto applyComputedInertial = [&](const urdf::GeometryTypePtr& geom,
+        auto applyComputedInertial = [&](const urdf::Inertial& cur_inertial,
+                                         const urdf::GeometryTypePtr& geom,
                                          const std::optional<urdf::Origin>& geom_origin,
                                          const Model* loaded_model, const char* source_label) {
             const urdf::ComputedInertial computed =
-                urdf::computeGeometryInertial(inertial->mass, geom, geom_origin, loaded_model);
+                urdf::computeGeometryInertial(cur_inertial.mass, geom, geom_origin, loaded_model);
             if (!computed.valid) {
                 inertial_error_ = fmt::format(
                     "Could not compute inertia from {} (open/empty mesh or invalid geometry).",
@@ -399,7 +400,7 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
                 return;
             }
             inertial_error_.clear();
-            urdf::Inertial updated = *inertial;
+            urdf::Inertial updated = cur_inertial;
             updated.origin = urdf::Origin(computed.center_of_mass, Vector3Zero());
             updated.inertia = computed.inertia;
             auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
@@ -407,14 +408,14 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
             };
             command_buffer_.add(
                 std::make_shared<UpdatePropertyCommand<std::optional<urdf::Inertial>>>(
-                    resolver, *inertial, updated));
+                    resolver, cur_inertial, updated));
         };
 
         if (!has_collision || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from collision")) {
             const Model* mod =
                 !link_node->collision_models.empty() ? &link_node->collision_models[0] : nullptr;
-            applyComputedInertial(link_node->link.collision[0].geometry.type,
+            applyComputedInertial(*inertial, link_node->link.collision[0].geometry.type,
                                   link_node->link.collision[0].origin, mod, "collision");
         }
         if (!has_collision || !mass_ok) ImGui::EndDisabled();
@@ -424,7 +425,7 @@ void App::menuPropertiesInertial(urdf::LinkNodePtr link_node) {
         if (ImGui::Button("Compute from visual")) {
             const Model* mod =
                 !link_node->visual_models.empty() ? &link_node->visual_models[0] : nullptr;
-            applyComputedInertial(link_node->link.visual[0].geometry.type,
+            applyComputedInertial(*inertial, link_node->link.visual[0].geometry.type,
                                   link_node->link.visual[0].origin, mod, "visual");
         }
         if (!has_visual || !mass_ok) ImGui::EndDisabled();
@@ -1061,17 +1062,13 @@ void App::inputAngleUndoable(const char* base_label, const char* id, float& rad_
     const bool use_deg = is_angular && bDisplayDegrees_;
     const std::string label = use_deg ? fmt::format("{} ({})###{}", base_label, deg_suffix, id)
                                       : fmt::format("{}###{}", base_label, id);
-    if (!use_deg) {
-        inputFloatUndoable(label.c_str(), rad_value, step, step_fast, "%.3f",
-                           std::move(post_action));
-        return;
-    }
     editUndoable<float>(
         command_buffer_, widget_snapshot_, rad_value, [&rad_value]() { return &rad_value; },
         [&]() {
-            float deg = editor::radiansToDisplayAngle(rad_value, true);
-            if (ImGui::InputFloat(label.c_str(), &deg, step, step_fast, "%.2f")) {
-                rad_value = editor::displayAngleToRadians(deg, true);
+            float display = editor::radiansToDisplayAngle(rad_value, use_deg);
+            if (ImGui::InputFloat(label.c_str(), &display, step, step_fast,
+                                  use_deg ? "%.2f" : "%.3f")) {
+                rad_value = editor::displayAngleToRadians(display, use_deg);
             }
         },
         std::move(post_action));
