@@ -1124,3 +1124,104 @@ TEST_CASE("AddCollisionCommand preserves geometry identity across add -> edit ->
     cb.redo();
     CHECK(root->link.collision[0].name == std::optional<std::string>("torso_col"));
 }
+
+TEST_CASE("Save As to another directory preserves mesh and texture undo/redo asset paths") {
+    namespace fs = std::filesystem;
+    static std::atomic<uint64_t> counter{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path base =
+        fs::temp_directory_path() /
+        ("urdf_editor_saveas_undo_" + std::to_string(stamp) + "_" + std::to_string(++counter));
+    const fs::path dir_a = base / "dir_a";
+    const fs::path dir_b = base / "dir_b";
+    std::error_code ec;
+    REQUIRE(fs::create_directories(dir_a / "meshes", ec));
+    REQUIRE(fs::create_directories(dir_b, ec));
+
+    const fs::path mesh_a = dir_a / "meshes" / "a.stl";
+    const fs::path mesh_b = dir_a / "meshes" / "b.stl";
+    // Keep tex_a non-existent on disk so headless reloadTexture() skips OpenGL LoadTexture().
+    const fs::path tex_a = dir_a / "meshes" / "a.png";
+    {
+        std::ofstream fa(mesh_a);
+        fa << "a";
+        std::ofstream fb(mesh_b);
+        fb << "b";
+    }
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto mesh = std::make_shared<urdf::Mesh>("meshes/a.stl", mesh_a.string(), Vector3{1, 1, 1});
+    urdf::Visual vis;
+    vis.geometry.type = mesh;
+    root->link.visual.push_back(vis);
+    root->visual_models.push_back(makeCpuOnlyModel());
+
+    urdf::Material mat;
+    mat.name = "paint";
+    mat.texture_file = "meshes/a.png";
+    mat.resolved_texture_file = tex_a.string();
+
+    auto robot =
+        std::make_shared<urdf::Robot>(root, std::map<std::string, urdf::Material>{{"paint", mat}});
+    robot->setUrdfDir(dir_a.string());
+
+    CommandBuffer cb;
+    // 1. Replace mesh a -> b (relative to dir_a), and remove material texture.
+    cb.add(std::make_shared<UpdateGeometryMeshCommand>(
+        mesh, "meshes/b.stl", ModelTarget{root, true, 0}, robot, Shader{},
+        [](const std::string&, Vector3) { return makeCpuOnlyModel(); }));
+    cb.add(std::make_shared<UpdateMaterialTextureCommand>(
+        robot, "paint", mat.texture_file, mat.resolved_texture_file, std::nullopt, std::nullopt));
+    cb.execute();
+    CHECK(mesh->resolved_path == mesh_b.string());
+    CHECK_FALSE(robot->getMaterials().at("paint").texture_file.has_value());
+
+    // 2. Save As into dir_b and update robot urdf_dir_.
+    const fs::path saved_b = dir_b / "bot.urdf";
+    REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
+    robot->setUrdfDir(dir_b.string());
+    {
+        auto r = urdf::buildRobot(saved_b.string().c_str());
+        REQUIRE(r.ok());
+        auto m = std::dynamic_pointer_cast<urdf::Mesh>(
+            (*r.value)->getRoot()->link.visual[0].geometry.type);
+        REQUIRE(m);
+        CHECK(m->filename == "../dir_a/meshes/b.stl");
+    }
+
+    // 3. Undo both commands AFTER Save As into dir_b, then Save again: both mesh a and texture a
+    // must still resolve to dir_a/meshes/* and export as ../dir_a/meshes/*.
+    cb.undo();  // restore texture a
+    cb.undo();  // restore mesh a
+    CHECK(mesh->resolved_path == mesh_a.string());
+    CHECK(robot->getMaterials().at("paint").resolved_texture_file ==
+          std::optional<std::string>(tex_a.string()));
+    REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
+    {
+        auto r = urdf::buildRobot(saved_b.string().c_str());
+        REQUIRE(r.ok());
+        auto m = std::dynamic_pointer_cast<urdf::Mesh>(
+            (*r.value)->getRoot()->link.visual[0].geometry.type);
+        REQUIRE(m);
+        CHECK(m->filename == "../dir_a/meshes/a.stl");
+        CHECK((*r.value)->getMaterials().at("paint").texture_file ==
+              std::optional<std::string>("../dir_a/meshes/a.png"));
+    }
+
+    // 4. Redo mesh a -> b AFTER Save As into dir_b: cached new_resolved_path_ must still load
+    // dir_a/meshes/b.stl (not look in dir_b/meshes/b.stl) and export as ../dir_a/meshes/b.stl.
+    cb.redo();
+    CHECK(mesh->resolved_path == mesh_b.string());
+    CHECK(root->visual_models[0].meshCount == 1);
+    REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
+    {
+        auto r = urdf::buildRobot(saved_b.string().c_str());
+        REQUIRE(r.ok());
+        auto m = std::dynamic_pointer_cast<urdf::Mesh>(
+            (*r.value)->getRoot()->link.visual[0].geometry.type);
+        REQUIRE(m);
+        CHECK(m->filename == "../dir_a/meshes/b.stl");
+    }
+
+    fs::remove_all(base, ec);
+}

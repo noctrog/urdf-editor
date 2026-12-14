@@ -495,7 +495,12 @@ void Robot::reloadTexture(const std::string& material_name) {
     if (mat_it != materials_.end()) {
         const auto& tex_file = mat_it->second.texture_file;
         if (tex_file && !tex_file->empty()) {
-            mat_it->second.resolved_texture_file = resolveFilePath(*tex_file, urdf_dir_);
+            // Preserve an existing resolved path so Save As + Undo/Redo never re-resolves an
+            // asset against a different directory.
+            auto& resolved_tex = mat_it->second.resolved_texture_file;
+            if (!resolved_tex || resolved_tex->empty()) {
+                resolved_tex = resolveFilePath(*tex_file, urdf_dir_);
+            }
         } else {
             mat_it->second.resolved_texture_file = std::nullopt;
         }
@@ -845,72 +850,6 @@ void Robot::setExtraXml(std::vector<std::string> extra_xml) { extra_xml_ = std::
 const std::string& Robot::getUrdfDir() const { return urdf_dir_; }
 
 void Robot::setUrdfDir(std::string urdf_dir) { urdf_dir_ = std::move(urdf_dir); }
-
-namespace {
-
-// Rebases a relative asset filename from its resolved path so it resolves cleanly from new_dir.
-// Preserves empty strings, package:// URIs, and absolute paths verbatim.
-std::string rebaseRelativeAssetPath(const std::string& original, const std::string& resolved,
-                                    const std::string& old_dir, const std::string& new_dir) {
-    namespace fs = std::filesystem;
-    if (original.empty() || original.rfind("package://", 0) == 0) return original;
-    if (fs::path(original).is_absolute() || new_dir.empty()) return original;
-
-    const std::string effective_resolved =
-        !resolved.empty() ? resolved : resolveFilePath(original, old_dir);
-    if (effective_resolved.empty()) return original;
-
-    auto toCanonicalOrAbs = [](const fs::path& p) -> fs::path {
-        std::error_code ec;
-        fs::path canon = fs::weakly_canonical(p, ec);
-        if (!ec && !canon.empty()) return canon;
-        ec.clear();
-        fs::path abs = fs::absolute(p, ec);
-        return (!ec && !abs.empty()) ? abs.lexically_normal() : p.lexically_normal();
-    };
-
-    const fs::path abs_asset = toCanonicalOrAbs(fs::path(effective_resolved));
-    const fs::path abs_new_dir = toCanonicalOrAbs(fs::path(new_dir));
-    const fs::path rel = abs_asset.lexically_relative(abs_new_dir);
-    if (rel.empty()) return original;
-    return rel.generic_string();
-}
-
-}  // namespace
-
-void Robot::rebaseRelativePaths(const std::string& new_urdf_dir) {
-    if (new_urdf_dir.empty()) return;
-    const std::string old_dir = urdf_dir_;
-
-    auto rebaseGeom = [&](const GeometryTypePtr& geom) {
-        if (auto mesh = std::dynamic_pointer_cast<Mesh>(geom)) {
-            if (mesh->resolved_path.empty() && !mesh->filename.empty()) {
-                mesh->resolved_path = resolveFilePath(mesh->filename, old_dir);
-            }
-            mesh->filename =
-                rebaseRelativeAssetPath(mesh->filename, mesh->resolved_path, old_dir, new_urdf_dir);
-        }
-    };
-
-    forEveryLink([&](const LinkNodePtr& link) {
-        for (const auto& vis : link->link.visual) rebaseGeom(vis.geometry.type);
-        for (const auto& col : link->link.collision) rebaseGeom(col.geometry.type);
-    });
-
-    for (auto& [name, mat] : materials_) {
-        if (mat.texture_file && !mat.texture_file->empty()) {
-            const std::string resolved =
-                (mat.resolved_texture_file && !mat.resolved_texture_file->empty())
-                    ? *mat.resolved_texture_file
-                    : resolveFilePath(*mat.texture_file, old_dir);
-            mat.resolved_texture_file = resolved;
-            mat.texture_file =
-                rebaseRelativeAssetPath(*mat.texture_file, resolved, old_dir, new_urdf_dir);
-        }
-    }
-
-    urdf_dir_ = new_urdf_dir;
-}
 
 void Robot::forEveryLink(const std::function<void(const LinkNodePtr&)>& func) const {
     std::deque<LinkNodePtr> deq{root_};

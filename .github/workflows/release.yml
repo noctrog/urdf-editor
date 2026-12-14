@@ -62,6 +62,18 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      - name: Smoke test release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./build/urdf-editor --validate --stats --self-collision --json resources/r2d2.urdf
+
+      - name: Smoke test release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ".\build\Release\urdf-editor.exe" --validate --stats --self-collision --json resources/r2d2.urdf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
         shell: bash

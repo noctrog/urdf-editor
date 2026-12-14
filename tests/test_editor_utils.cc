@@ -226,3 +226,42 @@ TEST_CASE("editor::jointMotionRange handles locked, normal, continuous, and inva
     CHECK(r_bad.min == doctest::Approx(-1.5F));
     CHECK(r_bad.max == doctest::Approx(1.5F));
 }
+
+TEST_CASE("editor::ActiveEditTracker preserves widget ownership across arbitrary focus order") {
+    editor::ActiveEditTracker tracker;
+    std::vector<std::string> committed;
+
+    // Normal edit lifecycle: begin(A) -> finish(A, edited=true).
+    tracker.begin(100, [&]() { committed.push_back("A"); });
+    CHECK(static_cast<bool>(tracker));
+    tracker.finish(100, true);
+    CHECK_FALSE(static_cast<bool>(tracker));
+    REQUIRE(committed.size() == 1);
+    CHECK(committed[0] == "A");
+
+    // Unchanged deactivation cancels without committing.
+    tracker.begin(101, [&]() { committed.push_back("B"); });
+    tracker.finish(101, false);
+    CHECK_FALSE(static_cast<bool>(tracker));
+    CHECK(committed.size() == 1);
+
+    // Later-to-earlier focus switch in the same frame (e.g. Friction -> Damping):
+    // Damping activates first (flushing Friction), then Friction's deactivation must NOT consume
+    // Damping's transaction.
+    tracker.begin(200, [&]() { committed.push_back("friction"); });
+    tracker.begin(100, [&]() { committed.push_back("damping"); });
+    REQUIRE(committed.size() == 2);
+    CHECK(committed[1] == "friction");
+    CHECK(static_cast<bool>(tracker));
+
+    // Stale deactivation of Friction (200) must be ignored.
+    tracker.finish(200, true);
+    CHECK(static_cast<bool>(tracker));
+    CHECK(committed.size() == 2);
+
+    // External flush (node switch / save / close) commits Damping exactly once.
+    tracker.flush();
+    CHECK_FALSE(static_cast<bool>(tracker));
+    REQUIRE(committed.size() == 3);
+    CHECK(committed[2] == "damping");
+}

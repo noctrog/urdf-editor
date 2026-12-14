@@ -43,22 +43,43 @@ bool valuesEqual(const T& a, const T& b) {
     }
 }
 
-// Wraps an ImGui widget with an active-edit commit transaction that survives selection changes.
+// RAII guard for ImGui ID stack scoping across nodes and tabs.
+struct ScopedImGuiId {
+    explicit ScopedImGuiId(const void* ptr) { ImGui::PushID(ptr); }
+    explicit ScopedImGuiId(const char* str) { ImGui::PushID(str); }
+    explicit ScopedImGuiId(int id) { ImGui::PushID(id); }
+    ~ScopedImGuiId() { ImGui::PopID(); }
+    ScopedImGuiId(const ScopedImGuiId&) = delete;
+    ScopedImGuiId& operator=(const ScopedImGuiId&) = delete;
+};
+
+// Attaches an ID-scoped commit transaction to the most recently submitted ImGui item.
+template <typename MakeCommitFn>
+void trackWidgetEdit(editor::ActiveEditTracker& tracker, MakeCommitFn&& make_commit) {
+    const auto id = static_cast<uint32_t>(ImGui::GetItemID());
+    if (ImGui::IsItemActivated()) {
+        tracker.begin(id, make_commit());
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        tracker.finish(id, /*edited=*/true);
+    } else if (ImGui::IsItemDeactivated()) {
+        tracker.finish(id, /*edited=*/false);
+    }
+}
+
+// Wraps an ImGui widget with an ID-tracked active-edit transaction that survives selection changes.
 template <typename T, typename DrawFn>
-void editUndoable(CommandBuffer& cmd_buf, std::function<void()>& active_commit, T& value,
+void editUndoable(CommandBuffer& cmd_buf, editor::ActiveEditTracker& tracker, T& value,
                   std::function<T*()> resolver, DrawFn&& draw,
-                  std::function<void()> post_action = nullptr,
-                  const std::function<void(T&)>& clamp = nullptr) {
+                  std::function<void()> post_action = nullptr, void (*clamp)(T&) = nullptr) {
     T pre = value;
     draw();
-    if (ImGui::IsItemActivated()) {
-        if (active_commit) {
-            auto prev = std::move(active_commit);
-            active_commit = nullptr;
-            prev();
-        }
-        active_commit = [&cmd_buf, resolver = std::move(resolver), pre = std::move(pre),
-                         post_action = std::move(post_action), clamp]() {
+    // Moving std::function captures into std::function<void()> triggers a CSA false positive
+    // on both libc++ (__f_) and libstdc++ (_M_manager).
+    // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
+    trackWidgetEdit(tracker, [&]() {
+        return [&cmd_buf, resolver = std::move(resolver), pre = std::move(pre),
+                post_action = std::move(post_action), clamp]() {
             if (T* cur = resolver ? resolver() : nullptr) {
                 if (clamp) clamp(*cur);
                 if (!valuesEqual(*cur, pre)) {
@@ -67,16 +88,8 @@ void editUndoable(CommandBuffer& cmd_buf, std::function<void()>& active_commit, 
                 }
             }
         };
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        if (active_commit) {
-            auto commit = std::move(active_commit);
-            active_commit = nullptr;
-            commit();
-        }
-    } else if (ImGui::IsItemDeactivated()) {
-        active_commit = nullptr;
-    }
+    });
+    // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
 }
 
 // Draws a collapsible optional URDF section with owning-resolver undoable create/delete buttons.
@@ -499,6 +512,9 @@ void App::menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i) {
 
 void App::drawNodeProperties() {
     if (!selected_node_ || !robot_) return;
+    // Scope all property widget IDs to the selected node so ImGui never carries active input
+    // state across node switches.
+    ScopedImGuiId node_scope(selected_node_.get());
 
     if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
         // Link name (with rename command that cascades to joints)
@@ -534,6 +550,7 @@ void App::drawNodeProperties() {
                                ImGuiTabBarFlags_FittingPolicyScroll |
                                    ImGuiTabBarFlags_NoCloseWithMiddleMouseButton)) {
             if (ImGui::BeginTabItem("Inertial##PropMenuInertial")) {
+                ScopedImGuiId tab_scope("inertial");
                 menuPropertiesInertial(link_node);
                 ImGui::EndTabItem();
             }
@@ -562,6 +579,8 @@ void App::drawNodeProperties() {
                 ImGuiTabItemFlags vis_flags =
                     (pending_tab_ == i) ? ImGuiTabItemFlags_SetSelected : 0;
                 if (ImGui::BeginTabItem(name_buffer, &open, vis_flags)) {
+                    ScopedImGuiId vis_scope("vis");
+                    ScopedImGuiId idx_scope(i);
                     urdf::Visual& vis = link_node->link.visual[i];
                     const size_t idx = static_cast<size_t>(i);
                     selected_origin_ref_ = {urdf::OriginRef::Kind::kVisual, idx};
@@ -633,6 +652,8 @@ void App::drawNodeProperties() {
                 ImGuiTabItemFlags col_flags =
                     (pending_tab_ == num_visuals + i) ? ImGuiTabItemFlags_SetSelected : 0;
                 if (ImGui::BeginTabItem(name_buffer, &open, col_flags)) {
+                    ScopedImGuiId col_scope("col");
+                    ScopedImGuiId idx_scope(i);
                     menuPropertiesCollisions(link_node, i);
                     ImGui::EndTabItem();
                 }
@@ -892,7 +913,7 @@ void App::originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolve
 
         auto editOriginField = [&](auto&& draw_fn) {
             editUndoable<urdf::Origin>(
-                command_buffer_, active_widget_commit_, origin, resolver,
+                command_buffer_, active_widget_edit_, origin, resolver,
                 [&]() {
                     if (draw_fn() && robot_) robot_->forwardKinematics();
                 },
@@ -1071,7 +1092,7 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 0:
                     if (auto box = std::dynamic_pointer_cast<urdf::Box>(type)) {
                         editUndoable<Vector3>(
-                            command_buffer_, active_widget_commit_, box->size,
+                            command_buffer_, active_widget_edit_, box->size,
                             [box]() { return &box->size; },
                             [&]() { ImGui::InputFloat3("Size", &box->size.x, "%.3f"); }, rebuild,
                             [](Vector3& s) {
@@ -1084,14 +1105,14 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 1:
                     if (auto cylinder = std::dynamic_pointer_cast<urdf::Cylinder>(type)) {
                         editUndoable<float>(
-                            command_buffer_, active_widget_commit_, cylinder->radius,
+                            command_buffer_, active_widget_edit_, cylinder->radius,
                             [cylinder]() { return &cylinder->radius; },
                             [&]() {
                                 ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F, "%.3f");
                             },
                             rebuild, clamp_dim);
                         editUndoable<float>(
-                            command_buffer_, active_widget_commit_, cylinder->length,
+                            command_buffer_, active_widget_edit_, cylinder->length,
                             [cylinder]() { return &cylinder->length; },
                             [&]() {
                                 ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F, "%.3f");
@@ -1102,7 +1123,7 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 2:
                     if (auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(type)) {
                         editUndoable<float>(
-                            command_buffer_, active_widget_commit_, sphere->radius,
+                            command_buffer_, active_widget_edit_, sphere->radius,
                             [sphere]() { return &sphere->radius; },
                             [&]() {
                                 ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F, "%.3f");
@@ -1135,14 +1156,9 @@ void App::menuGeometry(const ModelTarget& target) {
                             std::string pre = gmesh->filename;
                             ImGui::InputText("Filename", &gmesh->filename,
                                              ImGuiInputTextFlags_EnterReturnsTrue);
-                            if (ImGui::IsItemActivated()) {
-                                if (active_widget_commit_) {
-                                    auto prev = std::move(active_widget_commit_);
-                                    active_widget_commit_ = nullptr;
-                                    prev();
-                                }
-                                active_widget_commit_ = [this, gmesh, pre = std::move(pre), target,
-                                                         robot = robot_, shader = shader_]() {
+                            trackWidgetEdit(active_widget_edit_, [&]() {
+                                return [this, gmesh, pre = std::move(pre), target, robot = robot_,
+                                        shader = shader_]() {
                                     std::string new_name = gmesh->filename;
                                     gmesh->filename = pre;
                                     if (new_name != pre) {
@@ -1152,16 +1168,7 @@ void App::menuGeometry(const ModelTarget& target) {
                                                 mesh_ref, new_name, target, robot, shader));
                                     }
                                 };
-                            }
-                            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                                if (active_widget_commit_) {
-                                    auto commit = std::move(active_widget_commit_);
-                                    active_widget_commit_ = nullptr;
-                                    commit();
-                                }
-                            } else if (ImGui::IsItemDeactivated()) {
-                                active_widget_commit_ = nullptr;
-                            }
+                            });
                         }
                         auto update_scale = [robot = robot_]() {
                             if (robot) {
@@ -1190,7 +1197,7 @@ void App::inputFloatUndoable(const char* label, float& value, std::function<floa
                              float step, float step_fast, const char* fmt,
                              std::function<void()> post_action) {
     editUndoable<float>(
-        command_buffer_, active_widget_commit_, value, std::move(resolver),
+        command_buffer_, active_widget_edit_, value, std::move(resolver),
         [&]() { ImGui::InputFloat(label, &value, step, step_fast, fmt); }, std::move(post_action));
 }
 
@@ -1202,7 +1209,7 @@ void App::inputAngleUndoable(const char* base_label, const char* id, float& rad_
     const std::string label = use_deg ? fmt::format("{} ({})###{}", base_label, deg_suffix, id)
                                       : fmt::format("{}###{}", base_label, id);
     editUndoable<float>(
-        command_buffer_, active_widget_commit_, rad_value, std::move(resolver),
+        command_buffer_, active_widget_edit_, rad_value, std::move(resolver),
         [&]() {
             float display = editor::radiansToDisplayAngle(rad_value, use_deg);
             if (ImGui::InputFloat(label.c_str(), &display, step, step_fast,
@@ -1216,7 +1223,7 @@ void App::inputAngleUndoable(const char* base_label, const char* id, float& rad_
 void App::inputFloat3Undoable(const char* label, Vector3& vec, std::function<Vector3*()> resolver,
                               const char* fmt, std::function<void()> post_action) {
     editUndoable<Vector3>(
-        command_buffer_, active_widget_commit_, vec, std::move(resolver),
+        command_buffer_, active_widget_edit_, vec, std::move(resolver),
         [&]() { ImGui::InputFloat3(label, &vec.x, fmt); }, std::move(post_action));
 }
 
@@ -1224,7 +1231,7 @@ void App::inputTextUndoable(const char* label, std::string& str,
                             std::function<std::string*()> resolver,
                             std::function<void()> post_action, const char* hint) {
     editUndoable<std::string>(
-        command_buffer_, active_widget_commit_, str, std::move(resolver),
+        command_buffer_, active_widget_edit_, str, std::move(resolver),
         [&]() {
             if (hint) {
                 ImGui::InputTextWithHint(label, hint, &str);
@@ -1239,7 +1246,7 @@ void App::inputColorEdit4Undoable(const char* label, Vector4& color,
                                   std::function<Vector4*()> resolver,
                                   std::function<void()> post_action) {
     editUndoable<Vector4>(
-        command_buffer_, active_widget_commit_, color, std::move(resolver),
+        command_buffer_, active_widget_edit_, color, std::move(resolver),
         [&]() {
             float c[4] = {color.x, color.y, color.z, color.w};
             if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {

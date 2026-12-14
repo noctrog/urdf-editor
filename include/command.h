@@ -325,6 +325,32 @@ class RenameJointCommand : public Command {
     std::string new_name_;
 };
 
+// Updates a global material's texture_file and resolved_texture_file atomically so undo/redo
+// remains valid across Save As directory changes.
+class UpdateMaterialTextureCommand : public Command {
+   public:
+    UpdateMaterialTextureCommand(urdf::RobotPtr robot, std::string material_name,
+                                 std::optional<std::string> old_file,
+                                 std::optional<std::string> old_resolved,
+                                 std::optional<std::string> new_file,
+                                 std::optional<std::string> new_resolved,
+                                 std::function<void()> post_action = nullptr);
+    void execute() override;
+    void undo() override;
+
+   private:
+    // Applies file/resolved to the named material, reloads its GPU texture, and runs post_action_.
+    void apply(const std::optional<std::string>& file, const std::optional<std::string>& resolved);
+
+    urdf::RobotPtr robot_;
+    std::string material_name_;
+    std::optional<std::string> old_file_;
+    std::optional<std::string> old_resolved_;
+    std::optional<std::string> new_file_;
+    std::optional<std::string> new_resolved_;
+    std::function<void()> post_action_;
+};
+
 // Renames a global material and updates visual references to it.
 class RenameMaterialCommand : public Command {
    public:
@@ -420,6 +446,7 @@ class UpdateGeometryMeshCommand : public Command {
                                       const std::string& resolved_path);
 
     std::string new_filename_;
+    std::string new_resolved_path_;
     std::string old_filename_;
     std::string old_resolved_path_;
     std::shared_ptr<urdf::Mesh> mesh_;

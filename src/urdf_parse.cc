@@ -377,7 +377,10 @@ ParseResult<RobotPtr> buildRobot(const char* urdf_file) {
     }
 
     LOG_F(INFO, "Building robot from: %s", urdf_file);
-    std::string urdf_dir = std::filesystem::path(urdf_file).parent_path().string();
+    std::error_code ec;
+    const std::filesystem::path abs_file = std::filesystem::absolute(urdf_file, ec);
+    const std::filesystem::path file_path = !ec ? abs_file : std::filesystem::path(urdf_file);
+    const std::string urdf_dir = file_path.parent_path().lexically_normal().string();
     return buildRobotFromDoc(doc, urdf_dir);
 }
 

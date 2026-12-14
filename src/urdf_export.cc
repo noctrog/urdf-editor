@@ -14,9 +14,154 @@
 
 namespace urdf {
 
+namespace {
+
+// Holds directory context for non-destructive export-time rebasing of relative asset paths.
+struct AssetExportContext {
+    std::string urdf_dir;
+    std::string target_dir;
+};
+
+// Serializes a Geometry into xml_node, formatting relative mesh paths against ctx when present.
+void geometryToXmlNodeImpl(pugi::xml_node& xml_node, const Geometry& geometry,
+                           const AssetExportContext& ctx) {
+    xml_node.set_name("geometry");
+
+    if (auto box = std::dynamic_pointer_cast<Box>(geometry.type)) {
+        pugi::xml_node box_node = xml_node.append_child("box");
+        box_node.append_attribute("size") =
+            fmt::format("{} {} {}", box->size.x, box->size.y, box->size.z).c_str();
+    } else if (auto cylinder = std::dynamic_pointer_cast<Cylinder>(geometry.type)) {
+        pugi::xml_node cylinder_node = xml_node.append_child("cylinder");
+        cylinder_node.append_attribute("radius") = fmt::format("{}", cylinder->radius).c_str();
+        cylinder_node.append_attribute("length") = fmt::format("{}", cylinder->length).c_str();
+    } else if (auto sphere = std::dynamic_pointer_cast<Sphere>(geometry.type)) {
+        pugi::xml_node sphere_node = xml_node.append_child("sphere");
+        sphere_node.append_attribute("radius") = fmt::format("{}", sphere->radius).c_str();
+    } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geometry.type)) {
+        pugi::xml_node mesh_node = xml_node.append_child("mesh");
+        const std::string exported_filename = formatAssetPathForDir(
+            mesh->filename, mesh->resolved_path, ctx.urdf_dir, ctx.target_dir);
+        mesh_node.append_attribute("filename") = exported_filename.c_str();
+        if (mesh->scale.x != 1.0f || mesh->scale.y != 1.0f || mesh->scale.z != 1.0f) {
+            mesh_node.append_attribute("scale") =
+                fmt::format("{} {} {}", mesh->scale.x, mesh->scale.y, mesh->scale.z).c_str();
+        }
+    } else {
+        LOG_F(WARNING, "Geometry type not implemented yet");
+    }
+}
+
+// Serializes a Link into xml_node, formatting relative mesh paths against ctx when present.
+void linkToXmlNodeImpl(pugi::xml_node& xml_node, const Link& link, const AssetExportContext& ctx) {
+    xml_node.set_name("link");
+    xml_node.append_attribute("name") = link.name.c_str();
+
+    if (link.inertial) {
+        pugi::xml_node inertial_node = xml_node.append_child("inertial");
+        inertialToXmlNode(inertial_node, *link.inertial);
+    }
+
+    for (const Visual& vis : link.visual) {
+        pugi::xml_node visual_node = xml_node.append_child("visual");
+        if (vis.name) {
+            visual_node.append_attribute("name") = vis.name->c_str();
+        }
+        if (vis.origin) {
+            pugi::xml_node origin_node = visual_node.append_child("origin");
+            originToXmlNode(origin_node, *vis.origin);
+        }
+        pugi::xml_node geometry_node = visual_node.append_child("geometry");
+        geometryToXmlNodeImpl(geometry_node, vis.geometry, ctx);
+        if (vis.material_name) {
+            visual_node.append_child("material").append_attribute("name") =
+                vis.material_name->c_str();
+        }
+    }
+
+    for (const Collision& col : link.collision) {
+        pugi::xml_node collision_node = xml_node.append_child("collision");
+
+        if (col.name) {
+            collision_node.append_attribute("name") = col.name->c_str();
+        }
+
+        if (col.origin) {
+            pugi::xml_node origin_node = collision_node.append_child("origin");
+            originToXmlNode(origin_node, *col.origin);
+        }
+
+        pugi::xml_node geometry_node = collision_node.append_child("geometry");
+        geometryToXmlNodeImpl(geometry_node, col.geometry, ctx);
+    }
+
+    if (!xml_node) LOG_F(ERROR, "Link node is empty!");
+}
+
+// Serializes a Material into xml_node, formatting relative texture paths against ctx when present.
+void materialToXmlNodeImpl(pugi::xml_node& xml_node, const Material& material,
+                           const AssetExportContext& ctx) {
+    xml_node.set_name("material");
+    xml_node.append_attribute("name") = material.name.c_str();
+    if (material.rgba) {
+        pugi::xml_node color_node = xml_node.append_child("color");
+        color_node.append_attribute("rgba") =
+            fmt::format("{} {} {} {}", material.rgba->x, material.rgba->y, material.rgba->z,
+                        material.rgba->w)
+                .c_str();
+    }
+    if (material.texture_file) {
+        pugi::xml_node texture_node = xml_node.append_child("texture");
+        const std::string resolved = material.resolved_texture_file.value_or(std::string{});
+        const std::string exported_tex =
+            formatAssetPathForDir(*material.texture_file, resolved, ctx.urdf_dir, ctx.target_dir);
+        texture_node.append_attribute("filename") = exported_tex.c_str();
+    }
+}
+
+}  // namespace
+
+std::string formatAssetPathForDir(const std::string& original, const std::string& resolved,
+                                  const std::string& urdf_dir, const std::string& target_dir) {
+    namespace fs = std::filesystem;
+    if (original.empty() || original.rfind("package://", 0) == 0) return original;
+    if (fs::path(original).is_absolute() || target_dir.empty()) return original;
+
+    fs::path asset_path;
+    if (!resolved.empty() && fs::path(resolved).is_absolute()) {
+        asset_path = fs::path(resolved);
+    } else if (!urdf_dir.empty()) {
+        asset_path = fs::path(resolveFilePath(original, urdf_dir));
+    } else {
+        return original;
+    }
+
+    auto toCanonicalOrAbs = [](const fs::path& p) -> fs::path {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(p, ec);
+        if (!ec && !canon.empty()) return canon;
+        ec.clear();
+        fs::path abs = fs::absolute(p, ec);
+        return (!ec && !abs.empty()) ? abs.lexically_normal() : p.lexically_normal();
+    };
+
+    const fs::path abs_asset = toCanonicalOrAbs(asset_path);
+    const fs::path abs_target = toCanonicalOrAbs(fs::path(target_dir));
+    const fs::path rel = abs_asset.lexically_relative(abs_target);
+    if (!rel.empty()) {
+        return rel.generic_string();
+    }
+    // Cross-root save (e.g., Windows C: -> D:): emit the resolved absolute path rather than a
+    // broken relative filename.
+    return abs_asset.generic_string();
+}
+
 // Populates out_doc with the <robot> XML tree (links, joints, materials, and preserved extensions).
-static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc) {
+static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc,
+                                const std::string& target_dir) {
     const LinkNodePtr root_node = robot.getRoot();
+    const AssetExportContext export_ctx{robot.getUrdfDir(),
+                                        target_dir.empty() ? robot.getUrdfDir() : target_dir};
 
     pugi::xml_node robot_root = out_doc.append_child("robot");
     const std::string& robot_name = robot.getName();
@@ -30,7 +175,7 @@ static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc)
             deq.pop_front();
 
             pugi::xml_node link_node = robot_root.append_child("link");
-            linkToXmlNode(link_node, current_link->link);
+            linkToXmlNodeImpl(link_node, current_link->link, export_ctx);
 
             for (const auto& joint : current_link->children) {
                 deq.push_back(joint->child);
@@ -55,7 +200,7 @@ static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc)
     // Materials are global URDF children rather than nested visual properties.
     for (const auto& mat : robot.getMaterials()) {
         pugi::xml_node mat_node = robot_root.append_child("material");
-        materialToXmlNode(mat_node, mat.second);
+        materialToXmlNodeImpl(mat_node, mat.second, export_ctx);
     }
 
     auto appendRawXml = [&](const std::vector<std::string>& snippets) {
@@ -73,9 +218,9 @@ static void serializeRobotToDoc(const Robot& robot, pugi::xml_document& out_doc)
     appendRawXml(robot.getExtraXml());
 }
 
-std::string exportRobotToString(const Robot& robot) {
+std::string exportRobotToString(const Robot& robot, const std::string& target_dir) {
     pugi::xml_document out_doc;
-    serializeRobotToDoc(robot, out_doc);
+    serializeRobotToDoc(robot, out_doc, target_dir);
     std::ostringstream oss;
     out_doc.save(oss);
     return oss.str();
@@ -87,10 +232,13 @@ bool exportRobot(const Robot& robot, const std::string& out_filename) {
         return false;
     }
 
-    const std::string xml = exportRobotToString(robot);
     const std::filesystem::path target_path(out_filename);
     const std::filesystem::path dir =
         target_path.has_parent_path() ? target_path.parent_path() : std::filesystem::path(".");
+    std::error_code dir_ec;
+    const std::filesystem::path abs_dir = std::filesystem::absolute(dir, dir_ec);
+    const std::string export_dir = (!dir_ec ? abs_dir : dir).lexically_normal().string();
+    const std::string xml = exportRobotToString(robot, export_dir);
 
     // Write to a sibling temporary file first and rename into place so interrupted or disk-full
     // writes never truncate an existing destination file.
@@ -135,48 +283,7 @@ bool exportRobot(const Robot& robot, const std::string& out_filename) {
 }
 
 void linkToXmlNode(pugi::xml_node& xml_node, const Link& link) {
-    xml_node.set_name("link");
-    xml_node.append_attribute("name") = link.name.c_str();
-
-    if (link.inertial) {
-        pugi::xml_node inertial_node = xml_node.append_child("inertial");
-        inertialToXmlNode(inertial_node, *link.inertial);
-    }
-
-    for (const Visual& vis : link.visual) {
-        pugi::xml_node visual_node = xml_node.append_child("visual");
-        if (vis.name) {
-            visual_node.append_attribute("name") = vis.name->c_str();
-        }
-        if (vis.origin) {
-            pugi::xml_node origin_node = visual_node.append_child("origin");
-            originToXmlNode(origin_node, *vis.origin);
-        }
-        pugi::xml_node geometry_node = visual_node.append_child("geometry");
-        geometryToXmlNode(geometry_node, vis.geometry);
-        if (vis.material_name) {
-            visual_node.append_child("material").append_attribute("name") =
-                vis.material_name->c_str();
-        }
-    }
-
-    for (const Collision& col : link.collision) {
-        pugi::xml_node collision_node = xml_node.append_child("collision");
-
-        if (col.name) {
-            collision_node.append_attribute("name") = col.name->c_str();
-        }
-
-        if (col.origin) {
-            pugi::xml_node origin_node = collision_node.append_child("origin");
-            originToXmlNode(origin_node, *col.origin);
-        }
-
-        pugi::xml_node geometry_node = collision_node.append_child("geometry");
-        geometryToXmlNode(geometry_node, col.geometry);
-    }
-
-    if (!xml_node) LOG_F(ERROR, "Link node is empty!");
+    linkToXmlNodeImpl(xml_node, link, {});
 }
 
 void jointToXmlNode(pugi::xml_node& joint_node, const Joint& joint) {
@@ -286,45 +393,11 @@ void originToXmlNode(pugi::xml_node& xml_node, const Origin& origin) {
 }
 
 void geometryToXmlNode(pugi::xml_node& xml_node, const Geometry& geometry) {
-    xml_node.set_name("geometry");
-
-    if (auto box = std::dynamic_pointer_cast<Box>(geometry.type)) {
-        pugi::xml_node box_node = xml_node.append_child("box");
-        box_node.append_attribute("size") =
-            fmt::format("{} {} {}", box->size.x, box->size.y, box->size.z).c_str();
-    } else if (auto cylinder = std::dynamic_pointer_cast<Cylinder>(geometry.type)) {
-        pugi::xml_node cylinder_node = xml_node.append_child("cylinder");
-        cylinder_node.append_attribute("radius") = fmt::format("{}", cylinder->radius).c_str();
-        cylinder_node.append_attribute("length") = fmt::format("{}", cylinder->length).c_str();
-    } else if (auto sphere = std::dynamic_pointer_cast<Sphere>(geometry.type)) {
-        pugi::xml_node sphere_node = xml_node.append_child("sphere");
-        sphere_node.append_attribute("radius") = fmt::format("{}", sphere->radius).c_str();
-    } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geometry.type)) {
-        pugi::xml_node mesh_node = xml_node.append_child("mesh");
-        mesh_node.append_attribute("filename") = mesh->filename.c_str();
-        if (mesh->scale.x != 1.0f || mesh->scale.y != 1.0f || mesh->scale.z != 1.0f) {
-            mesh_node.append_attribute("scale") =
-                fmt::format("{} {} {}", mesh->scale.x, mesh->scale.y, mesh->scale.z).c_str();
-        }
-    } else {
-        LOG_F(WARNING, "Geometry type not implemented yet");
-    }
+    geometryToXmlNodeImpl(xml_node, geometry, {});
 }
 
 void materialToXmlNode(pugi::xml_node& xml_node, const Material& material) {
-    xml_node.set_name("material");
-    xml_node.append_attribute("name") = material.name.c_str();
-    if (material.rgba) {
-        pugi::xml_node color_node = xml_node.append_child("color");
-        color_node.append_attribute("rgba") =
-            fmt::format("{} {} {} {}", material.rgba->x, material.rgba->y, material.rgba->z,
-                        material.rgba->w)
-                .c_str();
-    }
-    if (material.texture_file) {
-        pugi::xml_node texture_node = xml_node.append_child("texture");
-        texture_node.append_attribute("filename") = material.texture_file->c_str();
-    }
+    materialToXmlNodeImpl(xml_node, material, {});
 }
 
 }  // namespace urdf

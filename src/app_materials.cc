@@ -148,16 +148,14 @@ void App::drawMaterialEditor() {
                 return std::nullopt;
             };
 
-            auto tex_action = [this, key]() {
-                if (!robot_) return;
-                robot_->reloadTexture(key);
-                updateLinksUsingMaterial(key);
-            };
-            auto tex_opt_resolver = [robot = robot_, key]() -> std::optional<std::string>* {
-                if (!robot) return nullptr;
-                auto& mats = robot->getMutableMaterials();
-                auto mat_it = mats.find(key);
-                return mat_it != mats.end() ? &mat_it->second.texture_file : nullptr;
+            auto setTexture = [&](std::optional<std::string> next_file) {
+                std::optional<std::string> next_resolved;
+                if (next_file && !next_file->empty()) {
+                    next_resolved = urdf::resolveFilePath(*next_file, robot_->getUrdfDir());
+                }
+                command_buffer_.add(std::make_shared<UpdateMaterialTextureCommand>(
+                    robot_, key, mat.texture_file, mat.resolved_texture_file, std::move(next_file),
+                    std::move(next_resolved), update_action));
             };
 
             if (mat.texture_file) {
@@ -165,31 +163,17 @@ void App::drawMaterialEditor() {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("...##tex")) {
                     if (auto path = openTextureDialog()) {
-                        auto old_tex = mat.texture_file;
-                        mat.texture_file = *path;
-                        tex_action();
-                        command_buffer_.add(
-                            std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                                tex_opt_resolver, old_tex, mat.texture_file, tex_action));
+                        setTexture(std::move(*path));
                     }
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("x##tex")) {
-                    auto old_tex = mat.texture_file;
-                    mat.texture_file = std::nullopt;
-                    tex_action();
-                    command_buffer_.add(
-                        std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                            tex_opt_resolver, old_tex, std::nullopt, tex_action));
+                    setTexture(std::nullopt);
                 }
             } else {
                 if (ImGui::Button("Add Texture")) {
                     if (auto path = openTextureDialog()) {
-                        mat.texture_file = *path;
-                        tex_action();
-                        command_buffer_.add(
-                            std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-                                tex_opt_resolver, std::nullopt, mat.texture_file, tex_action));
+                        setTexture(std::move(*path));
                     }
                 }
             }

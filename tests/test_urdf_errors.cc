@@ -475,7 +475,7 @@ TEST_CASE("Robot::validate reports errors for unloadable empty mesh filenames an
     CHECK(found_mesh_err);
 }
 
-TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates relative assets") {
+TEST_CASE("exportRobot writes atomically and rebases relative assets non-destructively") {
     namespace fs = std::filesystem;
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path base_dir =
@@ -490,8 +490,10 @@ TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates 
     const fs::path mesh_file = meshes_dir / "part.stl";
     const fs::path tex_file = meshes_dir / "albedo.png";
     {
-        std::ofstream(mesh_file) << "solid";
-        std::ofstream(tex_file) << "png";
+        std::ofstream mf(mesh_file);
+        mf << "solid";
+        std::ofstream tf(tex_file);
+        tf << "png";
     }
 
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
@@ -514,32 +516,40 @@ TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates 
     urdf::Robot robot(root, {{"tex", mat}});
     robot.setUrdfDir(orig_dir.string());
 
-    // Rebase for saving into saved/nested/.
-    robot.rebaseRelativePaths(save_dir.string());
-    CHECK(robot.getUrdfDir() == save_dir.string());
-
-    auto rebased_rel = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[0].geometry.type);
-    auto rebased_pkg = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[1].geometry.type);
-    auto rebased_abs = std::dynamic_pointer_cast<urdf::Mesh>(root->link.visual[2].geometry.type);
-    REQUIRE(rebased_rel);
-    REQUIRE(rebased_pkg);
-    REQUIRE(rebased_abs);
-    CHECK(rebased_rel->filename == "../../orig/meshes/part.stl");
-    CHECK(rebased_pkg->filename == "package://my_pkg/meshes/part.stl");
-    CHECK(rebased_abs->filename == mesh_file.string());
-    CHECK(robot.getMaterials().at("tex").texture_file ==
-          std::optional<std::string>("../../orig/meshes/albedo.png"));
-
-    // Atomic export replaces an existing file cleanly and leaves no temp files behind.
+    // Atomic export to saved/nested/ rebases relative assets without mutating robot in place.
     const fs::path out_file = save_dir / "robot.urdf";
     {
         std::ofstream seed(out_file);
         seed << "OLD_CONTENT";
     }
     REQUIRE(urdf::exportRobot(robot, out_file.string()));
+    CHECK(robot.getUrdfDir() == orig_dir.string());
+
     auto reloaded = urdf::buildRobot(out_file.string().c_str());
     REQUIRE(reloaded.ok());
-    CHECK((*reloaded.value)->getRoot()->link.name == "base");
+    const auto reloaded_root = (*reloaded.value)->getRoot();
+    REQUIRE(reloaded_root->link.visual.size() == 3);
+    auto rel_mesh =
+        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[0].geometry.type);
+    auto pkg_mesh =
+        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[1].geometry.type);
+    auto abs_mesh =
+        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[2].geometry.type);
+    REQUIRE(rel_mesh);
+    REQUIRE(pkg_mesh);
+    REQUIRE(abs_mesh);
+    CHECK(rel_mesh->filename == "../../orig/meshes/part.stl");
+    CHECK(fs::weakly_canonical(rel_mesh->resolved_path) == fs::weakly_canonical(mesh_file));
+    CHECK(pkg_mesh->filename == "package://my_pkg/meshes/part.stl");
+    CHECK(abs_mesh->filename == mesh_file.string());
+    CHECK((*reloaded.value)->getMaterials().at("tex").texture_file ==
+          std::optional<std::string>("../../orig/meshes/albedo.png"));
+
+    // Updating urdf_dir after Save As also makes exportRobotToString() preview rebased paths.
+    robot.setUrdfDir(save_dir.string());
+    const std::string preview = urdf::exportRobotToString(robot);
+    CHECK(preview.find("../../orig/meshes/part.stl") != std::string::npos);
+    CHECK(preview.find("../../orig/meshes/albedo.png") != std::string::npos);
 
     // Verify no leftover temp files remain in save_dir.
     size_t file_count = 0;
@@ -549,8 +559,16 @@ TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates 
     }
     CHECK(file_count == 1);
 
-    // Failed export to nonexistent directory returns false cleanly.
+    // Failed export to nonexistent directory returns false cleanly without touching robot.
     CHECK_FALSE(urdf::exportRobot(robot, (save_dir / "no_such_dir" / "out.urdf").string()));
+    CHECK(robot.getUrdfDir() == save_dir.string());
+
+#ifdef _WIN32
+    // Cross-drive Save As must emit the resolved absolute path rather than a broken relative path.
+    const std::string cross_drive = urdf::formatAssetPathForDir(
+        "meshes/part.stl", "C:/orig/meshes/part.stl", "C:/orig", "D:/other");
+    CHECK(cross_drive == "C:/orig/meshes/part.stl");
+#endif
 
     // Virtual clone() produces independent deep copies for all 4 concrete geometry types.
     auto box_copy = std::dynamic_pointer_cast<urdf::Box>(urdf::Box(Vector3{1, 2, 3}).clone());
@@ -562,9 +580,9 @@ TEST_CASE("exportRobot writes atomically and Robot::rebaseRelativePaths updates 
     auto sph_copy = std::dynamic_pointer_cast<urdf::Sphere>(urdf::Sphere(0.75F).clone());
     REQUIRE(sph_copy);
     CHECK(sph_copy->radius == doctest::Approx(0.75F));
-    auto mesh_copy = std::dynamic_pointer_cast<urdf::Mesh>(rebased_rel->clone());
+    auto mesh_copy = std::dynamic_pointer_cast<urdf::Mesh>(rel_mesh->clone());
     REQUIRE(mesh_copy);
-    CHECK(mesh_copy->filename == rebased_rel->filename);
+    CHECK(mesh_copy->filename == rel_mesh->filename);
 
     fs::remove_all(base_dir, ec);
 }

@@ -480,9 +480,6 @@ class Robot {
     const std::string& getUrdfDir() const;
     // Sets the directory of the loaded URDF file.
     void setUrdfDir(std::string urdf_dir);
-    // Rebases relative mesh and texture paths for saving into new_urdf_dir and updates urdf_dir_.
-    // Leaves package:// URIs and absolute paths untouched.
-    void rebaseRelativePaths(const std::string& new_urdf_dir);
 
     // Loads texture resources for all global materials that reference texture files.
     void loadTextures();
@@ -645,6 +642,12 @@ JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_
 
 // Resolves an absolute, relative, or package:// mesh path from a URDF directory.
 std::string resolveFilePath(const std::string& filename, const std::string& urdf_dir);
+// Formats an asset path (mesh or texture) for writing into a URDF located in target_dir.
+// Preserves empty strings, package:// URIs, and explicit absolute paths verbatim; rebases
+// relative paths from their resolved filesystem location (falling back to the resolved absolute
+// path when no relative path exists, such as across Windows drive letters).
+std::string formatAssetPathForDir(const std::string& original, const std::string& resolved,
+                                  const std::string& urdf_dir, const std::string& target_dir);
 
 // Holds either a parsed value or a descriptive error message.
 template <typename T>
@@ -664,8 +667,9 @@ ParseResult<RobotPtr> buildRobot(const char* urdf_file);
 ParseResult<RobotPtr> buildRobotFromString(const std::string& xml,
                                            const std::string& urdf_dir = "");
 
-// Serializes a robot to a URDF XML string.
-std::string exportRobotToString(const Robot& robot);
+// Serializes a robot to a URDF XML string, rebasing relative asset paths for target_dir
+// (defaults to robot.getUrdfDir() when target_dir is empty).
+std::string exportRobotToString(const Robot& robot, const std::string& target_dir = "");
 
 // Serializes a robot to a URDF file. Returns true if the file was written successfully.
 bool exportRobot(const Robot& robot, const std::string& out_filename);

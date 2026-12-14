@@ -589,6 +589,34 @@ void RenameJointCommand::execute() { renameJoint(old_name_, new_name_); }
 
 void RenameJointCommand::undo() { renameJoint(new_name_, old_name_); }
 
+UpdateMaterialTextureCommand::UpdateMaterialTextureCommand(
+    urdf::RobotPtr robot, std::string material_name, std::optional<std::string> old_file,
+    std::optional<std::string> old_resolved, std::optional<std::string> new_file,
+    std::optional<std::string> new_resolved, std::function<void()> post_action)
+    : robot_(std::move(robot)),
+      material_name_(std::move(material_name)),
+      old_file_(std::move(old_file)),
+      old_resolved_(std::move(old_resolved)),
+      new_file_(std::move(new_file)),
+      new_resolved_(std::move(new_resolved)),
+      post_action_(std::move(post_action)) {}
+
+void UpdateMaterialTextureCommand::apply(const std::optional<std::string>& file,
+                                         const std::optional<std::string>& resolved) {
+    if (!robot_) return;
+    auto& mats = robot_->getMutableMaterials();
+    auto it = mats.find(material_name_);
+    if (it == mats.end()) return;
+    it->second.texture_file = file;
+    it->second.resolved_texture_file = resolved;
+    robot_->reloadTexture(material_name_);
+    if (post_action_) post_action_();
+}
+
+void UpdateMaterialTextureCommand::execute() { apply(new_file_, new_resolved_); }
+
+void UpdateMaterialTextureCommand::undo() { apply(old_file_, old_resolved_); }
+
 RenameMaterialCommand::RenameMaterialCommand(urdf::RobotPtr& robot, const std::string& old_name,
                                              const std::string& new_name)
     : robot_(robot), old_name_(old_name), new_name_(new_name) {}
@@ -779,19 +807,21 @@ void UpdateGeometryMeshCommand::restoreMetadataAndClearModel(const std::string& 
 }
 
 void UpdateGeometryMeshCommand::execute() {
-    std::string base_dir = robot_ ? robot_->getUrdfDir() : "";
-    if (base_dir.empty() && !old_resolved_path_.empty()) {
-        base_dir = std::filesystem::path(old_resolved_path_).parent_path().string();
+    if (!ever_applied_) {
+        std::string base_dir = robot_ ? robot_->getUrdfDir() : "";
+        if (base_dir.empty() && !old_resolved_path_.empty()) {
+            base_dir = std::filesystem::path(old_resolved_path_).parent_path().string();
+        }
+        new_resolved_path_ =
+            new_filename_.empty() ? std::string{} : urdf::resolveFilePath(new_filename_, base_dir);
     }
-    const std::string resolved =
-        new_filename_.empty() ? std::string{} : urdf::resolveFilePath(new_filename_, base_dir);
-    if (replaceMesh(new_filename_, resolved)) {
+    if (replaceMesh(new_filename_, new_resolved_path_)) {
         applied_ = true;
         ever_applied_ = true;
     } else if (ever_applied_) {
         // Redo after the replacement file disappeared externally: still restore target metadata
         // and clear the stale model so history and dirty-state tracking stay symmetric with undo.
-        restoreMetadataAndClearModel(new_filename_, resolved);
+        restoreMetadataAndClearModel(new_filename_, new_resolved_path_);
         applied_ = true;
     } else {
         applied_ = false;

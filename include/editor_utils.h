@@ -6,9 +6,11 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <locale>
 #include <map>
 #include <optional>
@@ -386,5 +388,48 @@ inline std::map<std::string, float> parseJointPositionsYaml(const std::string& t
     }
     return out;
 }
+
+// Tracks at most one in-progress live widget edit by its widget ID so focus transitions
+// in any draw order (including clicking a widget drawn earlier in the same frame) always
+// commit the previous widget without consuming the newly activated widget's transaction.
+struct ActiveEditTracker {
+    uint32_t active_id = 0;
+    std::function<void()> commit;
+
+    // Returns true while an edit transaction is active.
+    explicit operator bool() const { return static_cast<bool>(commit); }
+
+    // Commits any prior transaction and installs a new one owned by id.
+    void begin(uint32_t id, std::function<void()> on_commit) {
+        flush();
+        active_id = id;
+        commit = std::move(on_commit);
+    }
+
+    // Invokes and clears the active transaction, if any.
+    void flush() {
+        if (!commit) return;
+        auto fn = std::move(commit);
+        commit = nullptr;
+        active_id = 0;
+        fn();
+    }
+
+    // Completes or cancels the active transaction only if id is still its owner.
+    void finish(uint32_t id, bool edited) {
+        if (active_id != id) return;
+        if (edited) {
+            flush();
+        } else {
+            clear();
+        }
+    }
+
+    // Discards the active transaction without invoking commit.
+    void clear() {
+        commit = nullptr;
+        active_id = 0;
+    }
+};
 
 }  // namespace editor

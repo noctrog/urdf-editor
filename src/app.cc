@@ -423,11 +423,7 @@ void App::draw() {
 }
 
 void App::commitActiveEdits() {
-    if (active_widget_commit_) {
-        auto commit = std::move(active_widget_commit_);
-        active_widget_commit_ = nullptr;
-        commit();
-    }
+    active_widget_edit_.flush();
     if (active_gizmo_commit_) {
         auto commit = std::move(active_gizmo_commit_);
         active_gizmo_commit_ = nullptr;
@@ -498,7 +494,7 @@ std::function<urdf::Origin*()> App::originResolverForSelection() const {
 }
 
 void App::newRobot() {
-    active_widget_commit_ = nullptr;
+    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
@@ -559,7 +555,7 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     new_robot->forwardKinematics();
 
     const std::string prev_disk_path = activeDiskPath();
-    active_widget_commit_ = nullptr;
+    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
@@ -591,7 +587,12 @@ bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
             reportLoadError(xacro_res.error, silent_errors, xacro_res.executable_not_found);
             return false;
         }
-        const std::string urdf_dir = std::filesystem::path(path).parent_path().string();
+        std::error_code dir_ec;
+        const std::filesystem::path abs_path = std::filesystem::absolute(path, dir_ec);
+        const std::string urdf_dir = (!dir_ec ? abs_path : std::filesystem::path(path))
+                                         .parent_path()
+                                         .lexically_normal()
+                                         .string();
         auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
         if (!res.value) {
             reportLoadError(res.error, silent_errors);
@@ -679,7 +680,7 @@ void App::pollAutoReload() {
     const std::string& path = activeDiskPath();
     if (path.empty() || command_buffer_.isDirty()) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || active_widget_commit_ ||
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || active_widget_edit_ ||
         ImGui::IsAnyItemActive()) {
         return;
     }
@@ -734,32 +735,18 @@ bool App::writeRobotToPath(const std::string& path) {
     if (!robot_) return false;
     commitActiveEdits();
 
-    // Snapshot relative asset paths before rebasing so a failed write leaves the robot unchanged.
-    const std::string target_dir = std::filesystem::path(path).parent_path().string();
-    const std::string old_dir = robot_->getUrdfDir();
-    std::vector<std::pair<std::shared_ptr<urdf::Mesh>, std::string>> saved_mesh_names;
-    std::vector<std::pair<std::string, std::optional<std::string>>> saved_tex_names;
-    const bool rebasing = !target_dir.empty() && target_dir != old_dir;
-    if (rebasing) {
-        robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
-            for (const auto& vis : link->link.visual) {
-                if (auto m = std::dynamic_pointer_cast<urdf::Mesh>(vis.geometry.type)) {
-                    saved_mesh_names.emplace_back(m, m->filename);
-                }
-            }
-            for (const auto& col : link->link.collision) {
-                if (auto m = std::dynamic_pointer_cast<urdf::Mesh>(col.geometry.type)) {
-                    saved_mesh_names.emplace_back(m, m->filename);
-                }
-            }
-        });
-        for (const auto& [name, mat] : robot_->getMaterials()) {
-            saved_tex_names.emplace_back(name, mat.texture_file);
-        }
-        robot_->rebaseRelativePaths(target_dir);
-    }
-
+    // exportRobot() rebases relative asset paths non-destructively for path's directory, so a
+    // failed write leaves robot_ completely untouched and undo/redo history stays intact.
     if (exportRobot(*robot_, path)) {
+        std::error_code dir_ec;
+        const std::filesystem::path abs_path = std::filesystem::absolute(path, dir_ec);
+        const std::string target_dir = (!dir_ec ? abs_path : std::filesystem::path(path))
+                                           .parent_path()
+                                           .lexically_normal()
+                                           .string();
+        if (!target_dir.empty()) {
+            robot_->setUrdfDir(target_dir);
+        }
         current_file_path_ = path;
         loaded_xacro_source_.clear();
         loaded_xacro_args_.clear();
@@ -771,18 +758,6 @@ bool App::writeRobotToPath(const std::string& path) {
         return true;
     }
 
-    if (rebasing) {
-        for (const auto& [mesh, orig_name] : saved_mesh_names) {
-            mesh->filename = orig_name;
-        }
-        auto& mats = robot_->getMutableMaterials();
-        for (const auto& [name, orig_tex] : saved_tex_names) {
-            if (auto it = mats.find(name); it != mats.end()) {
-                it->second.texture_file = orig_tex;
-            }
-        }
-        robot_->setUrdfDir(old_dir);
-    }
     save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
     pending_save_error_ = true;
     return false;
@@ -1212,7 +1187,7 @@ void App::refreshAnalysisCaches() {
 
 void App::cleanup() {
     // Release commands and robot GPU resources while the OpenGL context is still alive.
-    active_widget_commit_ = nullptr;
+    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();

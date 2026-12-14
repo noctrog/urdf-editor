@@ -263,7 +263,12 @@ urdf::RobotPtr loadRobotForCli(const Options& opt, std::string& error_out) {
             error_out = xres.error;
             return nullptr;
         }
-        const std::string urdf_dir = std::filesystem::path(opt.input_file).parent_path().string();
+        std::error_code dir_ec;
+        const std::filesystem::path abs_in = std::filesystem::absolute(opt.input_file, dir_ec);
+        const std::string urdf_dir = (!dir_ec ? abs_in : std::filesystem::path(opt.input_file))
+                                         .parent_path()
+                                         .lexically_normal()
+                                         .string();
         auto res = urdf::buildRobotFromString(xres.xml, urdf_dir);
         if (!res.value) {
             error_out = res.error;
