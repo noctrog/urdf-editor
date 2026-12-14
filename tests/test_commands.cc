@@ -266,7 +266,8 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and 
     UpdateGeometryMeshCommand rel_cmd(mesh, "meshes/part.stl", target, robot, shader, cpu_loader);
     rel_cmd.execute();
     CHECK(mesh->filename == "meshes/part.stl");
-    CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() ==
+          (urdf_dir / "meshes" / "part.stl").lexically_normal());
     CHECK(root->visual_models[0].meshCount == 1);
     CHECK(root->visual_models[0].materials[0].shader.id == 77);
 
@@ -274,11 +275,13 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and 
                                       shader, cpu_loader);
     pkg_cmd.execute();
     CHECK(mesh->filename == "package://test_pkg/meshes/arm.dae");
-    CHECK(mesh->resolved_path == (pkg_root / "meshes/arm.dae").string());
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() ==
+          (pkg_root / "meshes" / "arm.dae").lexically_normal());
 
     pkg_cmd.undo();
     CHECK(mesh->filename == "meshes/part.stl");
-    CHECK(mesh->resolved_path == (urdf_dir / "meshes/part.stl").string());
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() ==
+          (urdf_dir / "meshes" / "part.stl").lexically_normal());
     CHECK(root->visual_models[0].meshCount == 1);
 
     // Undoing back to an initially empty mesh restores the empty Model{} cleanly.

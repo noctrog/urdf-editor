@@ -113,7 +113,7 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
         fs::path dir = urdf_dir;
         while (!dir.empty()) {
             if (isRequestedPackage(dir, package_name)) {
-                return (dir / relative_path).string();
+                return (dir / relative_path).lexically_normal().string();
             }
             fs::path parent = dir.parent_path();
             if (parent == dir) break;
@@ -124,11 +124,11 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
         std::string resolved;
         forEachEnvPathEntry("ROS_PACKAGE_PATH", [&](const fs::path& root) {
             if (isRequestedPackage(root, package_name)) {
-                resolved = (root / relative_path).string();
+                resolved = (root / relative_path).lexically_normal().string();
                 return true;
             }
             if (isRequestedPackage(root / package_name, package_name)) {
-                resolved = (root / package_name / relative_path).string();
+                resolved = (root / package_name / relative_path).lexically_normal().string();
                 return true;
             }
             return false;
@@ -139,7 +139,7 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
         forEachEnvPathEntry("AMENT_PREFIX_PATH", [&](const fs::path& prefix) {
             fs::path pkg_dir = prefix / "share" / package_name;
             if (isRequestedPackage(pkg_dir, package_name)) {
-                resolved = (pkg_dir / relative_path).string();
+                resolved = (pkg_dir / relative_path).lexically_normal().string();
                 return true;
             }
             return false;
@@ -152,7 +152,7 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
         while (!dir.empty()) {
             fs::path sibling = dir / package_name;
             if (isRequestedPackage(sibling, package_name)) {
-                return (sibling / relative_path).string();
+                return (sibling / relative_path).lexically_normal().string();
             }
             fs::path parent = dir.parent_path();
             if (parent == dir) break;
