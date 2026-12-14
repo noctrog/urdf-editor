@@ -188,15 +188,6 @@ class App {
     // Runs an action immediately or after confirmation when the document is dirty.
     void guardUnsavedChanges(std::function<void()> action);
 
-    // Draws position and Euler-angle controls for an origin.
-    void originGui(urdf::Origin& origin, std::function<urdf::Origin*()> resolver);
-
-    // Draws create/edit/delete controls for an optional visual or collision name.
-    void menuName(std::optional<std::string>& name,
-                  const std::function<std::optional<std::string>*()>& resolver);
-    // Draws create/edit/delete controls for an optional visual or collision origin.
-    void menuOrigin(std::optional<urdf::Origin>& origin,
-                    const std::function<std::optional<urdf::Origin>*()>& resolver);
     // Draws material assignment controls for one visual element on link.
     void menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index);
     // Draws geometry type selector and dimension/mesh controls for a visual or collision slot.
@@ -355,23 +346,6 @@ class App {
     editor::ActiveEditTracker active_widget_edit_;
     std::function<void()> active_gizmo_commit_;
 
-    // Draws an undoable numeric input backed by an owning float* resolver.
-    void inputFloatUndoable(const char* label, float& value, std::function<float*()> resolver,
-                            float step = 0, float step_fast = 0, const char* fmt = "%.3f",
-                            std::function<void()> post_action = nullptr);
-    // Draws an undoable scalar input that converts radians <-> degrees when is_angular and
-    // bDisplayDegrees_ are both true, using stable "###id" ImGui labels.
-    void inputAngleUndoable(const char* base_label, const char* id, float& rad_value,
-                            std::function<float*()> resolver, bool is_angular,
-                            const char* deg_suffix = "deg", float step = 0, float step_fast = 0,
-                            std::function<void()> post_action = nullptr);
-    // Draws an undoable three-component input backed by an owning Vector3* resolver.
-    void inputFloat3Undoable(const char* label, Vector3& vec, std::function<Vector3*()> resolver,
-                             const char* fmt = "%.3f", std::function<void()> post_action = nullptr);
-    // Draws an undoable text input backed by an owning std::string* resolver and optional hint.
-    void inputTextUndoable(const char* label, std::string& str,
-                           std::function<std::string*()> resolver,
-                           std::function<void()> post_action = nullptr, const char* hint = nullptr);
     // Draws an undoable RGBA color editor backed by an owning Vector4* resolver.
     void inputColorEdit4Undoable(const char* label, Vector4& color,
                                  std::function<Vector4*()> resolver,

@@ -161,14 +161,14 @@ std::string resolveFilePath(const std::string& mesh_filename, const std::string&
 
         LOG_F(WARNING, "Could not find package '%s' for '%s', treating as relative to URDF dir",
               package_name.c_str(), mesh_filename.c_str());
-        return (fs::path(urdf_dir) / relative_path).string();
+        return (fs::path(urdf_dir) / relative_path).lexically_normal().string();
     }
 
     if (fs::path(mesh_filename).is_absolute()) {
         return mesh_filename;
     }
 
-    return (fs::path(urdf_dir) / mesh_filename).string();
+    return (fs::path(urdf_dir) / mesh_filename).lexically_normal().string();
 }
 
 // Parses <color> and <texture> child elements of mat_node into mat; returns an error string or "".

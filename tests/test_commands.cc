@@ -1173,7 +1173,7 @@ TEST_CASE("Save As to another directory preserves mesh and texture undo/redo ass
     cb.add(std::make_shared<UpdateMaterialTextureCommand>(
         robot, "paint", mat.texture_file, mat.resolved_texture_file, std::nullopt, std::nullopt));
     cb.execute();
-    CHECK(mesh->resolved_path == mesh_b.string());
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() == mesh_b.lexically_normal());
     CHECK_FALSE(robot->getMaterials().at("paint").texture_file.has_value());
 
     // 2. Save As into dir_b and update robot urdf_dir_.
@@ -1193,9 +1193,10 @@ TEST_CASE("Save As to another directory preserves mesh and texture undo/redo ass
     // must still resolve to dir_a/meshes/* and export as ../dir_a/meshes/*.
     cb.undo();  // restore texture a
     cb.undo();  // restore mesh a
-    CHECK(mesh->resolved_path == mesh_a.string());
-    CHECK(robot->getMaterials().at("paint").resolved_texture_file ==
-          std::optional<std::string>(tex_a.string()));
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() == mesh_a.lexically_normal());
+    REQUIRE(robot->getMaterials().at("paint").resolved_texture_file.has_value());
+    CHECK(fs::path(*robot->getMaterials().at("paint").resolved_texture_file).lexically_normal() ==
+          tex_a.lexically_normal());
     REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
     {
         auto r = urdf::buildRobot(saved_b.string().c_str());
@@ -1211,7 +1212,7 @@ TEST_CASE("Save As to another directory preserves mesh and texture undo/redo ass
     // 4. Redo mesh a -> b AFTER Save As into dir_b: cached new_resolved_path_ must still load
     // dir_a/meshes/b.stl (not look in dir_b/meshes/b.stl) and export as ../dir_a/meshes/b.stl.
     cb.redo();
-    CHECK(mesh->resolved_path == mesh_b.string());
+    CHECK(fs::path(mesh->resolved_path).lexically_normal() == mesh_b.lexically_normal());
     CHECK(root->visual_models[0].meshCount == 1);
     REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
     {

@@ -163,7 +163,7 @@ void App::drawMaterialEditor() {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("...##tex")) {
                     if (auto path = openTextureDialog()) {
-                        setTexture(std::move(*path));
+                        setTexture(std::move(path));
                     }
                 }
                 ImGui::SameLine();
@@ -173,7 +173,7 @@ void App::drawMaterialEditor() {
             } else {
                 if (ImGui::Button("Add Texture")) {
                     if (auto path = openTextureDialog()) {
-                        setTexture(std::move(*path));
+                        setTexture(std::move(path));
                     }
                 }
             }
