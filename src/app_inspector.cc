@@ -30,20 +30,6 @@ constexpr float kMaterialEditorReserveHeight = 200.0F;
 constexpr float kMinPropertiesHeight = 80.0F;
 constexpr float kMinGeometryDim = 0.001F;
 
-// Compares two editable property values for exact equality to avoid recording no-op commands.
-template <typename T>
-bool valuesEqual(const T& a, const T& b) {
-    if constexpr (std::is_same_v<T, Vector3>) {
-        return a.x == b.x && a.y == b.y && a.z == b.z;
-    } else if constexpr (std::is_same_v<T, Vector4>) {
-        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
-    } else if constexpr (std::is_same_v<T, urdf::Origin>) {
-        return valuesEqual(a.xyz, b.xyz) && valuesEqual(a.rpy, b.rpy);
-    } else {
-        return a == b;
-    }
-}
-
 // RAII guard for ImGui ID stack scoping across nodes and tabs.
 struct ScopedImGuiId {
     explicit ScopedImGuiId(const void* ptr) { ImGui::PushID(ptr); }
@@ -54,63 +40,45 @@ struct ScopedImGuiId {
     ScopedImGuiId& operator=(const ScopedImGuiId&) = delete;
 };
 
-// Attaches an ID-scoped commit transaction to the most recently submitted ImGui item.
-template <typename MakeCommitFn>
-void trackWidgetEdit(editor::ActiveEditTracker& tracker, MakeCommitFn&& make_commit) {
-    const auto id = static_cast<uint32_t>(ImGui::GetItemID());
-    if (ImGui::IsItemActivated()) {
-        tracker.begin(id, make_commit());
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        tracker.finish(id, /*edited=*/true);
-    } else if (ImGui::IsItemDeactivated()) {
-        tracker.finish(id, /*edited=*/false);
-    }
+// Computes a non-zero per-property coalescing key scoped by the current ImGui ID stack.
+uint64_t widgetMergeId(const char* label) {
+    const auto id = static_cast<uint64_t>(ImGui::GetID(label));
+    return id != 0 ? id : 1;
 }
 
 // Converts an optional post-action callable (or nullptr) into std::function only on commit.
 template <typename PostActionFn>
-std::function<void()> toPostAction(const PostActionFn& post_action) {
+std::function<void()> toPostAction(PostActionFn&& post_action) {
     if constexpr (std::is_same_v<std::decay_t<PostActionFn>, std::nullptr_t>) {
         return nullptr;
     } else {
-        return post_action;
+        return std::forward<PostActionFn>(post_action);
     }
 }
 
-// Wraps an ImGui widget with an ID-tracked active-edit transaction that survives selection changes.
-// ResolverFn and PostActionFn stay un-erased on idle frames so std::function is only allocated when
-// a widget is actually activated or committed.
+// Wraps an ImGui widget so every edit emits a coalesced UpdatePropertyCommand immediately.
+// ResolverFn and PostActionFn stay un-erased on idle frames so std::function is only allocated
+// when the widget actually reports a change.
 template <typename T, typename ResolverFn, typename DrawFn, typename PostActionFn = std::nullptr_t>
-void editUndoable(CommandBuffer& cmd_buf, editor::ActiveEditTracker& tracker, T& value,
-                  ResolverFn&& resolver, DrawFn&& draw, PostActionFn&& post_action = nullptr,
+void editUndoable(CommandBuffer& cmd_buf, uint64_t merge_id, T& value, ResolverFn&& resolver,
+                  DrawFn&& draw, PostActionFn&& post_action = nullptr,
                   void (*clamp)(T&) = nullptr) {
     T pre = value;
-    draw();
-    trackWidgetEdit(tracker, [&]() {
-        return [&cmd_buf, resolver = std::forward<ResolverFn>(resolver), pre = std::move(pre),
-                post_action = std::forward<PostActionFn>(post_action), clamp]() {
-            T* cur = nullptr;
-            if constexpr (std::is_same_v<std::decay_t<ResolverFn>, std::function<T*()>>) {
-                cur = resolver ? resolver() : nullptr;
-            } else {
-                cur = resolver();
-            }
-            if (cur) {
-                if (clamp) clamp(*cur);
-                if (!valuesEqual(*cur, pre)) {
-                    cmd_buf.add(std::make_shared<UpdatePropertyCommand<T>>(
-                        std::function<T*()>(resolver), pre, *cur, toPostAction(post_action)));
-                }
-            }
-        };
-    });
+    if (draw()) {
+        if (clamp) clamp(value);
+        if (!propertyValuesEqual(value, pre)) {
+            T next = value;
+            value = pre;
+            cmd_buf.add(std::make_shared<UpdatePropertyCommand<T>>(
+                std::function<T*()>(std::forward<ResolverFn>(resolver)), std::move(pre),
+                std::move(next), toPostAction(std::forward<PostActionFn>(post_action)), merge_id));
+        }
+    }
 }
 
 // Lightweight bundle of editor state for inspector-only undoable widget templates.
 struct InspectorContext {
     CommandBuffer& cmd_buf;
-    editor::ActiveEditTracker& tracker;
     const urdf::RobotPtr& robot;
     bool display_degrees;
 
@@ -119,8 +87,8 @@ struct InspectorContext {
                     float step_fast = 0, const char* fmt = "%.3f",
                     PostActionFn&& post_action = nullptr) const {
         editUndoable<float>(
-            cmd_buf, tracker, value, std::forward<ResolverFn>(resolver),
-            [&]() { ImGui::InputFloat(label, &value, step, step_fast, fmt); },
+            cmd_buf, widgetMergeId(label), value, std::forward<ResolverFn>(resolver),
+            [&]() { return ImGui::InputFloat(label, &value, step, step_fast, fmt); },
             std::forward<PostActionFn>(post_action));
     }
 
@@ -132,13 +100,15 @@ struct InspectorContext {
         const std::string label = use_deg ? fmt::format("{} ({})###{}", base_label, deg_suffix, id)
                                           : fmt::format("{}###{}", base_label, id);
         editUndoable<float>(
-            cmd_buf, tracker, rad_value, std::forward<ResolverFn>(resolver),
+            cmd_buf, widgetMergeId(label.c_str()), rad_value, std::forward<ResolverFn>(resolver),
             [&]() {
                 float display = editor::radiansToDisplayAngle(rad_value, use_deg);
                 if (ImGui::InputFloat(label.c_str(), &display, step, step_fast,
                                       use_deg ? "%.2f" : "%.3f")) {
                     rad_value = editor::displayAngleToRadians(display, use_deg);
+                    return true;
                 }
+                return false;
             },
             std::forward<PostActionFn>(post_action));
     }
@@ -147,8 +117,8 @@ struct InspectorContext {
     void inputFloat3(const char* label, Vector3& vec, ResolverFn&& resolver,
                      const char* fmt = "%.3f", PostActionFn&& post_action = nullptr) const {
         editUndoable<Vector3>(
-            cmd_buf, tracker, vec, std::forward<ResolverFn>(resolver),
-            [&]() { ImGui::InputFloat3(label, &vec.x, fmt); },
+            cmd_buf, widgetMergeId(label), vec, std::forward<ResolverFn>(resolver),
+            [&]() { return ImGui::InputFloat3(label, &vec.x, fmt); },
             std::forward<PostActionFn>(post_action));
     }
 
@@ -156,13 +126,12 @@ struct InspectorContext {
     void inputText(const char* label, std::string& str, ResolverFn&& resolver,
                    PostActionFn&& post_action = nullptr, const char* hint = nullptr) const {
         editUndoable<std::string>(
-            cmd_buf, tracker, str, std::forward<ResolverFn>(resolver),
+            cmd_buf, widgetMergeId(label), str, std::forward<ResolverFn>(resolver),
             [&]() {
                 if (hint) {
-                    ImGui::InputTextWithHint(label, hint, &str);
-                } else {
-                    ImGui::InputText(label, &str);
+                    return ImGui::InputTextWithHint(label, hint, &str);
                 }
+                return ImGui::InputText(label, &str);
             },
             std::forward<PostActionFn>(post_action));
     }
@@ -174,27 +143,23 @@ struct InspectorContext {
                 if (robot) robot->forwardKinematics();
             };
 
-            auto editOriginField = [&](auto&& draw_fn) {
-                editUndoable<urdf::Origin>(
-                    cmd_buf, tracker, origin, resolver,
-                    [&]() {
-                        if (draw_fn() && robot) robot->forwardKinematics();
-                    },
-                    fk);
-            };
-
-            editOriginField([&]() { return ImGui::InputFloat3("Position", &origin.xyz.x); });
-            editOriginField([&]() {
-                Vector3 disp_rpy = editor::radiansToDisplayAngles(origin.rpy, display_degrees);
-                const char* label =
-                    display_degrees ? "Orientation (deg)###ori_rpy" : "Orientation (rad)###ori_rpy";
-                const char* fmt = display_degrees ? "%.2f" : "%.3f";
-                if (ImGui::InputFloat3(label, &disp_rpy.x, fmt)) {
-                    origin.rpy = editor::displayAnglesToRadians(disp_rpy, display_degrees);
-                    return true;
-                }
-                return false;
-            });
+            editUndoable<urdf::Origin>(
+                cmd_buf, widgetMergeId("Position"), origin, resolver,
+                [&]() { return ImGui::InputFloat3("Position", &origin.xyz.x); }, fk);
+            editUndoable<urdf::Origin>(
+                cmd_buf, widgetMergeId("###ori_rpy"), origin, resolver,
+                [&]() {
+                    Vector3 disp_rpy = editor::radiansToDisplayAngles(origin.rpy, display_degrees);
+                    const char* label = display_degrees ? "Orientation (deg)###ori_rpy"
+                                                        : "Orientation (rad)###ori_rpy";
+                    const char* fmt = display_degrees ? "%.2f" : "%.3f";
+                    if (ImGui::InputFloat3(label, &disp_rpy.x, fmt)) {
+                        origin.rpy = editor::displayAnglesToRadians(disp_rpy, display_degrees);
+                        return true;
+                    }
+                    return false;
+                },
+                fk);
 
             ImGui::TreePop();
         }
@@ -262,7 +227,8 @@ struct InspectorContext {
                     auto old_val = *opt;
                     cmd_buf.add(std::make_shared<UpdatePropertyCommand<std::optional<T>>>(
                         std::function<std::optional<T>*()>(std::forward<ResolverFn>(resolver)),
-                        old_val, std::nullopt, toPostAction(post_action)));
+                        old_val, std::nullopt,
+                        toPostAction(std::forward<PostActionFn>(post_action))));
                 }
                 ImGui::TreePop();
             }
@@ -270,7 +236,8 @@ struct InspectorContext {
             if (ImGui::Button(create_label)) {
                 cmd_buf.add(std::make_shared<UpdatePropertyCommand<std::optional<T>>>(
                     std::function<std::optional<T>*()>(std::forward<ResolverFn>(resolver)),
-                    std::nullopt, std::move(default_value), toPostAction(post_action)));
+                    std::nullopt, std::move(default_value),
+                    toPostAction(std::forward<PostActionFn>(post_action))));
             }
         }
     }
@@ -280,7 +247,7 @@ struct InspectorContext {
 
 void App::drawRobotTree() {
     if (robot_) {
-        InspectorContext ctx{command_buffer_, active_widget_edit_, robot_, bDisplayDegrees_};
+        InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
         auto robot = robot_;
         ctx.inputText(
             "Robot##robot_name", robot->getMutableName(),
@@ -551,7 +518,7 @@ void App::drawSideMenu() {
 }
 
 void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
-    InspectorContext ctx{command_buffer_, active_widget_edit_, robot_, bDisplayDegrees_};
+    InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
     selected_origin_ref_ = {urdf::OriginRef::Kind::kInertial, 0};
     if (auto& inertial = link_node->link.inertial) {
         ctx.inputFloat("Mass", inertial->mass, [link_node]() -> float* {
@@ -665,7 +632,7 @@ void App::menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i) {
                                                       : nullptr;
     };
 
-    InspectorContext ctx{command_buffer_, active_widget_edit_, robot_, bDisplayDegrees_};
+    InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
     ctx.optionalName(col.name, name_resolver);
     ctx.optionalOrigin(col.origin, origin_resolver);
     menuGeometry(ModelTarget{link_node, false, idx});
@@ -755,8 +722,7 @@ void App::drawNodeProperties() {
                                    ? &link_node->link.visual[idx].origin
                                    : nullptr;
                     };
-                    InspectorContext ctx{command_buffer_, active_widget_edit_, robot_,
-                                         bDisplayDegrees_};
+                    InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
                     ctx.optionalName(vis.name, name_resolver);
                     ctx.optionalOrigin(vis.origin, origin_resolver);
                     menuGeometry(ModelTarget{link_node, true, idx});
@@ -905,7 +871,7 @@ void App::drawNodeProperties() {
         ImGui::Text("Parent link: %s", parent_link ? parent_link->link.name.c_str() : "(none)");
         ImGui::Text("Child link: %s", joint_node->child->link.name.c_str());
 
-        InspectorContext ctx{command_buffer_, active_widget_edit_, robot_, bDisplayDegrees_};
+        InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
         ctx.optionalOrigin(
             joint_node->joint.origin,
             [joint_node]() -> std::optional<urdf::Origin>* { return &joint_node->joint.origin; });
@@ -1170,9 +1136,10 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 0:
                     if (auto box = std::dynamic_pointer_cast<urdf::Box>(type)) {
                         editUndoable<Vector3>(
-                            command_buffer_, active_widget_edit_, box->size,
+                            command_buffer_, widgetMergeId("Size"), box->size,
                             [box]() { return &box->size; },
-                            [&]() { ImGui::InputFloat3("Size", &box->size.x, "%.3f"); }, rebuild,
+                            [&]() { return ImGui::InputFloat3("Size", &box->size.x, "%.3f"); },
+                            rebuild,
                             [](Vector3& s) {
                                 s.x = std::max(s.x, kMinGeometryDim);
                                 s.y = std::max(s.y, kMinGeometryDim);
@@ -1183,17 +1150,19 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 1:
                     if (auto cylinder = std::dynamic_pointer_cast<urdf::Cylinder>(type)) {
                         editUndoable<float>(
-                            command_buffer_, active_widget_edit_, cylinder->radius,
+                            command_buffer_, widgetMergeId("Radius"), cylinder->radius,
                             [cylinder]() { return &cylinder->radius; },
                             [&]() {
-                                ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F, "%.3f");
+                                return ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F,
+                                                         "%.3f");
                             },
                             rebuild, clamp_dim);
                         editUndoable<float>(
-                            command_buffer_, active_widget_edit_, cylinder->length,
+                            command_buffer_, widgetMergeId("Length"), cylinder->length,
                             [cylinder]() { return &cylinder->length; },
                             [&]() {
-                                ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F, "%.3f");
+                                return ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F,
+                                                         "%.3f");
                             },
                             rebuild, clamp_dim);
                     }
@@ -1201,10 +1170,11 @@ void App::menuGeometry(const ModelTarget& target) {
                 case 2:
                     if (auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(type)) {
                         editUndoable<float>(
-                            command_buffer_, active_widget_edit_, sphere->radius,
+                            command_buffer_, widgetMergeId("Radius"), sphere->radius,
                             [sphere]() { return &sphere->radius; },
                             [&]() {
-                                ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F, "%.3f");
+                                return ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F,
+                                                         "%.3f");
                             },
                             rebuild, clamp_dim);
                     }
@@ -1231,30 +1201,24 @@ void App::menuGeometry(const ModelTarget& target) {
                             }
                         }
                         {
-                            std::string pre = gmesh->filename;
-                            ImGui::InputText("Filename", &gmesh->filename,
-                                             ImGuiInputTextFlags_EnterReturnsTrue);
-                            trackWidgetEdit(active_widget_edit_, [&]() {
-                                return [this, gmesh, pre = std::move(pre), target, robot = robot_,
-                                        shader = shader_]() {
-                                    std::string new_name = gmesh->filename;
-                                    gmesh->filename = pre;
-                                    if (new_name != pre) {
-                                        auto mesh_ref = gmesh;
-                                        command_buffer_.add(
-                                            std::make_shared<UpdateGeometryMeshCommand>(
-                                                mesh_ref, new_name, target, robot, shader));
-                                    }
-                                };
-                            });
+                            // Edit into a local draft so disk loading runs only on Enter or blur
+                            // without mutating gmesh->filename out-of-band.
+                            std::string filename_buf = gmesh->filename;
+                            if (ImGui::InputText("Filename", &filename_buf,
+                                                 ImGuiInputTextFlags_EnterReturnsTrue) ||
+                                ImGui::IsItemDeactivatedAfterEdit()) {
+                                if (filename_buf != gmesh->filename) {
+                                    command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
+                                        gmesh, filename_buf, target, robot_, shader_));
+                                }
+                            }
                         }
                         auto update_scale = [robot = robot_]() {
                             if (robot) {
                                 robot->forwardKinematics();
                             }
                         };
-                        InspectorContext ctx{command_buffer_, active_widget_edit_, robot_,
-                                             bDisplayDegrees_};
+                        InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
                         ctx.inputFloat3(
                             "Scale", gmesh->scale, [gmesh]() { return &gmesh->scale; }, "%.3f",
                             update_scale);
@@ -1277,13 +1241,14 @@ void App::inputColorEdit4Undoable(const char* label, Vector4& color,
                                   std::function<Vector4*()> resolver,
                                   std::function<void()> post_action) {
     editUndoable<Vector4>(
-        command_buffer_, active_widget_edit_, color, std::move(resolver),
+        command_buffer_, widgetMergeId(label), color, std::move(resolver),
         [&]() {
             float c[4] = {color.x, color.y, color.z, color.w};
             if (ImGui::ColorEdit4(label, c, ImGuiColorEditFlags_Float)) {
                 color = Vector4{c[0], c[1], c[2], c[3]};
-                if (post_action) post_action();
+                return true;
             }
+            return false;
         },
-        post_action);
+        std::move(post_action));
 }

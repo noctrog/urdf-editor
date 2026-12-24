@@ -391,6 +391,11 @@ void App::drawMenu() {
         ImGui::EndPopup();
     }
 
+    // Seal property-edit command coalescing once no widget or popup is actively being edited.
+    if (!ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        command_buffer_.breakMerge();
+    }
+
     rlImGuiEnd();
 }
 
@@ -423,13 +428,13 @@ void App::draw() {
 }
 
 void App::commitActiveEdits() {
-    active_widget_edit_.flush();
     if (active_gizmo_commit_) {
         auto commit = std::move(active_gizmo_commit_);
         active_gizmo_commit_ = nullptr;
         commit();
     }
     command_buffer_.execute();
+    command_buffer_.breakMerge();
 }
 
 void App::guardUnsavedChanges(std::function<void()> action) {
@@ -494,7 +499,6 @@ std::function<urdf::Origin*()> App::originResolverForSelection() const {
 }
 
 void App::newRobot() {
-    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
@@ -555,7 +559,6 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     new_robot->forwardKinematics();
 
     const std::string prev_disk_path = activeDiskPath();
-    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();
@@ -680,8 +683,7 @@ void App::pollAutoReload() {
     const std::string& path = activeDiskPath();
     if (path.empty() || command_buffer_.isDirty()) return;
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || active_widget_edit_ ||
-        ImGui::IsAnyItemActive()) {
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || ImGui::IsAnyItemActive()) {
         return;
     }
 
@@ -1187,7 +1189,6 @@ void App::refreshAnalysisCaches() {
 
 void App::cleanup() {
     // Release commands and robot GPU resources while the OpenGL context is still alive.
-    active_widget_edit_.clear();
     active_gizmo_commit_ = nullptr;
     clearSelection();
     command_buffer_.reset();

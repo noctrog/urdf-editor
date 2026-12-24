@@ -1,7 +1,6 @@
 #pragma once
 
 #include <command.h>
-#include <editor_utils.h>
 #include <platform_gestures.h>
 #include <raygizmo.h>
 #include <raylib.h>
@@ -339,11 +338,10 @@ class App {
 
     RGizmo gizmo_;
 
-    // Tracks active gizmo snap state and unified live-edit commit transactions.
+    // Tracks active gizmo snap state and live gizmo drag commit transaction.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
     std::optional<urdf::Origin> gizmo_unsnapped_origin_;
     bool prev_gizmo_snap_ = false;
-    editor::ActiveEditTracker active_widget_edit_;
     std::function<void()> active_gizmo_commit_;
 
     // Draws an undoable RGBA color editor backed by an owning Vector4* resolver.

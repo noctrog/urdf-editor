@@ -6,6 +6,35 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <type_traits>
+#include <utility>
+
+namespace detail {
+
+template <typename T, typename = void>
+struct HasEqualityOp : std::false_type {};
+
+template <typename T>
+struct HasEqualityOp<T, std::void_t<decltype(std::declval<const T&>() == std::declval<const T&>())>>
+    : std::true_type {};
+
+}  // namespace detail
+
+// Compares two editable property values for exact equality (supporting raylib vector/Origin types).
+template <typename T>
+inline bool propertyValuesEqual(const T& a, const T& b) {
+    if constexpr (std::is_same_v<T, Vector3>) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    } else if constexpr (std::is_same_v<T, Vector4>) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+    } else if constexpr (std::is_same_v<T, urdf::Origin>) {
+        return propertyValuesEqual(a.xyz, b.xyz) && propertyValuesEqual(a.rpy, b.rpy);
+    } else if constexpr (detail::HasEqualityOp<T>::value) {
+        return a == b;
+    } else {
+        return false;
+    }
+}
 
 // Represents a reversible editor operation.
 //
@@ -18,6 +47,11 @@ class Command {
     virtual void execute() = 0;
     // Restores the state that existed before execute().
     virtual void undo() = 0;
+    // Attempts to absorb a consecutive compatible edit into this command; returns true if merged.
+    virtual bool mergeWith(const Command& /*other*/) { return false; }
+    // Returns true if this command has no net effect (e.g., after coalescing back to its initial
+    // value) and can be dropped from history.
+    virtual bool isNoOp() const { return false; }
 };
 
 using CommandPtr = std::shared_ptr<Command>;
@@ -48,18 +82,21 @@ class UpdatePropertyCommand : public Command {
     using TargetResolver = std::function<T*()>;
 
     // Constructs a command using a dynamic resolver safe across container reallocations.
+    // A non-zero merge_id enables coalescing consecutive edits to the same property into one undo
+    // entry while the merge window is open.
     UpdatePropertyCommand(TargetResolver resolve_target, T old_value, T new_value,
-                          std::function<void()> post_action = nullptr)
+                          std::function<void()> post_action = nullptr, uint64_t merge_id = 0)
         : resolve_target_(std::move(resolve_target)),
           old_value_(std::move(old_value)),
           new_value_(std::move(new_value)),
-          post_action_(std::move(post_action)) {}
+          post_action_(std::move(post_action)),
+          merge_id_(merge_id) {}
 
     // Constructs a command binding directly to a stable target reference.
     UpdatePropertyCommand(T& target, T old_value, T new_value,
-                          std::function<void()> post_action = nullptr)
+                          std::function<void()> post_action = nullptr, uint64_t merge_id = 0)
         : UpdatePropertyCommand([&target]() { return &target; }, std::move(old_value),
-                                std::move(new_value), std::move(post_action)) {}
+                                std::move(new_value), std::move(post_action), merge_id) {}
 
     void execute() override {
         if (T* target = resolve_target_ ? resolve_target_() : nullptr) {
@@ -73,12 +110,26 @@ class UpdatePropertyCommand : public Command {
             if (post_action_) post_action_();
         }
     }
+    bool mergeWith(const Command& other) override {
+        if (merge_id_ == 0) return false;
+        const auto* next = dynamic_cast<const UpdatePropertyCommand<T>*>(&other);
+        if (!next || next->merge_id_ != merge_id_) return false;
+        new_value_ = next->new_value_;
+        if (next->post_action_) {
+            post_action_ = next->post_action_;
+        }
+        return true;
+    }
+    bool isNoOp() const override {
+        return merge_id_ != 0 && propertyValuesEqual(old_value_, new_value_);
+    }
 
    private:
     TargetResolver resolve_target_;
     T old_value_;
     T new_value_;
     std::function<void()> post_action_;
+    uint64_t merge_id_ = 0;
 };
 
 // Maintains the undo/redo history and the document's saved-state marker.
@@ -109,6 +160,9 @@ class CommandBuffer {
     void setSavePoint();
     // Drops all command history and marks the result as saved.
     void reset();
+    // Seals the current coalescing window so future edits start a separate undo entry.
+    // If commands are already queued, they still coalesce on the next execute() before sealing.
+    void breakMerge();
     // Returns a monotonic revision counter incremented whenever history mutates state.
     uint64_t revision() const;
 
@@ -118,6 +172,8 @@ class CommandBuffer {
     size_t current_command_;
     // Unset when an edit branches off after undoing past the last save point.
     std::optional<size_t> save_point_{0};
+    bool merge_open_ = false;
+    bool seal_merge_after_execute_ = false;
     uint64_t revision_ = 0;
 };
 

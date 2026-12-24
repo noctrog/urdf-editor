@@ -1229,3 +1229,114 @@ TEST_CASE("Save As to another directory preserves mesh and texture undo/redo ass
 
     fs::remove_all(base, ec);
 }
+
+TEST_CASE("CommandBuffer coalesces multi-axis property edits and respects boundaries") {
+    CommandBuffer cb;
+    auto box = std::make_shared<urdf::Box>(Vector3{1.0F, 1.0F, 1.0F});
+    int rebuild_count = 0;
+    auto rebuild = [&]() { ++rebuild_count; };
+    auto resolver = [box]() { return &box->size; };
+    constexpr uint64_t kSizeMergeId = 42;
+    constexpr uint64_t kOtherMergeId = 99;
+
+    // Sequential edits across X -> Y -> Z (Issue #18 InputFloat3 workflow) each invoke
+    // post_action live while coalescing into a single undoable history entry.
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{1.0F, 1.0F, 1.0F}, Vector3{0.6F, 1.0F, 1.0F}, rebuild, kSizeMergeId));
+    cb.execute();
+    CHECK(rebuild_count == 1);
+    CHECK(box->size.x == doctest::Approx(0.6F));
+    CHECK(cb.isDirty());
+
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{0.6F, 1.0F, 1.0F}, Vector3{0.6F, 0.4F, 1.0F}, rebuild, kSizeMergeId));
+    cb.execute();
+    CHECK(rebuild_count == 2);
+    CHECK(box->size.y == doctest::Approx(0.4F));
+
+    // Queue final Z edit and seal on the same frame (e.g. final keystroke + Enter):
+    // Z must still coalesce into X/Y before sealing the window for subsequent edits.
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{0.6F, 0.4F, 1.0F}, Vector3{0.6F, 0.4F, 0.2F}, rebuild, kSizeMergeId));
+    cb.breakMerge();
+    cb.execute();
+    CHECK(rebuild_count == 3);
+    CHECK(box->size.z == doctest::Approx(0.2F));
+
+    // A single undo reverts all three axes back to (1, 1, 1) and rebuilds.
+    cb.undo();
+    CHECK(rebuild_count == 4);
+    CHECK(box->size.x == doctest::Approx(1.0F));
+    CHECK(box->size.y == doctest::Approx(1.0F));
+    CHECK(box->size.z == doctest::Approx(1.0F));
+    CHECK_FALSE(cb.isDirty());
+    CHECK_FALSE(cb.canUndo());
+
+    // Redo restores (0.6, 0.4, 0.2) and rebuilds.
+    cb.redo();
+    CHECK(rebuild_count == 5);
+    CHECK(box->size.x == doctest::Approx(0.6F));
+    CHECK(box->size.y == doctest::Approx(0.4F));
+    CHECK(box->size.z == doctest::Approx(0.2F));
+    CHECK(cb.isDirty());
+
+    // Editing again after the sealed merge window starts a separate undo entry.
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{0.6F, 0.4F, 0.2F}, Vector3{0.8F, 0.4F, 0.2F}, rebuild, kSizeMergeId));
+    cb.execute();
+    cb.undo();
+    CHECK(box->size.x == doctest::Approx(0.6F));
+    CHECK(cb.canUndo());
+
+    // Never merge across a save point: save at (0.6, 0.4, 0.2), then edit with same merge ID.
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{0.6F, 0.4F, 0.2F}, Vector3{0.9F, 0.4F, 0.2F}, rebuild, kSizeMergeId));
+    cb.execute();
+    CHECK(cb.isDirty());
+
+    // Round-tripping back to the original value inside an open merge drops the no-op command.
+    cb.add(std::make_shared<UpdatePropertyCommand<Vector3>>(
+        resolver, Vector3{0.9F, 0.4F, 0.2F}, Vector3{0.6F, 0.4F, 0.2F}, rebuild, kSizeMergeId));
+    cb.execute();
+    CHECK_FALSE(cb.isDirty());
+    CHECK(box->size.x == doctest::Approx(0.6F));
+
+    // Distinct merge IDs (e.g. Friction vs Damping) never coalesce.
+    float damping = 0.0F;
+    float friction = 0.0F;
+    cb.add(
+        std::make_shared<UpdatePropertyCommand<float>>(damping, 0.0F, 1.0F, nullptr, kSizeMergeId));
+    cb.execute();
+    cb.add(std::make_shared<UpdatePropertyCommand<float>>(friction, 0.0F, 2.0F, nullptr,
+                                                          kOtherMergeId));
+    cb.execute();
+    cb.undo();
+    CHECK(friction == doctest::Approx(0.0F));
+    CHECK(damping == doctest::Approx(1.0F));
+    cb.undo();
+    CHECK(damping == doctest::Approx(0.0F));
+}
+
+TEST_CASE("CommandBuffer::execute ignores re-entrant execute calls safely") {
+    CommandBuffer cb;
+    int executions = 0;
+
+    struct ReentrantCmd : Command {
+        CommandBuffer& cb;
+        int& count;
+        ReentrantCmd(CommandBuffer& c, int& n) : cb(c), count(n) {}
+        void execute() override {
+            ++count;
+            cb.execute();
+        }
+        void undo() override { --count; }
+    };
+
+    cb.add(std::make_shared<ReentrantCmd>(cb, executions));
+    cb.execute();
+    CHECK(executions == 1);
+    cb.undo();
+    CHECK(executions == 0);
+}

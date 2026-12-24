@@ -134,6 +134,10 @@ void CommandBuffer::add(CommandPtr command) {
 void CommandBuffer::execute() {
     if (new_commands_.empty()) return;
 
+    // Move queued commands out before executing so re-entrant calls cannot replay them.
+    auto pending = std::move(new_commands_);
+    new_commands_.clear();
+
     // A new edit after undo creates a new branch, so the abandoned redo branch
     // can no longer be reached.
     if (current_command_ < executed_commands_.size()) {
@@ -143,15 +147,33 @@ void CommandBuffer::execute() {
         if (save_point_ && *save_point_ > current_command_) {
             save_point_.reset();
         }
+        merge_open_ = false;
     }
 
-    for (const auto& command : new_commands_) {
+    for (const auto& command : pending) {
         command->execute();
-        executed_commands_.push_back(command);
+        // Coalesce consecutive edits from the same active widget session unless merging would
+        // cross the saved state boundary.
+        const bool at_save_point =
+            save_point_.has_value() && *save_point_ == executed_commands_.size();
+        if (merge_open_ && !executed_commands_.empty() && !at_save_point &&
+            executed_commands_.back()->mergeWith(*command)) {
+            if (executed_commands_.back()->isNoOp()) {
+                executed_commands_.pop_back();
+                merge_open_ = false;
+            }
+        } else {
+            executed_commands_.push_back(command);
+            merge_open_ = true;
+        }
+    }
+
+    if (seal_merge_after_execute_) {
+        merge_open_ = false;
+        seal_merge_after_execute_ = false;
     }
 
     current_command_ = executed_commands_.size();
-    new_commands_.clear();
     ++revision_;
 }
 
@@ -160,6 +182,8 @@ void CommandBuffer::undo() {
 
     executed_commands_[current_command_ - 1]->undo();
     current_command_--;
+    merge_open_ = false;
+    seal_merge_after_execute_ = false;
     ++revision_;
 }
 
@@ -168,6 +192,8 @@ void CommandBuffer::redo() {
 
     executed_commands_[current_command_]->execute();
     current_command_++;
+    merge_open_ = false;
+    seal_merge_after_execute_ = false;
     ++revision_;
 }
 
@@ -179,14 +205,29 @@ bool CommandBuffer::isDirty() const {
     return !new_commands_.empty() || !save_point_.has_value() || current_command_ != *save_point_;
 }
 
-void CommandBuffer::setSavePoint() { save_point_ = current_command_; }
+void CommandBuffer::setSavePoint() {
+    save_point_ = current_command_;
+    merge_open_ = false;
+    seal_merge_after_execute_ = false;
+}
 
 void CommandBuffer::reset() {
     executed_commands_.clear();
     new_commands_.clear();
     current_command_ = 0;
     save_point_ = 0;
+    merge_open_ = false;
+    seal_merge_after_execute_ = false;
     ++revision_;
+}
+
+void CommandBuffer::breakMerge() {
+    if (new_commands_.empty()) {
+        merge_open_ = false;
+        seal_merge_after_execute_ = false;
+    } else {
+        seal_merge_after_execute_ = true;
+    }
 }
 
 uint64_t CommandBuffer::revision() const { return revision_; }
