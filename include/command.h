@@ -5,11 +5,18 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 namespace detail {
+
+template <typename T>
+struct IsOptional : std::false_type {};
+
+template <typename T>
+struct IsOptional<std::optional<T>> : std::true_type {};
 
 template <typename T, typename = void>
 struct HasEqualityOp : std::false_type {};
@@ -29,6 +36,10 @@ inline bool propertyValuesEqual(const T& a, const T& b) {
         return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
     } else if constexpr (std::is_same_v<T, urdf::Origin>) {
         return propertyValuesEqual(a.xyz, b.xyz) && propertyValuesEqual(a.rpy, b.rpy);
+    } else if constexpr (detail::IsOptional<T>::value) {
+        if (!a && !b) return true;
+        if (!a || !b) return false;
+        return propertyValuesEqual(*a, *b);
     } else if constexpr (detail::HasEqualityOp<T>::value) {
         return a == b;
     } else {
