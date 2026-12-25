@@ -226,3 +226,50 @@ TEST_CASE("editor::jointMotionRange handles locked, normal, continuous, and inva
     CHECK(r_bad.min == doctest::Approx(-1.5F));
     CHECK(r_bad.max == doctest::Approx(1.5F));
 }
+
+TEST_CASE("editor::robotContainsNode and isOriginRefValidForNode reconcile detached tree state") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto arm = std::make_shared<urdf::LinkNode>(urdf::Link("arm"), nullptr);
+    auto joint =
+        std::make_shared<urdf::JointNode>(urdf::Joint("j1", "base", "arm", "fixed"), root, arm);
+    arm->parent = joint;
+    root->children.push_back(joint);
+
+    auto orphan = std::make_shared<urdf::LinkNode>(urdf::Link("orphan"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    CHECK(editor::robotContainsNode(*robot, root));
+    CHECK(editor::robotContainsNode(*robot, joint));
+    CHECK(editor::robotContainsNode(*robot, arm));
+    CHECK_FALSE(editor::robotContainsNode(*robot, orphan));
+    CHECK_FALSE(editor::robotContainsNode(*robot, nullptr));
+
+    // Detaching joint removes both the joint and its child subtree from membership.
+    root->children.clear();
+    CHECK(editor::robotContainsNode(*robot, root));
+    CHECK_FALSE(editor::robotContainsNode(*robot, joint));
+    CHECK_FALSE(editor::robotContainsNode(*robot, arm));
+
+    // OriginRef validation tracks visual/collision bounds and inertial presence.
+    urdf::OriginRef vis_ref{urdf::OriginRef::Kind::kVisual, 0};
+    urdf::OriginRef col_ref{urdf::OriginRef::Kind::kCollision, 0};
+    urdf::OriginRef in_ref{urdf::OriginRef::Kind::kInertial, 0};
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, vis_ref));
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, col_ref));
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, in_ref));
+    CHECK_FALSE(editor::isOriginRefValidForNode(joint, vis_ref));
+
+    root->link.visual.emplace_back();
+    root->link.collision.emplace_back();
+    root->link.inertial = urdf::Inertial{};
+    CHECK(editor::isOriginRefValidForNode(root, vis_ref));
+    CHECK(editor::isOriginRefValidForNode(root, col_ref));
+    CHECK(editor::isOriginRefValidForNode(root, in_ref));
+
+    root->link.visual.clear();
+    root->link.collision.clear();
+    root->link.inertial.reset();
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, vis_ref));
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, col_ref));
+    CHECK_FALSE(editor::isOriginRefValidForNode(root, in_ref));
+}

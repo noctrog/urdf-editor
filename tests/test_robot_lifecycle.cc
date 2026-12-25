@@ -9,7 +9,7 @@
 
 namespace {
 
-Model makeCpuOnlyModel() {
+OwnedModel makeCpuOnlyModel() {
     Model model{};
     model.transform = MatrixIdentity();
     model.meshCount = 1;
@@ -22,11 +22,11 @@ Model makeCpuOnlyModel() {
     model.materials[0] = LoadMaterialDefault();
     model.meshMaterial = static_cast<int*>(RL_CALLOC(1, sizeof(int)));
     model.meshMaterial[0] = 0;
-    return model;
+    return OwnedModel(model);
 }
 
 struct CpuMockGeometry : public urdf::GeometryType {
-    Model generateGeometry() override { return makeCpuOnlyModel(); }
+    OwnedModel generateGeometry() override { return makeCpuOnlyModel(); }
     urdf::GeometryTypePtr clone() const override { return std::make_shared<CpuMockGeometry>(); }
 };
 
@@ -111,10 +111,7 @@ TEST_CASE("DeleteJointCommand executed and destroyed unloads subtree models and 
     urdf::JointNodeWeakPtr w_joint2 = joint2;
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
-    urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRef origin_ref;
-
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot);
     joint1.reset();
     child1.reset();
     joint2.reset();
@@ -143,10 +140,7 @@ TEST_CASE("DeleteJointCommand executed, undone, and destroyed keeps subtree mode
     urdf::LinkNodeWeakPtr w_child1 = child1;
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
-    urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRef origin_ref;
-
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot);
     cmd->execute();
     cmd->undo();
     cmd.reset();
@@ -160,7 +154,6 @@ TEST_CASE("DeleteJointCommand executed, undone, and destroyed keeps subtree mode
     CHECK_FALSE(w_child1.expired());
     CHECK_FALSE(w_grandchild.expired());
 
-    selected.reset();
     root.reset();
     joint1.reset();
     child1.reset();
@@ -172,7 +165,7 @@ TEST_CASE("DeleteJointCommand executed, undone, and destroyed keeps subtree mode
     CHECK(w_grandchild.expired());
 }
 
-TEST_CASE("DeleteJointCommand executed, undone, redone, and destroyed unloads subtree models") {
+TEST_CASE("DeleteJointCommand executed, undone, redone, and destroyed releases detached subtree") {
     auto [robot, root, joint1, child1, joint2, grandchild] = makeMultiLevelRobot();
     attachMockVisualAndCollision(child1, true);
     attachMockVisualAndCollision(grandchild, true);
@@ -180,32 +173,85 @@ TEST_CASE("DeleteJointCommand executed, undone, redone, and destroyed unloads su
     urdf::LinkNodeWeakPtr w_child1 = child1;
     urdf::LinkNodeWeakPtr w_grandchild = grandchild;
 
-    urdf::TreeNodePtr selected = joint1;
-    urdf::OriginRef origin_ref;
-
-    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot, selected, origin_ref);
+    auto cmd = std::make_unique<DeleteJointCommand>(joint1, robot);
     cmd->execute();
     cmd->undo();
     cmd->execute();
 
-    // Keep temporary LinkNodePtrs across command destruction to verify models are cleared.
+    // Once callers drop their local handles, only the command keeps the detached subtree alive.
     joint1.reset();
     joint2.reset();
-
-    cmd.reset();
-
-    CHECK(child1->visual_models.empty());
-    CHECK(child1->collision_models.empty());
-    CHECK(grandchild->visual_models.empty());
-    CHECK(grandchild->collision_models.empty());
-
     child1.reset();
     grandchild.reset();
+
+    CHECK_FALSE(w_child1.expired());
+    CHECK_FALSE(w_grandchild.expired());
+
+    // Destroying the command drops the detached subtree and frees its OwnedModels via RAII.
+    cmd.reset();
 
     CHECK(w_child1.expired());
     CHECK(w_grandchild.expired());
 
     robot.reset();
+}
+
+TEST_CASE("OwnedModel RAII preserves embedded maps across URDF material override and move") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    urdf::Visual vis;
+    vis.geometry.type = std::make_shared<CpuMockGeometry>();
+    root->link.visual.push_back(vis);
+
+    OwnedModel model = makeCpuOnlyModel();
+    MaterialMap orig_map{};
+    orig_map.color = GREEN;
+    model->materials[0].maps[MATERIAL_MAP_DIFFUSE] = orig_map;
+    model.embedded_diffuse_maps = {orig_map};
+    CHECK(model.hasEmbeddedMaterials());
+
+    // Move into LinkNode and verify move-from source is zeroed cleanly.
+    root->visual_models.push_back(std::move(model));
+    CHECK(model->meshCount == 0);
+    CHECK(model->materials == nullptr);
+    CHECK_FALSE(model.hasEmbeddedMaterials());
+
+    urdf::Material red_mat;
+    red_mat.name = "red";
+    red_mat.rgba = Vector4{1.0F, 0.0F, 0.0F, 1.0F};
+    auto robot = std::make_shared<urdf::Robot>(
+        root, std::map<std::string, urdf::Material>{{"red", red_mat}});
+
+    // Applying a URDF material overrides the diffuse color without losing embedded_diffuse_maps.
+    root->link.visual[0].material_name = "red";
+    robot->updateMaterial(root);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 255);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 0);
+    CHECK(root->visual_models[0].hasEmbeddedMaterials());
+
+    // Clearing the URDF material restores the embedded diffuse color directly from OwnedModel.
+    root->link.visual[0].material_name = std::nullopt;
+    robot->updateMaterial(root);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == GREEN.r);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == GREEN.g);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.b == GREEN.b);
+
+    // Move-assignment releases the overwritten model and transfers ownership cleanly;
+    // self-move-assignment must leave the slot intact.
+    OwnedModel slot = makeCpuOnlyModel();
+    slot->materials[0].maps[MATERIAL_MAP_DIFFUSE].color = BLUE;
+    OwnedModel replacement = makeCpuOnlyModel();
+    replacement->materials[0].maps[MATERIAL_MAP_DIFFUSE].color = YELLOW;
+    slot = std::move(replacement);
+    CHECK(replacement->meshCount == 0);
+    CHECK(replacement->materials == nullptr);
+    REQUIRE(slot->meshCount == 1);
+    CHECK(slot->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == YELLOW.r);
+    CHECK(slot->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == YELLOW.g);
+
+    OwnedModel* self_ptr = &slot;
+    slot = std::move(*self_ptr);
+    REQUIRE(slot->meshCount == 1);
+    CHECK(slot->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == YELLOW.r);
 }
 
 TEST_CASE("CloneSubtreeCommand executed and destroyed keeps cloned models owned by Robot") {

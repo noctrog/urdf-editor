@@ -5,10 +5,61 @@
 #include <raylib.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
-// Sentinel stored in Model::materials[0].params[0] when a loaded mesh carries embedded materials.
-constexpr float kEmbeddedMaterialFlag = 1.0F;
+// RAII wrapper for a raylib Model that explicitly owns any Assimp-imported GPU textures and
+// retains its original embedded diffuse MaterialMaps (if any) without mutating shared shaders
+// or borrowed URDF material textures on destruction.
+struct OwnedModel {
+    Model model{};
+    // GPU textures allocated exclusively by this model's Assimp import.
+    std::vector<Texture2D> owned_textures;
+    // Original per-material diffuse maps when loaded with embedded mesh materials (.dae/.obj).
+    std::vector<MaterialMap> embedded_diffuse_maps;
+
+    OwnedModel() = default;
+    explicit OwnedModel(Model raw_model) : model(raw_model) {}
+    OwnedModel(Model raw_model, std::vector<Texture2D> textures,
+               std::vector<MaterialMap> embedded_maps)
+        : model(raw_model),
+          owned_textures(std::move(textures)),
+          embedded_diffuse_maps(std::move(embedded_maps)) {}
+    ~OwnedModel() { reset(); }
+
+    OwnedModel(const OwnedModel&) = delete;
+    OwnedModel& operator=(const OwnedModel&) = delete;
+
+    OwnedModel(OwnedModel&& other) noexcept
+        : model(other.model),
+          owned_textures(std::move(other.owned_textures)),
+          embedded_diffuse_maps(std::move(other.embedded_diffuse_maps)) {
+        other.model = Model{};
+    }
+
+    OwnedModel& operator=(OwnedModel&& other) noexcept {
+        if (this != &other) {
+            reset();
+            model = other.model;
+            owned_textures = std::move(other.owned_textures);
+            embedded_diffuse_maps = std::move(other.embedded_diffuse_maps);
+            other.model = Model{};
+        }
+        return *this;
+    }
+
+    // Returns true if this model carries original embedded mesh materials.
+    bool hasEmbeddedMaterials() const { return !embedded_diffuse_maps.empty(); }
+
+    // Releases all owned GPU textures and the underlying raylib Model, then zeroes this slot.
+    void reset() noexcept;
+
+    // Accessors for the underlying raylib Model.
+    Model& raw() { return model; }
+    const Model& raw() const { return model; }
+    Model* operator->() { return &model; }
+    const Model* operator->() const { return &model; }
+};
 
 // CPU-side material attributes extracted from an imported mesh file (e.g. .dae / .obj).
 struct ImportedMaterialData {
@@ -75,17 +126,10 @@ std::vector<Mesh> LoadMeshesFromFile(const std::string& filename);
 //
 // Args:
 //   filename: Path to a mesh asset supported by Assimp.
-//   load_materials: Whether to load embedded colors/textures and tag the model with
-//     kEmbeddedMaterialFlag.
+//   load_materials: Whether to load embedded colors/textures and record them on the OwnedModel.
 //
 // Returns:
-//   GPU-uploaded raylib Model. Release visuals owned by a Robot via Robot::unloadVisualModel().
-Model LoadModelFromFile(const std::string& filename, bool load_materials = true);
-
-// Releases imported diffuse GPU textures owned by model (when tagged with kEmbeddedMaterialFlag),
-// unloads the raylib Model without freeing any shared shader, and zeroes model.
-// For visuals owned by a Robot, prefer Robot::unloadVisualModel() so backed-up embedded materials
-// are restored and borrowed URDF textures are detached first.
-void UnloadModelWithImportedTextures(Model& model);
+//   RAII OwnedModel managing the GPU-uploaded raylib Model and any imported textures.
+OwnedModel LoadModelFromFile(const std::string& filename, bool load_materials = true);
 
 #endif  // IMPORT_MESH_H

@@ -332,7 +332,26 @@ std::vector<Mesh> LoadMeshesFromFile(const std::string& filename) {
     return LoadSceneFromFile(filename, /*load_materials=*/false).meshes;
 }
 
-Model LoadModelFromFile(const std::string& filename, bool load_materials) {
+void OwnedModel::reset() noexcept {
+    // Release only GPU textures allocated exclusively for this imported model (never borrowed
+    // URDF material textures, shared visual shaders, or raylib's default white texture).
+    const unsigned int default_tex_id = rlGetTextureIdDefault();
+    for (const Texture2D& tex : owned_textures) {
+        if (tex.id != 0 && tex.id != default_tex_id) {
+            UnloadTexture(tex);
+        }
+    }
+    owned_textures.clear();
+    embedded_diffuse_maps.clear();
+    if (model.meshCount > 0 || model.materialCount > 0 || model.meshes != nullptr ||
+        model.materials != nullptr || model.meshMaterial != nullptr || model.bones != nullptr ||
+        model.bindPose != nullptr) {
+        UnloadModel(model);
+    }
+    model = Model{};
+}
+
+OwnedModel LoadModelFromFile(const std::string& filename, bool load_materials) {
     Model model = {};
     model.transform = MatrixIdentity();
     ImportedScene scene = LoadSceneFromFile(filename, load_materials);
@@ -342,23 +361,30 @@ Model LoadModelFromFile(const std::string& filename, bool load_materials) {
         load_materials ? std::max(1, static_cast<int>(scene.materials.size())) : 1;
     model.materialCount = mat_count;
     model.materials = (Material*)RL_MALLOC(static_cast<size_t>(mat_count) * sizeof(Material));
+
+    const bool has_embedded = load_materials && model.meshCount > 0 && scene.has_embedded_materials;
+    std::vector<Texture2D> owned_textures;
+    std::vector<MaterialMap> embedded_maps;
+    if (has_embedded) {
+        embedded_maps.reserve(static_cast<size_t>(mat_count));
+    }
+
     for (int m = 0; m < mat_count; ++m) {
         model.materials[m] = LoadMaterialDefault();
-        if (load_materials && model.meshCount > 0 &&
-            static_cast<size_t>(m) < scene.materials.size() && scene.has_embedded_materials) {
+        if (has_embedded && static_cast<size_t>(m) < scene.materials.size()) {
             const ImportedMaterialData& src = scene.materials[static_cast<size_t>(m)];
             model.materials[m].maps[MATERIAL_MAP_DIFFUSE].color =
                 ColorFromNormalized(src.diffuse_color);
             Texture2D tex = loadImportedTexture(src);
             if (tex.id != 0) {
                 model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = tex;
+                owned_textures.push_back(tex);
             }
         }
+        if (has_embedded) {
+            embedded_maps.push_back(model.materials[m].maps[MATERIAL_MAP_DIFFUSE]);
+        }
     }
-    model.materials[0].params[0] =
-        (load_materials && model.meshCount > 0 && scene.has_embedded_materials)
-            ? kEmbeddedMaterialFlag
-            : 0.0F;
 
     if (model.meshCount > 0) {
         model.meshes = (Mesh*)RL_MALLOC(static_cast<size_t>(model.meshCount) * sizeof(Mesh));
@@ -373,36 +399,5 @@ Model LoadModelFromFile(const std::string& filename, bool load_materials) {
         }
     }
 
-    return model;
-}
-
-void UnloadModelWithImportedTextures(Model& model) {
-    // Only models created with embedded materials (kEmbeddedMaterialFlag) own imported mesh
-    // textures; primitives and plain meshes only ever borrow textures from Robot::loaded_textures_.
-    const bool owns_imported_textures = model.materials != nullptr && model.materialCount > 0 &&
-                                        model.materials[0].params[0] == kEmbeddedMaterialFlag;
-    if (owns_imported_textures) {
-        // raylib 5.5's UnloadModel() does not unload textures (and UnloadMaterial() would also
-        // unload our shared visual shader), so release owned non-default diffuse textures here
-        // without heap allocations (safe during destructor unwind).
-        const unsigned int default_tex_id = rlGetTextureIdDefault();
-        for (int m = 0; m < model.materialCount; ++m) {
-            if (model.materials[m].maps == nullptr) continue;
-            Texture2D& tex = model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture;
-            const unsigned int id = tex.id;
-            tex = Texture2D{};
-            if (id == 0 || id == default_tex_id) continue;
-            // Clear any duplicate references in later material slots before unloading once.
-            for (int next = m + 1; next < model.materialCount; ++next) {
-                if (model.materials[next].maps == nullptr) continue;
-                Texture2D& next_tex = model.materials[next].maps[MATERIAL_MAP_DIFFUSE].texture;
-                if (next_tex.id == id) {
-                    next_tex = Texture2D{};
-                }
-            }
-            UnloadTexture(Texture2D{id, 0, 0, 0, 0});
-        }
-    }
-    UnloadModel(model);
-    model = Model{};
+    return OwnedModel(model, std::move(owned_textures), std::move(embedded_maps));
 }

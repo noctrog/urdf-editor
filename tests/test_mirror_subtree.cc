@@ -275,10 +275,7 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
 
     CommandBuffer buf;
     Shader shader{};
-    urdf::JointNodePtr detached_seen;
-    auto cmd = std::make_shared<MirrorSubtreeCommand>(
-        arm_node, robot, shader, opts,
-        [&](const urdf::JointNodePtr& detached) { detached_seen = detached; });
+    auto cmd = std::make_shared<MirrorSubtreeCommand>(arm_node, robot, shader, opts);
     buf.add(cmd);
     buf.execute();
 
@@ -294,8 +291,6 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
 
     buf.undo();
     CHECK(root->children.size() == 1);
-    REQUIRE(detached_seen != nullptr);
-    CHECK(detached_seen->joint.name == "right_shoulder");
 
     buf.redo();
     REQUIRE(root->children.size() == 2);

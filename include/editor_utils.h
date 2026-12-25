@@ -185,6 +185,34 @@ inline bool saveRecentFiles(const std::filesystem::path& storage_path,
     return out.good();
 }
 
+// Returns true if target is a link or joint currently attached to robot's tree.
+inline bool robotContainsNode(const urdf::Robot& robot, const urdf::TreeNodePtr& target) {
+    if (!target) return false;
+    const urdf::LinkNodePtr root = robot.getRoot();
+    if (!root) return false;
+    const urdf::TreeNode* target_ptr = target.get();
+    std::vector<const urdf::LinkNode*> stack{root.get()};
+    while (!stack.empty()) {
+        const urdf::LinkNode* link = stack.back();
+        stack.pop_back();
+        if (link == target_ptr) return true;
+        for (const auto& joint : link->children) {
+            if (!joint) continue;
+            if (joint.get() == target_ptr) return true;
+            if (joint->child) stack.push_back(joint->child.get());
+        }
+    }
+    return false;
+}
+
+// Returns true if ref currently addresses an existing slot on node (when node is a LinkNode).
+inline bool isOriginRefValidForNode(const urdf::TreeNodePtr& node, const urdf::OriginRef& ref) {
+    if (!ref.isValid()) return false;
+    const auto link = std::dynamic_pointer_cast<urdf::LinkNode>(node);
+    if (!link) return false;
+    return ref.resolve(link) != nullptr || ref.resolveOptional(link) != nullptr;
+}
+
 // Captures the current joint positions (q) for all articulated non-mimic joints by name.
 inline std::map<std::string, float> captureJointPositions(const urdf::Robot& robot) {
     std::map<std::string, float> positions;

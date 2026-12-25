@@ -75,8 +75,8 @@ struct ModelTarget {
 
     // Resolves the targeted URDF Geometry pointer, or nullptr if out of bounds.
     urdf::Geometry* geometry() const;
-    // Resolves the targeted raylib Model pointer, or nullptr if out of bounds.
-    Model* model() const;
+    // Resolves the targeted RAII render-model slot, or nullptr if out of bounds.
+    OwnedModel* model() const;
 };
 
 // Rebuilds a visual or collision primitive model while preserving visual shader and material state.
@@ -191,8 +191,8 @@ class CommandBuffer {
 // Reparents a joint and its child subtree to a different link.
 class JointChangeParentCommand : public Command {
    public:
-    JointChangeParentCommand(const urdf::JointNodePtr& node, const urdf::LinkNodePtr& new_parent,
-                             const urdf::RobotPtr& robot);
+    JointChangeParentCommand(urdf::JointNodePtr node, urdf::LinkNodePtr new_parent,
+                             urdf::RobotPtr robot);
     void execute() override;
     void undo() override;
 
@@ -208,12 +208,7 @@ class JointChangeParentCommand : public Command {
 // Adds a uniquely named fixed joint and child link beneath a parent link.
 class CreateJointCommand : public Command {
    public:
-    using DetachCallback = std::function<void(const urdf::JointNodePtr&)>;
-
-    CreateJointCommand(const char* joint_name, urdf::LinkNodePtr& parent, urdf::RobotPtr& robot,
-                       DetachCallback on_detach = nullptr);
-    // Releases GPU models for the created subtree if it is detached when the command is destroyed.
-    ~CreateJointCommand() override;
+    CreateJointCommand(const char* joint_name, urdf::LinkNodePtr parent, urdf::RobotPtr robot);
     void execute() override;
     void undo() override;
 
@@ -221,27 +216,21 @@ class CreateJointCommand : public Command {
     std::string joint_name_;
     urdf::LinkNodePtr parent_;
     urdf::JointNodePtr new_joint_;
-    urdf::RobotPtr& robot_;
-    DetachCallback on_detach_;
+    urdf::RobotPtr robot_;
     bool attached_ = false;
 };
 
 // Deletes a joint and its entire child subtree from the tree.
 class DeleteJointCommand : public Command {
    public:
-    DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr& robot,
-                       urdf::TreeNodePtr& selected_node, urdf::OriginRef& selected_origin);
-    // Releases GPU models for the deleted subtree if it remains detached at destruction time.
-    ~DeleteJointCommand() override;
+    DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr robot);
     void execute() override;
     void undo() override;
 
    private:
     urdf::JointNodePtr joint_;
     urdf::LinkNodePtr parent_;
-    urdf::RobotPtr& robot_;
-    urdf::TreeNodePtr& selected_node_;
-    urdf::OriginRef& selected_origin_;
+    urdf::RobotPtr robot_;
     // Index used to restore the joint to its original sibling order on undo.
     int position_;
     bool deleted_ = false;
@@ -269,16 +258,14 @@ class ChangeGeometryCommand : public Command {
 // Appends a visual element to a link and creates its render model.
 class CreateVisualCommand : public Command {
    public:
-    CreateVisualCommand(urdf::LinkNodePtr& link, const urdf::RobotPtr& robot, const Shader& shader,
-                        urdf::OriginRef& selected_origin);
+    CreateVisualCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot, const Shader& shader);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
-    const urdf::RobotPtr robot_;
+    urdf::RobotPtr robot_;
     const Shader shader_;
-    urdf::OriginRef& selected_origin_;
     // Retained across undo/redo so geometry object identity and edits survive replay.
     std::optional<urdf::Visual> saved_visual_;
 };
@@ -286,8 +273,7 @@ class CreateVisualCommand : public Command {
 // Removes a visual element while retaining its data for undo.
 class DeleteVisualCommand : public Command {
    public:
-    DeleteVisualCommand(urdf::LinkNodePtr& link, int i, urdf::RobotPtr& robot,
-                        urdf::OriginRef& selected_origin);
+    DeleteVisualCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot, Shader shader = {});
     void execute() override;
     void undo() override;
 
@@ -296,21 +282,19 @@ class DeleteVisualCommand : public Command {
     int i_;
     Shader shader_{};
     urdf::Visual old_visual_;
-    const urdf::RobotPtr robot_;
-    urdf::OriginRef& selected_origin_;
+    urdf::RobotPtr robot_;
 };
 
 // Appends a collision element to a link (default unit Box when initial_collision is omitted).
 class AddCollisionCommand : public Command {
    public:
-    AddCollisionCommand(urdf::LinkNodePtr& link, urdf::OriginRef& selected_origin,
-                        std::optional<urdf::Collision> initial_collision = std::nullopt);
+    explicit AddCollisionCommand(urdf::LinkNodePtr link,
+                                 std::optional<urdf::Collision> initial_collision = std::nullopt);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
-    urdf::OriginRef& selected_origin_;
     std::optional<urdf::Collision> initial_collision_;
     // Retained across undo/redo so geometry object identity and edits survive replay.
     std::optional<urdf::Collision> saved_collision_;
@@ -319,7 +303,7 @@ class AddCollisionCommand : public Command {
 // Removes a collision element while retaining its data for undo.
 class DeleteCollisionCommand : public Command {
    public:
-    DeleteCollisionCommand(urdf::LinkNodePtr& link, int i, urdf::OriginRef& selected_origin);
+    DeleteCollisionCommand(urdf::LinkNodePtr link, int i);
     void execute() override;
     void undo() override;
 
@@ -327,30 +311,29 @@ class DeleteCollisionCommand : public Command {
     urdf::LinkNodePtr link_;
     int i_;
     urdf::Collision old_collision_;
-    urdf::OriginRef& selected_origin_;
 };
 
 // Adds a global material definition to the active robot.
 class AddMaterialCommand : public Command {
    public:
-    AddMaterialCommand(urdf::RobotPtr& robot, urdf::Material material);
+    AddMaterialCommand(urdf::RobotPtr robot, urdf::Material material);
     void execute() override;
     void undo() override;
 
    private:
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     urdf::Material material_;
 };
 
 // Removes a material definition and refreshes visuals that reference it.
 class DeleteMaterialCommand : public Command {
    public:
-    DeleteMaterialCommand(urdf::RobotPtr& robot, const std::string& name);
+    DeleteMaterialCommand(urdf::RobotPtr robot, const std::string& name);
     void execute() override;
     void undo() override;
 
    private:
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     std::string name_;
     urdf::Material saved_material_;
     bool deleted_ = false;
@@ -359,7 +342,7 @@ class DeleteMaterialCommand : public Command {
 // Renames a link and updates parent/child references in every joint.
 class RenameLinkCommand : public Command {
    public:
-    RenameLinkCommand(urdf::RobotPtr& robot, urdf::LinkNodePtr link, const std::string& old_name,
+    RenameLinkCommand(urdf::RobotPtr robot, urdf::LinkNodePtr link, const std::string& old_name,
                       const std::string& new_name);
     void execute() override;
     void undo() override;
@@ -368,7 +351,7 @@ class RenameLinkCommand : public Command {
     // Applies the link rename from -> to and updates all incident joint parent/child references.
     void renameLink(const std::string& from, const std::string& to);
 
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     urdf::LinkNodePtr link_;
     std::string old_name_;
     std::string new_name_;
@@ -377,7 +360,7 @@ class RenameLinkCommand : public Command {
 // Renames a joint and cascades the update to any <mimic> references.
 class RenameJointCommand : public Command {
    public:
-    RenameJointCommand(urdf::RobotPtr& robot, urdf::JointNodePtr joint, const std::string& old_name,
+    RenameJointCommand(urdf::RobotPtr robot, urdf::JointNodePtr joint, const std::string& old_name,
                        const std::string& new_name);
     void execute() override;
     void undo() override;
@@ -386,7 +369,7 @@ class RenameJointCommand : public Command {
     // Applies the joint rename from -> to and cascades it to any <mimic> references.
     void renameJoint(const std::string& from, const std::string& to);
 
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     urdf::JointNodePtr joint_;
     std::string old_name_;
     std::string new_name_;
@@ -421,7 +404,7 @@ class UpdateMaterialTextureCommand : public Command {
 // Renames a global material and updates visual references to it.
 class RenameMaterialCommand : public Command {
    public:
-    RenameMaterialCommand(urdf::RobotPtr& robot, const std::string& old_name,
+    RenameMaterialCommand(urdf::RobotPtr robot, const std::string& old_name,
                           const std::string& new_name);
     void execute() override;
     void undo() override;
@@ -430,7 +413,7 @@ class RenameMaterialCommand : public Command {
     // Applies the material rename from -> to across global materials, textures, and link visuals.
     void renameMaterial(const std::string& from, const std::string& to);
 
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     std::string old_name_;
     std::string new_name_;
 };
@@ -438,12 +421,7 @@ class RenameMaterialCommand : public Command {
 // Shared undo/redo lifecycle for commands that attach a newly created subtree beside a source link.
 class AttachSubtreeCommand : public Command {
    public:
-    using DetachCallback = std::function<void(const urdf::JointNodePtr&)>;
-
-    AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
-                         DetachCallback on_detach = nullptr);
-    // Releases GPU models for the created subtree if it is detached when the command is destroyed.
-    ~AttachSubtreeCommand() override;
+    AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot, const Shader& shader);
     void execute() override;
     void undo() override;
 
@@ -455,9 +433,8 @@ class AttachSubtreeCommand : public Command {
 
    private:
     urdf::LinkNodePtr source_;
-    urdf::RobotPtr& robot_;
+    urdf::RobotPtr robot_;
     Shader shader_;
-    DetachCallback on_detach_;
     urdf::JointNodePtr created_joint_;
     urdf::LinkNodePtr attach_parent_;
     bool attached_ = false;
@@ -466,8 +443,7 @@ class AttachSubtreeCommand : public Command {
 // Clones a non-root link subtree and attaches the clone beside its source.
 class CloneSubtreeCommand : public AttachSubtreeCommand {
    public:
-    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
-                        DetachCallback on_detach = nullptr);
+    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot, const Shader& shader);
 
    protected:
     urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
@@ -478,8 +454,8 @@ class CloneSubtreeCommand : public AttachSubtreeCommand {
 // Mirrors a non-root link subtree across a coordinate plane and attaches it beside its source.
 class MirrorSubtreeCommand : public AttachSubtreeCommand {
    public:
-    MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr& robot, const Shader& shader,
-                         urdf::MirrorOptions options = {}, DetachCallback on_detach = nullptr);
+    MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot, const Shader& shader,
+                         urdf::MirrorOptions options = {});
 
    protected:
     urdf::JointNodePtr buildSubtree(const urdf::LinkNodePtr& source,
@@ -496,9 +472,9 @@ class MirrorSubtreeCommand : public AttachSubtreeCommand {
 class UpdateGeometryMeshCommand : public Command {
    public:
     using ModelLoader =
-        std::function<Model(const std::string& resolved_path, const Vector3& scale)>;
+        std::function<OwnedModel(const std::string& resolved_path, const Vector3& scale)>;
 
-    UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh>& mesh, const std::string& new_filename,
+    UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh> mesh, const std::string& new_filename,
                               ModelTarget target, urdf::RobotPtr robot, const Shader& shader,
                               ModelLoader loader = nullptr);
     void execute() override;

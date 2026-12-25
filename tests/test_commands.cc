@@ -14,7 +14,7 @@
 
 namespace {
 
-Model makeCpuOnlyModel() {
+OwnedModel makeCpuOnlyModel() {
     Model model{};
     model.transform = MatrixIdentity();
     model.meshCount = 1;
@@ -27,11 +27,11 @@ Model makeCpuOnlyModel() {
     model.materials[0] = LoadMaterialDefault();
     model.meshMaterial = static_cast<int*>(RL_CALLOC(1, sizeof(int)));
     model.meshMaterial[0] = 0;
-    return model;
+    return OwnedModel(model);
 }
 
 struct CpuMockGeometry : public urdf::GeometryType {
-    Model generateGeometry() override { return makeCpuOnlyModel(); }
+    OwnedModel generateGeometry() override { return makeCpuOnlyModel(); }
     urdf::GeometryTypePtr clone() const override { return std::make_shared<CpuMockGeometry>(); }
 };
 
@@ -175,7 +175,7 @@ TEST_CASE("UpdateGeometryMeshCommand preserves existing model when replacement f
     vis.geometry.type = mesh;
     root->link.visual.push_back(vis);
     root->visual_models.push_back(makeCpuOnlyModel());
-    const ::Material* original_materials = root->visual_models[0].materials;
+    const ::Material* original_materials = root->visual_models[0]->materials;
 
     auto robot = std::make_shared<urdf::Robot>(root);
     Shader shader{};
@@ -188,14 +188,14 @@ TEST_CASE("UpdateGeometryMeshCommand preserves existing model when replacement f
 
         CHECK(mesh->filename == "original.stl");
         CHECK(mesh->resolved_path == "/existing/original.stl");
-        CHECK(root->visual_models[0].meshCount == 1);
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->meshCount == 1);
+        CHECK(root->visual_models[0]->materials == original_materials);
 
         // Undo on a failed replacement must be a safe no-op.
         cmd.undo();
         CHECK(mesh->filename == "original.stl");
         CHECK(mesh->resolved_path == "/existing/original.stl");
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->materials == original_materials);
     }
 
     SUBCASE("directory path and empty string leave existing model intact") {
@@ -203,12 +203,12 @@ TEST_CASE("UpdateGeometryMeshCommand preserves existing model when replacement f
         UpdateGeometryMeshCommand dir_cmd(mesh, dir_path, target, robot, shader);
         dir_cmd.execute();
         CHECK(mesh->filename == "original.stl");
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->materials == original_materials);
 
         UpdateGeometryMeshCommand empty_cmd(mesh, "", target, robot, shader);
         empty_cmd.execute();
         CHECK(mesh->filename == "original.stl");
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->materials == original_materials);
     }
 
     SUBCASE("corrupt mesh file leaves existing model intact") {
@@ -223,11 +223,11 @@ TEST_CASE("UpdateGeometryMeshCommand preserves existing model when replacement f
 
         CHECK(mesh->filename == "original.stl");
         CHECK(mesh->resolved_path == "/existing/original.stl");
-        CHECK(root->visual_models[0].meshCount == 1);
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->meshCount == 1);
+        CHECK(root->visual_models[0]->materials == original_materials);
 
         bad_cmd.undo();
-        CHECK(root->visual_models[0].materials == original_materials);
+        CHECK(root->visual_models[0]->materials == original_materials);
 
         std::error_code ec;
         std::filesystem::remove(bad_path, ec);
@@ -253,7 +253,7 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and 
     urdf::Visual vis;
     vis.geometry.type = mesh;
     root->link.visual.push_back(vis);
-    root->visual_models.push_back(Model{});
+    root->visual_models.emplace_back();
 
     auto robot = std::make_shared<urdf::Robot>(root);
     robot->setUrdfDir(urdf_dir.string());
@@ -268,8 +268,8 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and 
     CHECK(mesh->filename == "meshes/part.stl");
     CHECK(fs::path(mesh->resolved_path).lexically_normal() ==
           (urdf_dir / "meshes" / "part.stl").lexically_normal());
-    CHECK(root->visual_models[0].meshCount == 1);
-    CHECK(root->visual_models[0].materials[0].shader.id == 77);
+    CHECK(root->visual_models[0]->meshCount == 1);
+    CHECK(root->visual_models[0]->materials[0].shader.id == 77);
 
     UpdateGeometryMeshCommand pkg_cmd(mesh, "package://test_pkg/meshes/arm.dae", target, robot,
                                       shader, cpu_loader);
@@ -282,13 +282,13 @@ TEST_CASE("UpdateGeometryMeshCommand resolves relative and package:// paths and 
     CHECK(mesh->filename == "meshes/part.stl");
     CHECK(fs::path(mesh->resolved_path).lexically_normal() ==
           (urdf_dir / "meshes" / "part.stl").lexically_normal());
-    CHECK(root->visual_models[0].meshCount == 1);
+    CHECK(root->visual_models[0]->meshCount == 1);
 
-    // Undoing back to an initially empty mesh restores the empty Model{} cleanly.
+    // Undoing back to an initially empty mesh restores the empty OwnedModel cleanly.
     rel_cmd.undo();
     CHECK(mesh->filename.empty());
     CHECK(mesh->resolved_path.empty());
-    CHECK(root->visual_models[0].meshCount == 0);
+    CHECK(root->visual_models[0]->meshCount == 0);
 
     std::error_code ec;
     fs::remove_all(pkg_root, ec);
@@ -306,7 +306,7 @@ TEST_CASE("ChangeGeometryCommand handles missing mesh and vector reallocation sa
     ChangeGeometryCommand cmd(old_geom, empty_mesh, target, robot);
     cmd.execute();
     CHECK(root->link.visual[0].geometry.type == empty_mesh);
-    CHECK(root->visual_models[0].meshCount == 0);
+    CHECK(root->visual_models[0]->meshCount == 0);
 
     // Force reallocation of link->link.visual and link->visual_models before undo.
     for (int i = 0; i < 32; ++i) {
@@ -315,7 +315,7 @@ TEST_CASE("ChangeGeometryCommand handles missing mesh and vector reallocation sa
 
     cmd.undo();
     CHECK(root->link.visual[0].geometry.type == old_geom);
-    CHECK(root->visual_models[0].meshCount == 1);
+    CHECK(root->visual_models[0]->meshCount == 1);
 }
 
 TEST_CASE("UpdatePropertyCommand with resolver survives vector reallocation and map erase+undo") {
@@ -417,7 +417,7 @@ TEST_CASE("UpdatePropertyCommand with resolver survives vector reallocation and 
     }
 }
 
-TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_origin_ref_") {
+TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand remove and restore elements") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     attachMockVisual(root, "v0");
     attachMockCollision(root);
@@ -426,27 +426,27 @@ TEST_CASE("DeleteVisualCommand and DeleteCollisionCommand clear selected_origin_
     urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kVisual, 0};
     CHECK(selected_origin.resolve(root) == &*root->link.visual[0].origin);
     CHECK(selected_origin.resolveOptional(root) == &root->link.visual[0].origin);
-    DeleteVisualCommand del_vis(root, 0, robot, selected_origin);
+    DeleteVisualCommand del_vis(root, 0, robot);
     del_vis.execute();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.empty());
+    CHECK(selected_origin.resolve(root) == nullptr);
+    CHECK(selected_origin.resolveOptional(root) == nullptr);
 
-    selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
     del_vis.undo();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.size() == 1);
+    CHECK(selected_origin.resolve(root) == &*root->link.visual[0].origin);
 
     selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
     CHECK(selected_origin.resolve(root) == &*root->link.collision[0].origin);
-    DeleteCollisionCommand del_col(root, 0, selected_origin);
+    DeleteCollisionCommand del_col(root, 0);
     del_col.execute();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.empty());
+    CHECK(selected_origin.resolve(root) == nullptr);
+    CHECK(selected_origin.resolveOptional(root) == nullptr);
 
-    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     del_col.undo();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.size() == 1);
+    CHECK(selected_origin.resolve(root) == &*root->link.collision[0].origin);
 }
 
 TEST_CASE("JointChangeParentCommand queued multi-reparent tracks live old_parent_ on undo") {
@@ -513,7 +513,7 @@ TEST_CASE("CreateJointCommand and CloneSubtreeCommand undo guards handle invalid
     REQUIRE(root->children.size() == 3);
 }
 
-TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_origin_ref_") {
+TEST_CASE("CreateVisualCommand and AddCollisionCommand undo and null guards") {
     // Note: CreateVisualCommand::execute() and AddCollisionCommand::execute() invoke
     // Box::generateGeometry() -> GenMeshCube() -> UploadMesh() -> glGenBuffers(), which requires an
     // active OpenGL context; test undo() with CPU-only mock models and null/empty guards.
@@ -523,36 +523,30 @@ TEST_CASE("CreateVisualCommand and AddCollisionCommand undo clear selected_origi
     auto robot = std::make_shared<urdf::Robot>(root);
     Shader shader{};
 
-    urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kVisual, 0};
-    CreateVisualCommand vis_cmd(root, robot, shader, selected_origin);
+    CreateVisualCommand vis_cmd(root, robot, shader);
     vis_cmd.undo();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.visual.empty());
     CHECK(root->visual_models.empty());
 
     // Repeated undo on empty visual vector must be a safe no-op.
-    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     vis_cmd.undo();
     CHECK(root->link.visual.empty());
 
-    selected_origin = {urdf::OriginRef::Kind::kCollision, 0};
-    AddCollisionCommand col_cmd(root, selected_origin);
+    AddCollisionCommand col_cmd(root);
     col_cmd.undo();
-    CHECK_FALSE(selected_origin.isValid());
     CHECK(root->link.collision.empty());
     CHECK(root->collision_models.empty());
 
     // Repeated undo on empty collision vector must be a safe no-op.
-    selected_origin = {urdf::OriginRef::Kind::kInertial, 0};
     col_cmd.undo();
     CHECK(root->link.collision.empty());
 
     // Null link guards on execute/undo must not crash.
     urdf::LinkNodePtr null_link;
-    CreateVisualCommand null_vis(null_link, robot, shader, selected_origin);
+    CreateVisualCommand null_vis(null_link, robot, shader);
     null_vis.execute();
     null_vis.undo();
-    AddCollisionCommand null_col(null_link, selected_origin);
+    AddCollisionCommand null_col(null_link);
     null_col.execute();
     null_col.undo();
 }
@@ -589,9 +583,7 @@ TEST_CASE("CreateJointCommand preserves node identity on redo, deduplicates name
     CHECK(root->children[1]->child == second_link);
 
     // Deleting the first joint and adding another must not collide with remaining "new_joint_1".
-    urdf::TreeNodePtr sel = root->children[0];
-    urdf::OriginRef origin_ref;
-    cb.add(std::make_shared<DeleteJointCommand>(root->children[0], robot, sel, origin_ref));
+    cb.add(std::make_shared<DeleteJointCommand>(root->children[0], robot));
     cb.add(std::make_shared<CreateJointCommand>("new_joint", root, robot));
     cb.execute();
 
@@ -609,20 +601,18 @@ TEST_CASE("DeleteCollisionCommand undo updates restored collision transform via 
     // Use nonexistent mesh so generateModelSafely stays headless without an OpenGL context.
     col.geometry.type = std::make_shared<urdf::Mesh>("/nonexistent/collision.stl");
     root->link.collision.push_back(col);
-    root->collision_models.push_back(Model{});
+    root->collision_models.emplace_back();
     urdf::Robot::forwardKinematics(root);
 
-    urdf::OriginRef selected_origin{urdf::OriginRef::Kind::kCollision, 0};
-    DeleteCollisionCommand cmd(root, 0, selected_origin);
+    DeleteCollisionCommand cmd(root, 0);
     cmd.execute();
     CHECK(root->link.collision.empty());
-    CHECK_FALSE(selected_origin.isValid());
 
     cmd.undo();
     REQUIRE(root->collision_models.size() == 1);
-    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(2.5f));
-    CHECK(root->collision_models[0].transform.m13 == doctest::Approx(2.5f));
-    CHECK(root->collision_models[0].transform.m14 == doctest::Approx(5.0f));
+    CHECK(root->collision_models[0]->transform.m12 == doctest::Approx(2.5f));
+    CHECK(root->collision_models[0]->transform.m13 == doctest::Approx(2.5f));
+    CHECK(root->collision_models[0]->transform.m14 == doctest::Approx(5.0f));
 }
 
 TEST_CASE("DeleteMaterialCommand undo is a no-op when target material did not exist") {
@@ -830,19 +820,19 @@ TEST_CASE("Optional property create/delete and rebuildPrimitiveModel execute and
     attachMockCollision(root);
     Shader custom_shader{};
     custom_shader.id = 42;
-    root->visual_models[0].transform = MatrixTranslate(1.0f, 2.0f, 3.0f);
-    root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color = RED;
-    root->collision_models[0].transform = MatrixTranslate(4.0f, 5.0f, 6.0f);
+    root->visual_models[0]->transform = MatrixTranslate(1.0f, 2.0f, 3.0f);
+    root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color = RED;
+    root->collision_models[0]->transform = MatrixTranslate(4.0f, 5.0f, 6.0f);
 
     auto mock_geom = std::make_shared<CpuMockGeometry>();
     rebuildPrimitiveModel(ModelTarget{root, true, 0}, custom_shader, mock_geom);
-    CHECK(root->visual_models[0].materials[0].shader.id == 42);
-    CHECK(root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == RED.r);
-    CHECK(root->visual_models[0].transform.m12 == doctest::Approx(1.0f));
+    CHECK(root->visual_models[0]->materials[0].shader.id == 42);
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == RED.r);
+    CHECK(root->visual_models[0]->transform.m12 == doctest::Approx(1.0f));
 
     rebuildPrimitiveModel(ModelTarget{root, false, 0}, custom_shader, mock_geom);
-    CHECK(root->collision_models[0].materials[0].shader.id != 42);
-    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(4.0f));
+    CHECK(root->collision_models[0]->materials[0].shader.id != 42);
+    CHECK(root->collision_models[0]->transform.m12 == doctest::Approx(4.0f));
 }
 
 TEST_CASE("DeleteJointCommand removes subtree, preserves sibling order, and supports undo/redo") {
@@ -864,16 +854,11 @@ TEST_CASE("DeleteJointCommand removes subtree, preserves sibling order, and supp
     auto [joint_gc, grandchild] = makeChild("joint_gc", "grandchild", link_b);
     auto robot = std::make_shared<urdf::Robot>(root);
 
-    urdf::TreeNodePtr selected = joint_b;
-    urdf::OriginRef origin_ref{urdf::OriginRef::Kind::kVisual, 0};
-
-    DeleteJointCommand cmd(joint_b, robot, selected, origin_ref);
+    DeleteJointCommand cmd(joint_b, robot);
     cmd.execute();
     REQUIRE(root->children.size() == 2);
     CHECK(root->children[0] == joint_a);
     CHECK(root->children[1] == joint_c);
-    CHECK(selected == nullptr);
-    CHECK_FALSE(origin_ref.isValid());
 
     cmd.undo();
     REQUIRE(root->children.size() == 3);
@@ -882,45 +867,38 @@ TEST_CASE("DeleteJointCommand removes subtree, preserves sibling order, and supp
     REQUIRE(link_b->children.size() == 1);
     CHECK(link_b->children[0] == joint_gc);
     CHECK(joint_gc->child == grandchild);
-    CHECK(selected == joint_b);
 
     // Redo deletes cleanly again.
     cmd.execute();
     CHECK(root->children.size() == 2);
-    CHECK(selected == nullptr);
 }
 
 TEST_CASE("AddCollisionCommand with initial_collision clones geometry, runs FK, and undoes") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     root->w_T_l = MatrixIdentity();
-    urdf::OriginRef origin_ref{urdf::OriginRef::Kind::kVisual, 0};
 
     urdf::Collision init_col;
     init_col.origin = urdf::Origin({1.5F, -2.0F, 0.5F}, {0.0F, 0.0F, 0.0F});
     init_col.geometry.type = std::make_shared<CpuMockGeometry>();
 
-    AddCollisionCommand cmd(root, origin_ref, init_col);
+    AddCollisionCommand cmd(root, init_col);
     cmd.execute();
     REQUIRE(root->link.collision.size() == 1);
     REQUIRE(root->collision_models.size() == 1);
-    CHECK_FALSE(origin_ref.isValid());
     // Must be an independent clone and have FK applied to the collision model transform.
     CHECK(root->link.collision[0].geometry.type.get() != init_col.geometry.type.get());
-    CHECK(root->collision_models[0].transform.m12 == doctest::Approx(1.5F));
-    CHECK(root->collision_models[0].transform.m13 == doctest::Approx(-2.0F));
-    CHECK(root->collision_models[0].transform.m14 == doctest::Approx(0.5F));
+    CHECK(root->collision_models[0]->transform.m12 == doctest::Approx(1.5F));
+    CHECK(root->collision_models[0]->transform.m13 == doctest::Approx(-2.0F));
+    CHECK(root->collision_models[0]->transform.m14 == doctest::Approx(0.5F));
 
     cmd.undo();
     CHECK(root->link.collision.empty());
     CHECK(root->collision_models.empty());
 
-    // Redo re-applies cleanly.
+    // Redo re-applies cleanly (OwnedModel RAII releases the mock model on scope exit).
     cmd.execute();
     CHECK(root->link.collision.size() == 1);
     CHECK(root->collision_models.size() == 1);
-
-    // Release the CPU-only mock model so LeakSanitizer stays clean.
-    root->deleteCollision(0);
 }
 
 TEST_CASE("DeleteJointCommand::undo refreshes subtree materials after edits while detached") {
@@ -935,12 +913,10 @@ TEST_CASE("DeleteJointCommand::undo refreshes subtree materials after edits whil
     attachMockVisual(grandchild);
     grandchild->link.visual[0].material_name = "paint";
     robot->updateMaterial(grandchild);
-    REQUIRE(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 255);
-    REQUIRE(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 0);
+    REQUIRE(grandchild->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 255);
+    REQUIRE(grandchild->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 0);
 
-    urdf::TreeNodePtr selected = joint_b;
-    urdf::OriginRef origin_ref;
-    DeleteJointCommand del(joint_b, robot, selected, origin_ref);
+    DeleteJointCommand del(joint_b, robot);
     del.execute();
 
     // Mutate the shared material while link_b/grandchild is detached.
@@ -948,11 +924,11 @@ TEST_CASE("DeleteJointCommand::undo refreshes subtree materials after edits whil
 
     // Undo reattaches the subtree and must synchronize its visual materials.
     del.undo();
-    CHECK(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 0);
-    CHECK(grandchild->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 255);
+    CHECK(grandchild->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.r == 0);
+    CHECK(grandchild->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].color.g == 255);
 }
 
-TEST_CASE("DeleteVisualCommand routes through Robot::deleteVisual and preserves shared state") {
+TEST_CASE("DeleteVisualCommand preserves borrowed URDF texture IDs on surviving visuals") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     auto robot = std::make_shared<urdf::Robot>(root);
 
@@ -968,22 +944,86 @@ TEST_CASE("DeleteVisualCommand routes through Robot::deleteVisual and preserves 
 
     // Simulate a borrowed URDF texture ID shared across both non-embedded primitive visuals.
     constexpr unsigned int kBorrowedTexId = 999U;
-    root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
-    root->visual_models[1].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
+    root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
+    root->visual_models[1]->materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id = kBorrowedTexId;
 
-    urdf::OriginRef origin_ref;
-    DeleteVisualCommand del(root, 0, robot, origin_ref);
+    DeleteVisualCommand del(root, 0, robot);
     del.execute();
     REQUIRE(root->link.visual.size() == 1);
     REQUIRE(root->visual_models.size() == 1);
     CHECK(root->link.visual[0].name == std::optional<std::string>("vis_b"));
-    CHECK(root->visual_models[0].materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id ==
+    CHECK(root->visual_models[0]->materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id ==
           kBorrowedTexId);
 
     del.undo();
     REQUIRE(root->link.visual.size() == 2);
     REQUIRE(root->visual_models.size() == 2);
     CHECK(root->link.visual[0].name == std::optional<std::string>("vis_a"));
+}
+
+TEST_CASE("DeleteVisualCommand::undo preserves explicit and snapshotted shaders") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    // Visual 0 carries a shader on its existing model; DeleteVisualCommand without explicit shader
+    // snapshots it on execute() and restores it on undo().
+    attachMockVisual(root, "vis_snapshotted");
+    Shader snap_shader{};
+    snap_shader.id = 17;
+    root->visual_models[0]->materials[0].shader = snap_shader;
+
+    DeleteVisualCommand del_snap(root, 0, robot);
+    del_snap.execute();
+    CHECK(root->link.visual.empty());
+    del_snap.undo();
+    REQUIRE(root->visual_models.size() == 1);
+    CHECK(root->visual_models[0]->materials[0].shader.id == 17);
+
+    // Visual 1 starts with an empty model (simulating a mesh missing on disk at delete time) and
+    // is given an explicit shader; undo() must apply that shader when the geometry regenerates.
+    urdf::Visual empty_vis;
+    empty_vis.name = "vis_explicit";
+    empty_vis.geometry.type = std::make_shared<CpuMockGeometry>();
+    root->link.visual.push_back(empty_vis);
+    root->visual_models.emplace_back();
+
+    Shader explicit_shader{};
+    explicit_shader.id = 29;
+    DeleteVisualCommand del_explicit(root, 1, robot, explicit_shader);
+    del_explicit.execute();
+    REQUIRE(root->link.visual.size() == 1);
+    del_explicit.undo();
+    REQUIRE(root->visual_models.size() == 2);
+    CHECK(root->visual_models[1]->materials[0].shader.id == 29);
+}
+
+TEST_CASE("urdf::canGenerateGeometry validates primitives and mesh files without throwing") {
+    CHECK_FALSE(urdf::canGenerateGeometry(nullptr));
+
+    urdf::Box box;
+    CHECK(urdf::canGenerateGeometry(&box));
+
+    urdf::Mesh empty_mesh("");
+    CHECK_FALSE(urdf::canGenerateGeometry(&empty_mesh));
+
+    urdf::Mesh missing_mesh("missing.stl", "/nonexistent_dir_xyz/missing.stl");
+    CHECK_FALSE(urdf::canGenerateGeometry(&missing_mesh));
+
+    const std::string dir_path = std::filesystem::temp_directory_path().string();
+    urdf::Mesh dir_mesh(dir_path.c_str(), dir_path);
+    CHECK_FALSE(urdf::canGenerateGeometry(&dir_mesh));
+
+    const auto tmp_mesh =
+        std::filesystem::temp_directory_path() / "urdf_editor_can_generate_test.stl";
+    {
+        std::ofstream out(tmp_mesh);
+        out << "solid";
+    }
+    urdf::Mesh valid_mesh("part.stl", tmp_mesh.string());
+    CHECK(urdf::canGenerateGeometry(&valid_mesh));
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_mesh, ec);
 }
 
 TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files disappear") {
@@ -1035,7 +1075,7 @@ TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files d
     CHECK_FALSE(cb.isDirty());
     CHECK(mesh->filename == new_mesh_file.string());
     CHECK(mesh->resolved_path == new_mesh_file.string());
-    CHECK(root->visual_models[0].meshCount == 1);
+    CHECK(root->visual_models[0]->meshCount == 1);
 
     // Delete the original mesh file before undoing.
     std::filesystem::remove(old_mesh_file);
@@ -1043,7 +1083,7 @@ TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files d
     CHECK(cb.isDirty());
     CHECK(mesh->filename == old_mesh_file.string());
     CHECK(mesh->resolved_path == old_mesh_file.string());
-    CHECK(root->visual_models[0].meshCount == 0);
+    CHECK(root->visual_models[0]->meshCount == 0);
 
     // Delete the replacement mesh file before redoing; metadata and save-point stay symmetric.
     std::filesystem::remove(new_mesh_file);
@@ -1051,33 +1091,22 @@ TEST_CASE("UpdateGeometryMeshCommand undo/redo stays symmetric when mesh files d
     CHECK_FALSE(cb.isDirty());
     CHECK(mesh->filename == new_mesh_file.string());
     CHECK(mesh->resolved_path == new_mesh_file.string());
-    CHECK(root->visual_models[0].meshCount == 0);
+    CHECK(root->visual_models[0]->meshCount == 0);
 }
 
-TEST_CASE(
-    "CreateJointCommand::undo invokes detach callback and owning resolvers stay memory-safe") {
+TEST_CASE("CreateJointCommand::undo detaches joint and owning resolvers stay memory-safe") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     auto robot = std::make_shared<urdf::Robot>(root);
 
-    urdf::TreeNodePtr selected;
-    urdf::JointNodePtr detached_seen;
     CommandBuffer cb;
-
-    cb.add(std::make_shared<CreateJointCommand>("arm_joint", root, robot,
-                                                [&](const urdf::JointNodePtr& detached) {
-                                                    detached_seen = detached;
-                                                    if (selected == detached) selected.reset();
-                                                }));
+    cb.add(std::make_shared<CreateJointCommand>("arm_joint", root, robot));
     cb.execute();
     REQUIRE(root->children.size() == 1);
     auto created = root->children[0];
-    selected = created;
 
-    // Undo must invoke the detach callback and clear selection.
+    // Undo must detach the created joint from the robot tree.
     cb.undo();
     CHECK(root->children.empty());
-    CHECK(detached_seen == created);
-    CHECK(selected == nullptr);
 
     // Branch history with an owning-resolver property edit on the created joint, then release
     // external references and undo: must never dereference freed storage.
@@ -1088,7 +1117,6 @@ TEST_CASE(
     CHECK(created->joint.type == urdf::Joint::kRevolute);
     urdf::JointNode* raw_ptr = created.get();
     created.reset();
-    detached_seen.reset();
     cb.undo();
     CHECK(raw_ptr != nullptr);
 }
@@ -1096,13 +1124,12 @@ TEST_CASE(
 TEST_CASE("AddCollisionCommand preserves geometry identity across add -> edit -> undo -> redo") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     auto robot = std::make_shared<urdf::Robot>(root);
-    urdf::OriginRef origin_ref;
 
     urdf::Collision init_col;
     init_col.geometry.type = std::make_shared<CpuMockGeometry>();
 
     CommandBuffer cb;
-    cb.add(std::make_shared<AddCollisionCommand>(root, origin_ref, init_col));
+    cb.add(std::make_shared<AddCollisionCommand>(root, init_col));
     cb.execute();
     REQUIRE(root->link.collision.size() == 1);
     auto geom_ptr = root->link.collision[0].geometry.type;
@@ -1216,7 +1243,7 @@ TEST_CASE("Save As to another directory preserves mesh and texture undo/redo ass
     // dir_a/meshes/b.stl (not look in dir_b/meshes/b.stl) and export as ../dir_a/meshes/b.stl.
     cb.redo();
     CHECK(fs::path(mesh->resolved_path).lexically_normal() == mesh_b.lexically_normal());
-    CHECK(root->visual_models[0].meshCount == 1);
+    CHECK(root->visual_models[0]->meshCount == 1);
     REQUIRE(urdf::exportRobot(*robot, saved_b.string()));
     {
         auto r = urdf::buildRobot(saved_b.string().c_str());
@@ -1339,4 +1366,105 @@ TEST_CASE("CommandBuffer::execute ignores re-entrant execute calls safely") {
     CHECK(executions == 1);
     cb.undo();
     CHECK(executions == 0);
+}
+
+TEST_CASE("Coalescing std::optional<urdf::Origin> from nullopt preserves lazy creation on undo") {
+    CommandBuffer cb;
+    std::optional<urdf::Origin> origin;
+    int fk_calls = 0;
+    auto fk = [&]() { ++fk_calls; };
+    auto resolver = [&]() { return &origin; };
+    constexpr uint64_t kGizmoId = 0x47495A4D4F5F4944ULL;
+
+    const urdf::Origin p1({0.1F, 0.0F, 0.0F}, Vector3Zero());
+    const urdf::Origin p2({0.25F, -0.5F, 0.0F}, Vector3Zero());
+    const urdf::Origin p3({0.0F, 0.0F, 0.0F}, Vector3Zero());
+
+    // Frame 1: drags omitted origin from nullopt -> p1.
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(p1), fk, kGizmoId));
+    cb.execute();
+    REQUIRE(origin.has_value());
+    CHECK(origin->xyz.x == doctest::Approx(0.1F));
+    CHECK(fk_calls == 1);
+
+    // Frame 2: drags p1 -> p2 (coalesces into frame 1).
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(p2), fk, kGizmoId));
+    cb.execute();
+    CHECK(origin->xyz.x == doctest::Approx(0.25F));
+    CHECK(fk_calls == 2);
+
+    // Frame 3: drags back to identity origin p3; still not a no-op because initial was nullopt.
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(p3), fk, kGizmoId));
+    cb.execute();
+    cb.breakMerge();
+    REQUIRE(origin.has_value());
+    CHECK(cb.isDirty());
+    CHECK(cb.canUndo());
+
+    // Single undo removes the lazily created <origin> completely.
+    cb.undo();
+    CHECK_FALSE(origin.has_value());
+    CHECK_FALSE(cb.isDirty());
+    CHECK_FALSE(cb.canUndo());
+    CHECK(fk_calls == 4);
+
+    // Redo restores p3.
+    cb.redo();
+    REQUIRE(origin.has_value());
+    CHECK(origin->xyz.x == doctest::Approx(0.0F));
+    CHECK(fk_calls == 5);
+}
+
+TEST_CASE("Coalescing existing origin handles round-trip no-op and save-point boundaries") {
+    CommandBuffer cb;
+    const urdf::Origin start({1.0F, 0.0F, 0.0F}, Vector3Zero());
+    const urdf::Origin mid({1.5F, 0.0F, 0.0F}, Vector3Zero());
+    const urdf::Origin end({2.0F, 0.0F, 0.0F}, Vector3Zero());
+    std::optional<urdf::Origin> origin = start;
+    auto resolver = [&]() { return &origin; };
+    constexpr uint64_t kTargetA = (1ULL << 63) | 1ULL;
+    constexpr uint64_t kTargetB = (1ULL << 63) | 2ULL;
+
+    // Drag start -> mid -> start inside one merge window pops the no-op command cleanly.
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(mid), nullptr, kTargetA));
+    cb.execute();
+    CHECK(cb.isDirty());
+
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(start), nullptr, kTargetA));
+    cb.execute();
+    CHECK_FALSE(cb.isDirty());
+    CHECK_FALSE(cb.canUndo());
+
+    // Drag start -> mid, save, then drag mid -> end with the same merge ID: save point prevents
+    // coalescing across the saved boundary so undo stops at mid (clean).
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(mid), nullptr, kTargetA));
+    cb.execute();
+    cb.setSavePoint();
+    CHECK_FALSE(cb.isDirty());
+
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        resolver, origin, std::optional<urdf::Origin>(end), nullptr, kTargetA));
+    cb.execute();
+    CHECK(cb.isDirty());
+
+    // Distinct target merge IDs never coalesce even if breakMerge() was not called between them.
+    std::optional<urdf::Origin> other_origin = start;
+    cb.add(std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+        [&]() { return &other_origin; }, other_origin, std::optional<urdf::Origin>(mid), nullptr,
+        kTargetB));
+    cb.execute();
+
+    cb.undo();
+    CHECK(other_origin->xyz.x == doctest::Approx(1.0F));
+    CHECK(origin->xyz.x == doctest::Approx(2.0F));
+
+    cb.undo();
+    CHECK(origin->xyz.x == doctest::Approx(1.5F));
+    CHECK_FALSE(cb.isDirty());
 }

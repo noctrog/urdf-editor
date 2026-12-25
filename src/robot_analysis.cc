@@ -639,12 +639,13 @@ RobotStats computeRobotStats(const Robot& robot) {
             expandWorldBounds(local, world_mat, stats);
         };
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
-            const Model* mod = i < link->visual_models.size() ? &link->visual_models[i] : nullptr;
+            const Model* mod =
+                i < link->visual_models.size() ? &link->visual_models[i].raw() : nullptr;
             accumulate(link->link.visual[i].geometry.type, link->link.visual[i].origin, mod);
         }
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
             const Model* mod =
-                i < link->collision_models.size() ? &link->collision_models[i] : nullptr;
+                i < link->collision_models.size() ? &link->collision_models[i].raw() : nullptr;
             accumulate(link->link.collision[i].geometry.type, link->link.collision[i].origin, mod);
         }
     });
@@ -688,7 +689,7 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
             const Collision& col = link->link.collision[i];
             const Model* mod =
-                i < link->collision_models.size() ? &link->collision_models[i] : nullptr;
+                i < link->collision_models.size() ? &link->collision_models[i].raw() : nullptr;
             const LocalBounds local = computeGeometryLocalBounds(col.geometry.type, mod);
             if (!local.valid) {
                 report.skipped_geometries.push_back(fmt::format(

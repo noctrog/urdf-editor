@@ -124,18 +124,17 @@ void App::drawMaterialEditor() {
                 inputColorEdit4Undoable("Color", *mat.rgba, rgba_val_resolver, update_action);
 
                 if (ImGui::Button("Remove Color")) {
-                    auto old_rgba = mat.rgba;
-                    mat.rgba = std::nullopt;
+                    const auto old_rgba = mat.rgba;
                     command_buffer_.add(
                         std::make_shared<UpdatePropertyCommand<std::optional<Vector4>>>(
                             rgba_opt_resolver, old_rgba, std::nullopt, update_action));
                 }
             } else {
                 if (ImGui::Button("Add Color")) {
-                    mat.rgba = Vector4{0.5f, 0.5f, 0.5f, 1.0f};
+                    const std::optional<Vector4> default_rgba = Vector4{0.5f, 0.5f, 0.5f, 1.0f};
                     command_buffer_.add(
                         std::make_shared<UpdatePropertyCommand<std::optional<Vector4>>>(
-                            rgba_opt_resolver, std::nullopt, mat.rgba, update_action));
+                            rgba_opt_resolver, std::nullopt, default_rgba, update_action));
                 }
             }
 

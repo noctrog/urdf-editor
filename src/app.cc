@@ -16,13 +16,11 @@
 
 #include <algorithm>
 #include <array>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <loguru.hpp>
 #include <map>
 #include <nfd.hpp>
-#include <set>
 
 // Window defaults
 constexpr int kDefaultScreenWidth = 1200;
@@ -40,25 +38,6 @@ constexpr const char* kModName = "Cmd";
 #else
 constexpr const char* kModName = "Ctrl";
 #endif
-
-// Returns true if target matches root_joint or any link/joint inside its child subtree.
-static bool subtreeContainsNode(const urdf::JointNodePtr& root_joint,
-                                const urdf::TreeNodePtr& target) {
-    if (!root_joint || !target) return false;
-    if (root_joint == target) return true;
-    std::deque<urdf::LinkNodePtr> q;
-    if (root_joint->child) q.push_back(root_joint->child);
-    while (!q.empty()) {
-        auto link = q.front();
-        q.pop_front();
-        if (link == target) return true;
-        for (const auto& child_j : link->children) {
-            if (child_j == target) return true;
-            if (child_j && child_j->child) q.push_back(child_j->child);
-        }
-    }
-    return false;
-}
 
 App::App(int argc, char* argv[]) : bShowGrid_(true) {
     loguru::init(argc, argv);
@@ -173,13 +152,25 @@ Rectangle App::getViewportRect() const {
 }
 
 void App::update() {
+    const uint64_t rev_before = command_buffer_.revision();
     command_buffer_.execute();
+    if (command_buffer_.revision() != rev_before) {
+        reconcileSelection();
+    }
     updateJointSweep();
     updateWindowTitle();
     refreshAnalysisCaches();
 
     // Always drain platform gestures each frame so gestures over the sidebar/modals don't queue.
     const PlatformGestureDelta gestures = consumePlatformGestures();
+
+    // Suspend viewport camera controls and ray picking while any modal is active or pending so
+    // clicks/scrolls/MMB drags cannot interact through the dialog.
+    if (hasOpenModal()) {
+        camera_mmb_dragging_ = false;
+        hovered_node_.reset();
+        return;
+    }
 
     // Viewport hover & HUD check (guard HUD rect directly to avoid 1-frame lag).
     const Vector2 mouse = GetMousePosition();
@@ -232,7 +223,7 @@ void App::drawMenu() {
     if (IsFileDropped()) {
         FilePathList dropped = LoadDroppedFiles();
         std::string dropped_urdf;
-        if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        if (!hasOpenModal() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
             for (unsigned int i = 0; i < dropped.count; ++i) {
                 if (dropped.paths[i] && editor::hasUrdfExtension(dropped.paths[i])) {
                     dropped_urdf = dropped.paths[i];
@@ -256,143 +247,11 @@ void App::drawMenu() {
     drawJointStatesPanel();
     drawXmlPreviewPanel();
     drawStatusBar();
-    drawMirrorModal();
-    drawXacroArgsModal();
+    drawActiveModal();
 
-    // Validation popup (triggered by saveFile)
-    if (pending_save_) {
-        ImGui::OpenPopup("Validation");
-        pending_save_ = false;
-    }
-    if (ImGui::BeginPopupModal("Validation", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        bool has_errors = false;
-        for (const auto& msg : validation_results_) {
-            if (msg.level == urdf::ValidationMessage::kError) has_errors = true;
-            drawValidationMessage(msg);
-        }
-        ImGui::Separator();
-        if (has_errors) {
-            ImGui::Text("Errors must be fixed before saving.");
-            if (ImGui::Button("OK")) {
-                ImGui::CloseCurrentPopup();
-            }
-        } else {
-            if (ImGui::Button("Save anyway")) {
-                if (writeRobotToPath(pending_save_path_)) {
-                    LOG_F(INFO, "Saved with warnings: %s", pending_save_path_.c_str());
-                }
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel")) {
-                ImGui::CloseCurrentPopup();
-            }
-        }
-        ImGui::EndPopup();
-    }
-
-    // Unsaved-changes confirmation modal
-    if (pending_discard_) {
-        ImGui::OpenPopup("Unsaved Changes");
-        pending_discard_ = false;
-    }
-    if (ImGui::BeginPopupModal("Unsaved Changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("You have unsaved changes. Discard them?");
-        ImGui::Separator();
-        if (ImGui::Button("Discard")) {
-            if (discard_action_) discard_action_();
-            discard_action_ = nullptr;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
-            discard_action_ = nullptr;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    // Load error modal (triggered when opening an invalid URDF or missing xacro fails)
-    if (pending_load_error_) {
-        ImGui::OpenPopup("Load Error");
-        pending_load_error_ = false;
-    }
-    if (ImGui::BeginPopupModal("Load Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (load_error_missing_xacro_) {
-            ImGui::TextColored(ImVec4(1.0F, 0.72F, 0.25F, 1.0F), "Xacro tool not found:");
-        } else {
-            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to load URDF file:");
-        }
-        ImGui::Spacing();
-        const float wrap_w = ImGui::GetFontSize() * 38.0F;
-        const ImVec2 text_sz =
-            ImGui::CalcTextSize(load_error_message_.c_str(), nullptr, false, wrap_w);
-        const float box_h = std::min(300.0F, std::max(40.0F, text_sz.y + 12.0F));
-        if (ImGui::BeginChild("##LoadErrorMsg", ImVec2(wrap_w + 20.0F, box_h), false)) {
-            ImGui::PushTextWrapPos(wrap_w);
-            ImGui::TextUnformatted(load_error_message_.c_str());
-            ImGui::PopTextWrapPos();
-        }
-        ImGui::EndChild();
-        ImGui::Separator();
-        if (load_error_missing_xacro_) {
-            const std::string install_cmd = urdf::xacroInstallCommand();
-            if (ImGui::Button(fmt::format("Copy '{}'", install_cmd).c_str())) {
-                ImGui::SetClipboardText(install_cmd.c_str());
-                xacro_cmd_copied_until_ = GetTime() + 1.5;
-            }
-            if (GetTime() < xacro_cmd_copied_until_) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.25F, 0.9F, 0.35F, 1.0F), "Copied!");
-            }
-            ImGui::SameLine();
-        }
-        if (ImGui::Button("OK") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    // Save error modal (triggered when writing a URDF file fails)
-    if (pending_save_error_) {
-        ImGui::OpenPopup("Save Error");
-        pending_save_error_ = false;
-    }
-    if (ImGui::BeginPopupModal("Save Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to save URDF file:");
-        ImGui::Spacing();
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
-        ImGui::TextWrapped("%s", save_error_message_.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::Separator();
-        if (ImGui::Button("OK")) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    // About modal (triggered by Help -> About)
-    if (pending_about_) {
-        ImGui::OpenPopup("About URDF Editor");
-        pending_about_ = false;
-    }
-    if (ImGui::BeginPopupModal("About URDF Editor", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("URDF Editor");
-        ImGui::TextDisabled("Platform-agnostic WYSIWYG editor for ROS URDF robot descriptions.");
-        ImGui::Separator();
-        ImGui::Text("Built with: raylib, Dear ImGui, raygizmo, pugixml, Assimp, NFD.");
-        ImGui::Spacing();
-        ImGui::Text(
-            "Camera: MMB or two-finger scroll to orbit, Shift to pan, Ctrl+scroll to zoom.");
-        ImGui::Separator();
-        if (ImGui::Button("Close")) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    // Seal property-edit command coalescing once no widget or popup is actively being edited.
-    if (!ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+    // Seal property-edit command coalescing once no widget, gizmo, or popup is actively editing.
+    if (!ImGui::IsAnyItemActive() && gizmo_.state < RGIZMO_STATE_ACTIVE && !hasOpenModal() &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
         command_buffer_.breakMerge();
     }
 
@@ -428,123 +287,115 @@ void App::draw() {
 }
 
 void App::commitActiveEdits() {
-    if (active_gizmo_commit_) {
-        auto commit = std::move(active_gizmo_commit_);
-        active_gizmo_commit_ = nullptr;
-        commit();
-    }
     command_buffer_.execute();
     command_buffer_.breakMerge();
+    reconcileSelection();
 }
 
 void App::guardUnsavedChanges(std::function<void()> action) {
     commitActiveEdits();
     if (command_buffer_.isDirty()) {
-        discard_action_ = std::move(action);
-        pending_discard_ = true;
+        openModal(DiscardModal{std::move(action)});
     } else {
         action();
     }
 }
 
-void App::selectNode(const urdf::TreeNodePtr& node) {
-    commitActiveEdits();
-    selected_node_ = node;
-    selected_origin_ref_.clear();
+void App::resetGizmoState() {
+    if (prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE || gizmo_.state >= RGIZMO_STATE_ACTIVE) {
+        command_buffer_.breakMerge();
+    }
     gizmo_unsnapped_origin_.reset();
     prev_gizmo_state_ = RGIZMO_STATE_COLD;
     gizmo_.state = RGIZMO_STATE_COLD;
     gizmo_.update.angle = 0.0f;
     gizmo_.update.translation = Vector3Zero();
+}
+
+void App::dismissMirrorModal() {
+    if (auto* mirror = std::get_if<MirrorModal>(&active_modal_)) {
+        if (modal_needs_open_) {
+            active_modal_.emplace<std::monostate>();
+            modal_needs_open_ = false;
+        } else {
+            // Keep MirrorModal alive for one frame so drawActiveModal() can invoke
+            // ImGui::CloseCurrentPopup() instead of orphaning it in g.OpenPopupStack.
+            mirror->source_link.reset();
+        }
+    }
+}
+
+void App::assignSelectedNode(const urdf::TreeNodePtr& node) {
+    selected_node_ = node;
+    selected_origin_ref_.clear();
+    resetGizmoState();
     pending_tab_ = -1;
     rename_error_.clear();
     inertial_error_.clear();
 }
 
+void App::selectNode(const urdf::TreeNodePtr& node) {
+    commitActiveEdits();
+    assignSelectedNode(node);
+}
+
 void App::clearSelection() {
-    selectNode(nullptr);
+    assignSelectedNode(nullptr);
     hovered_node_.reset();
-    mirror_source_link_.reset();
-    pending_mirror_ = false;
+    dismissMirrorModal();
     material_rename_error_.clear();
 }
 
-void App::clearSelectionIfInSubtree(const urdf::JointNodePtr& detached_root) {
-    if (subtreeContainsNode(detached_root, selected_node_)) {
-        selectNode(nullptr);
+void App::reconcileSelection() {
+    if (!robot_) {
+        clearSelection();
+        return;
     }
-    if (subtreeContainsNode(detached_root, hovered_node_)) {
+    if (selected_node_ && !editor::robotContainsNode(*robot_, selected_node_)) {
+        assignSelectedNode(nullptr);
+    }
+    if (hovered_node_ && !editor::robotContainsNode(*robot_, hovered_node_)) {
         hovered_node_.reset();
     }
-    if (mirror_source_link_ && subtreeContainsNode(detached_root, mirror_source_link_)) {
-        mirror_source_link_.reset();
-        pending_mirror_ = false;
+    if (const auto* mirror = std::get_if<MirrorModal>(&active_modal_)) {
+        if (!mirror->source_link || !editor::robotContainsNode(*robot_, mirror->source_link)) {
+            dismissMirrorModal();
+        }
+    }
+    if (selected_origin_ref_.isValid() &&
+        !editor::isOriginRefValidForNode(selected_node_, selected_origin_ref_)) {
+        selected_origin_ref_.clear();
+        resetGizmoState();
     }
 }
 
-std::function<urdf::Origin*()> App::originResolverForSelection() const {
-    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-        if (!selected_origin_ref_.isValid()) return nullptr;
-        const urdf::OriginRef ref = selected_origin_ref_;
-        return [link, ref]() -> urdf::Origin* { return ref.resolve(link); };
-    }
-    if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-        if (joint->joint.origin) {
-            return [joint]() -> urdf::Origin* {
-                return joint->joint.origin ? &*joint->joint.origin : nullptr;
-            };
-        }
-    }
-    return nullptr;
+void App::performUndo() {
+    command_buffer_.undo();
+    reconcileSelection();
+}
+
+void App::performRedo() {
+    command_buffer_.redo();
+    reconcileSelection();
 }
 
 void App::newRobot() {
-    active_gizmo_commit_ = nullptr;
     clearSelection();
+    clearAnalysisCaches();
     command_buffer_.reset();
     urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     robot_ = std::make_shared<urdf::Robot>(root);
     robot_->setShader(shader_);
-    current_file_path_.clear();
-    loaded_xacro_source_.clear();
-    loaded_xacro_args_.clear();
+    doc_ = {};
     bJointSweepActive_ = false;
     saved_poses_.clear();
-    watched_file_mtime_.reset();
-    resetAutoReloadBackoff();
-    clearReloadStatus();
-}
-
-const std::string& App::activeDiskPath() const {
-    return !current_file_path_.empty() ? current_file_path_ : loaded_xacro_source_;
-}
-
-void App::resetAutoReloadBackoff() {
-    failed_reload_mtime_.reset();
-    failed_reload_attempts_ = 0;
-    next_auto_reload_retry_ = 0.0;
-}
-
-void App::queueLoadError(std::string message, bool missing_xacro) {
-    load_error_missing_xacro_ = missing_xacro;
-    xacro_cmd_copied_until_ = 0.0;
-    load_error_message_ = std::move(message);
-    pending_load_error_ = true;
-}
-
-void App::clearReloadStatus() {
-    reload_status_msg_.clear();
-    reload_status_is_error_ = false;
-    reload_status_until_ = 0.0;
 }
 
 void App::reportLoadError(std::string message, bool silent, bool missing_xacro) {
     if (silent) {
-        reload_status_msg_ = std::move(message);
-        reload_status_is_error_ = true;
-        reload_status_until_ = 0.0;  // Persist until the next successful reload or file change.
+        doc_.setReloadError(std::move(message));
     } else {
-        queueLoadError(std::move(message), missing_xacro);
+        openModal(LoadErrorModal{std::move(message), missing_xacro, 0.0});
     }
 }
 
@@ -558,25 +409,28 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     new_robot->buildGeometry();
     new_robot->forwardKinematics();
 
-    const std::string prev_disk_path = activeDiskPath();
-    active_gizmo_commit_ = nullptr;
+    const std::string prev_disk_path = doc_.activeDiskPath();
     clearSelection();
+    clearAnalysisCaches();
     command_buffer_.reset();
     bJointSweepActive_ = false;
     robot_ = std::move(new_robot);
-    current_file_path_ = file_path;
-    loaded_xacro_source_ = xacro_source;
-    loaded_xacro_args_ = xacro_source.empty() ? std::vector<std::pair<std::string, std::string>>{}
-                                              : std::move(xacro_args);
-    const std::string& disk_path = activeDiskPath();
-    if (disk_path != prev_disk_path) {
+
+    DocumentState next_doc;
+    next_doc.file_path = file_path;
+    next_doc.xacro_source = xacro_source;
+    if (!xacro_source.empty()) {
+        next_doc.xacro_args = std::move(xacro_args);
+    }
+    const std::string& disk_path = next_doc.activeDiskPath();
+    next_doc.watched_mtime = loaded_mtime ? loaded_mtime : editor::queryFileMtime(disk_path);
+    doc_ = std::move(next_doc);
+
+    if (doc_.activeDiskPath() != prev_disk_path) {
         saved_poses_.clear();
     }
-    watched_file_mtime_ = loaded_mtime ? loaded_mtime : editor::queryFileMtime(disk_path);
-    resetAutoReloadBackoff();
-    clearReloadStatus();
     if (record_recent) {
-        recordRecentFile(disk_path);
+        recordRecentFile(doc_.activeDiskPath());
     }
 }
 
@@ -621,14 +475,14 @@ void App::loadFile(const std::string& path) {
     if (is_xacro) {
         const std::vector<urdf::XacroArg> args = urdf::parseXacroArgs(path);
         if (!args.empty()) {
-            pending_xacro_path_ = path;
-            pending_xacro_args_list_.clear();
-            pending_xacro_args_list_.reserve(args.size());
+            XacroArgsModal modal;
+            modal.path = path;
+            modal.args.reserve(args.size());
             for (const auto& arg : args) {
-                pending_xacro_args_list_.push_back(
+                modal.args.push_back(
                     {arg.name, arg.default_value, arg.default_value, arg.has_default});
             }
-            pending_xacro_args_ = true;
+            openModal(std::move(modal));
             return;
         }
     }
@@ -636,7 +490,7 @@ void App::loadFile(const std::string& path) {
 }
 
 bool App::reloadCurrentFile(bool silent_errors) {
-    const std::string path = activeDiskPath();
+    const std::string path = doc_.activeDiskPath();
     if (path.empty()) return false;
 
     // Snapshot joint poses and current selection by name so reloading keeps inspection context.
@@ -655,8 +509,8 @@ bool App::reloadCurrentFile(bool silent_errors) {
         }
     }
 
-    const bool is_xacro = !loaded_xacro_source_.empty() && current_file_path_.empty();
-    const auto saved_args = loaded_xacro_args_;
+    const bool is_xacro = doc_.isExpandedXacro();
+    const auto saved_args = doc_.xacro_args;
     const bool loaded = loadDocumentFromDisk(path, is_xacro, saved_args, silent_errors,
                                              /*record_recent=*/false);
 
@@ -671,38 +525,37 @@ bool App::reloadCurrentFile(bool silent_errors) {
                 if (!selected_node_ && j->joint.name == selected_name) selectNode(j);
             });
         }
-        reload_status_msg_ = "Reloaded";
-        reload_status_is_error_ = false;
-        reload_status_until_ = GetTime() + 2.5;
+        doc_.setReloadSuccess(GetTime());
     }
     return loaded;
 }
 
 void App::pollAutoReload() {
     if (!bAutoReload_) return;
-    const std::string& path = activeDiskPath();
+    const std::string& path = doc_.activeDiskPath();
     if (path.empty() || command_buffer_.isDirty()) return;
-    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || ImGui::IsAnyItemActive()) {
+    if (hasOpenModal() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || ImGui::IsAnyItemActive()) {
         return;
     }
 
     const double now = GetTime();
     constexpr double kPollIntervalSec = 0.5;
-    if (now - last_auto_reload_poll_ < kPollIntervalSec) return;
-    last_auto_reload_poll_ = now;
+    if (now - doc_.last_auto_reload_poll < kPollIntervalSec) return;
+    doc_.last_auto_reload_poll = now;
 
     const auto current_mtime = editor::queryFileMtime(path);
     if (!current_mtime) return;
-    if (watched_file_mtime_ && *current_mtime == *watched_file_mtime_) return;
+    if (doc_.watched_mtime && *current_mtime == *doc_.watched_mtime) return;
 
     constexpr int kMaxAutoReloadRetries = 3;
-    if (failed_reload_mtime_ && *current_mtime == *failed_reload_mtime_) {
-        if (failed_reload_attempts_ > kMaxAutoReloadRetries || now < next_auto_reload_retry_) {
+    if (doc_.failed_reload_mtime && *current_mtime == *doc_.failed_reload_mtime) {
+        if (doc_.failed_reload_attempts > kMaxAutoReloadRetries ||
+            now < doc_.next_auto_reload_retry) {
             return;
         }
     } else {
-        resetAutoReloadBackoff();
+        doc_.resetAutoReloadBackoff();
     }
 
     if (!reloadCurrentFile(/*silent_errors=*/true)) {
@@ -710,13 +563,13 @@ void App::pollAutoReload() {
         // partial writes or xacro include saves, without spamming disk forever on persistent
         // syntax errors. Compute deadline after the failed load so slow xacro failures do not
         // consume the backoff window.
-        failed_reload_mtime_ = current_mtime;
-        ++failed_reload_attempts_;
-        const double delay =
-            std::min(4.0, 0.5 * static_cast<double>(1 << std::min(failed_reload_attempts_ - 1, 3)));
+        doc_.failed_reload_mtime = current_mtime;
+        ++doc_.failed_reload_attempts;
+        const double delay = std::min(
+            4.0, 0.5 * static_cast<double>(1 << std::min(doc_.failed_reload_attempts - 1, 3)));
         const double finished = GetTime();
-        last_auto_reload_poll_ = finished;
-        next_auto_reload_retry_ = finished + delay;
+        doc_.last_auto_reload_poll = finished;
+        doc_.next_auto_reload_retry = finished + delay;
     }
 }
 
@@ -749,40 +602,37 @@ bool App::writeRobotToPath(const std::string& path) {
         if (!target_dir.empty()) {
             robot_->setUrdfDir(target_dir);
         }
-        current_file_path_ = path;
-        loaded_xacro_source_.clear();
-        loaded_xacro_args_.clear();
-        watched_file_mtime_ = editor::queryFileMtime(path);
-        resetAutoReloadBackoff();
-        clearReloadStatus();
+        DocumentState saved_doc;
+        saved_doc.file_path = path;
+        saved_doc.watched_mtime = editor::queryFileMtime(path);
+        doc_ = std::move(saved_doc);
         command_buffer_.setSavePoint();
         recordRecentFile(path);
         return true;
     }
 
-    save_error_message_ = fmt::format("Could not write URDF file '{}'.", path);
-    pending_save_error_ = true;
+    openModal(SaveErrorModal{fmt::format("Could not write URDF file '{}'.", path)});
     return false;
 }
 
 void App::saveToPath(const std::string& path) {
     if (!robot_) return;
     commitActiveEdits();
-    validation_results_ = robot_->validate();
-    if (validation_results_.empty()) {
+    std::vector<urdf::ValidationMessage> messages = robot_->validate();
+    if (messages.empty()) {
         if (writeRobotToPath(path)) {
             LOG_F(INFO, "Saved URDF: %s", path.c_str());
         }
     } else {
-        pending_save_ = true;
-        pending_save_path_ = path;
+        openModal(ValidationModal{path, std::move(messages)});
     }
 }
 
 void App::saveFile() {
     if (!robot_) return;
-    if (!current_file_path_.empty()) {
-        saveToPath(current_file_path_);
+    if (!doc_.file_path.empty()) {
+        const std::string path = doc_.file_path;
+        saveToPath(path);
     } else {
         saveFileAs();
     }
@@ -824,17 +674,8 @@ void App::resetAllJoints() {
 void App::updateWindowTitle() {
     std::string title = "URDF Editor";
     if (robot_) {
-        std::string display_name;
-        if (!current_file_path_.empty()) {
-            display_name = std::filesystem::path(current_file_path_).filename().string();
-        } else if (!loaded_xacro_source_.empty()) {
-            display_name = fmt::format(
-                "{} (expanded)", std::filesystem::path(loaded_xacro_source_).filename().string());
-        } else {
-            display_name = "Untitled";
-        }
-        title =
-            fmt::format("URDF Editor - {}{}", display_name, command_buffer_.isDirty() ? "*" : "");
+        title = fmt::format("URDF Editor - {}{}", doc_.displayName(),
+                            command_buffer_.isDirty() ? "*" : "");
     }
     if (title != last_window_title_) {
         SetWindowTitle(title.c_str());
@@ -845,54 +686,43 @@ void App::updateWindowTitle() {
 void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
-    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
-    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || active_gizmo_commit_ || ImGui::IsAnyItemActive()) {
+    if (hasOpenModal() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
+    if (gizmo_.state >= RGIZMO_STATE_ACTIVE || ImGui::IsAnyItemActive()) {
         return;
     }
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Z)) {
-        command_buffer_.undo();
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Y)) {
-        command_buffer_.redo();
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_Z)) {
-        command_buffer_.redo();
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_O)) {
+        performUndo();
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_Y) ||
+               ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_Z)) {
+        performRedo();
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_O)) {
         guardUnsavedChanges([this]() { openFile(); });
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_R)) {
-        if (!activeDiskPath().empty()) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_R)) {
+        if (!doc_.activeDiskPath().empty()) {
             guardUnsavedChanges([this]() { reloadCurrentFile(); });
         }
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_S)) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiMod_Shift | ImGuiKey_S)) {
         if (robot_) saveFileAs();
     } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_S)) {
         if (robot_) saveFile();
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_N)) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_N)) {
         guardUnsavedChanges([this]() { newRobot(); });
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_J)) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_J)) {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
         if (link_node) {
             createJoint(link_node);
         }
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_D)) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_D)) {
         auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_);
         if (link_node && !link_node->parent.expired()) {
             duplicateSubtree(link_node);
         }
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_M)) {
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Shortcut | ImGuiKey_M)) {
         if (auto mirror_link = mirrorableLinkForSelection()) {
             openMirrorModal(mirror_link);
         }
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
         deleteSelectedJoint();
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F, false) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
@@ -922,27 +752,20 @@ void App::handleShortcuts() {
 
 void App::createJoint(const urdf::LinkNodePtr& parent) {
     if (!parent || !robot_) return;
-    urdf::LinkNodePtr parent_copy = parent;
-    command_buffer_.add(std::make_shared<CreateJointCommand>(
-        "new_joint", parent_copy, robot_,
-        [this](const urdf::JointNodePtr& detached) { clearSelectionIfInSubtree(detached); }));
+    command_buffer_.add(std::make_shared<CreateJointCommand>("new_joint", parent, robot_));
 }
 
 void App::duplicateSubtree(const urdf::LinkNodePtr& link) {
     if (!link || link->parent.expired() || !robot_) return;
-    command_buffer_.add(std::make_shared<CloneSubtreeCommand>(
-        link, robot_, shader_,
-        [this](const urdf::JointNodePtr& detached) { clearSelectionIfInSubtree(detached); }));
+    command_buffer_.add(std::make_shared<CloneSubtreeCommand>(link, robot_, shader_));
 }
 
 void App::deleteSelectedJoint() {
     if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-        command_buffer_.add(std::make_shared<DeleteJointCommand>(joint_node, robot_, selected_node_,
-                                                                 selected_origin_ref_));
+        command_buffer_.add(std::make_shared<DeleteJointCommand>(joint_node, robot_));
     } else if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
         if (auto parent_joint = link_node->parent.lock()) {
-            command_buffer_.add(std::make_shared<DeleteJointCommand>(
-                parent_joint, robot_, selected_node_, selected_origin_ref_));
+            command_buffer_.add(std::make_shared<DeleteJointCommand>(parent_joint, robot_));
         }
     }
 }
@@ -1011,14 +834,14 @@ void App::drawToolbar() {
             }
 
             if (ImGui::MenuItem("Reload", fmt::format("{}+R", kModName).c_str(), false,
-                                !activeDiskPath().empty())) {
+                                !doc_.activeDiskPath().empty())) {
                 guardUnsavedChanges([this]() { reloadCurrentFile(); });
             }
             if (ImGui::MenuItem("Auto-Reload on Change", nullptr, &bAutoReload_)) {
                 if (bAutoReload_) {
-                    watched_file_mtime_ = editor::queryFileMtime(activeDiskPath());
-                    resetAutoReloadBackoff();
-                    last_auto_reload_poll_ = GetTime();
+                    doc_.watched_mtime = editor::queryFileMtime(doc_.activeDiskPath());
+                    doc_.resetAutoReloadBackoff();
+                    doc_.last_auto_reload_poll = GetTime();
                 }
             }
             ImGui::Separator();
@@ -1041,11 +864,11 @@ void App::drawToolbar() {
         if (ImGui::BeginMenu("Edit")) {
             if (ImGui::MenuItem("Undo", fmt::format("{}+Z", kModName).c_str(), false,
                                 command_buffer_.canUndo())) {
-                command_buffer_.undo();
+                performUndo();
             }
             if (ImGui::MenuItem("Redo", fmt::format("{}+Y", kModName).c_str(), false,
                                 command_buffer_.canRedo())) {
-                command_buffer_.redo();
+                performRedo();
             }
             ImGui::Separator();
             if (ImGui::MenuItem("New Robot", fmt::format("{}+N", kModName).c_str())) {
@@ -1137,7 +960,7 @@ void App::drawToolbar() {
 
         if (ImGui::BeginMenu("Help")) {
             if (ImGui::MenuItem("About")) {
-                pending_about_ = true;
+                openModal(AboutModal{});
             }
             ImGui::EndMenu();
         }
@@ -1147,13 +970,20 @@ void App::drawToolbar() {
     ImGui::EndMainMenuBar();
 }
 
+void App::clearAnalysisCaches() {
+    robot_stats_ = {};
+    self_collisions_.clear();
+    skipped_collision_geometries_.clear();
+    colliding_links_.clear();
+    analysis_robot_ = nullptr;
+    analysis_cmd_rev_ = 0;
+    analysis_pose_rev_ = 0;
+    analysis_checked_collisions_ = false;
+}
+
 void App::refreshAnalysisCaches() {
     if (!robot_) {
-        robot_stats_ = {};
-        self_collisions_.clear();
-        skipped_collision_geometries_.clear();
-        colliding_links_.clear();
-        analysis_robot_ = nullptr;
+        clearAnalysisCaches();
         return;
     }
     const uint64_t cmd_rev = command_buffer_.revision();
@@ -1188,9 +1018,12 @@ void App::refreshAnalysisCaches() {
 }
 
 void App::cleanup() {
-    // Release commands and robot GPU resources while the OpenGL context is still alive.
-    active_gizmo_commit_ = nullptr;
+    // Release commands, modals, cached link handles, and robot GPU resources while the OpenGL
+    // context is still alive.
     clearSelection();
+    clearAnalysisCaches();
+    active_modal_.emplace<std::monostate>();
+    modal_needs_open_ = false;
     command_buffer_.reset();
     robot_.reset();
     removePlatformGestures();

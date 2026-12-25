@@ -7,12 +7,16 @@
 #include <robot.h>
 #include <xacro.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <nfd.hpp>
 #include <optional>
 #include <set>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
 // Owns the editor window, UI state, rendering resources, and active robot.
@@ -81,10 +85,20 @@ class App {
     void drawStatusBar();
     // Refreshes cached robot stats and (when enabled) self-collision pairs when state changes.
     void refreshAnalysisCaches();
-    // Draws the Mirror Subtree modal dialog.
-    void drawMirrorModal();
-    // Draws the Xacro Arguments modal dialog when opening a .xacro with <xacro:arg> declarations.
-    void drawXacroArgsModal();
+    // Clears cached robot stats, self-collision pairs, and colliding link handles.
+    void clearAnalysisCaches();
+    // Draws whichever modal dialog is currently held by active_modal_.
+    void drawActiveModal();
+    // Returns true if a modal dialog is active or queued to open.
+    bool hasOpenModal() const { return !std::holds_alternative<std::monostate>(active_modal_); }
+    // Dismisses an active MirrorModal safely without orphaning an open ImGui popup.
+    void dismissMirrorModal();
+    // Replaces active_modal_ with modal and flags ImGui to open it on the next draw pass.
+    template <typename ModalT>
+    void openModal(ModalT&& modal) {
+        active_modal_.emplace<std::decay_t<ModalT>>(std::forward<ModalT>(modal));
+        modal_needs_open_ = true;
+    }
     // Opens the Mirror Subtree dialog targeting the supplied non-root link.
     void openMirrorModal(const urdf::LinkNodePtr& link);
     // Returns the non-root link targeted by Mirror Subtree for the current selection, if any.
@@ -132,22 +146,14 @@ class App {
     bool reloadCurrentFile(bool silent_errors = false);
     // Polls the active disk file's mtime when Auto-Reload is enabled and reloads on change.
     void pollAutoReload();
-    // Resets auto-reload failure tracking and retry backoff state.
-    void resetAutoReloadBackoff();
-    // Returns the active on-disk source path (current URDF or expanded .xacro source).
-    const std::string& activeDiskPath() const;
     // Activates a newly parsed robot, builds GPU geometry/FK, updates paths, and records history.
     void activateLoadedRobot(
         urdf::RobotPtr new_robot, const std::string& file_path, const std::string& xacro_source,
         std::vector<std::pair<std::string, std::string>> xacro_args = {},
         std::optional<std::filesystem::file_time_type> loaded_mtime = std::nullopt,
         bool record_recent = true);
-    // Queues the Load Error modal with the given message and optional missing-xacro hint state.
-    void queueLoadError(std::string message, bool missing_xacro = false);
     // Reports a load/reload error either silently in the status bar or via the Load Error modal.
     void reportLoadError(std::string message, bool silent, bool missing_xacro = false);
-    // Clears any transient reload status badge/error message.
-    void clearReloadStatus();
     // Opens a URDF file after confirming that unsaved work can be discarded.
     void openFile();
     // Saves to the current file path, or delegates to Save As if none is set.
@@ -166,24 +172,30 @@ class App {
     void resetAllJoints();
     // Advances continuous joint-limit sweep animation when enabled.
     void updateJointSweep();
-    // Creates a new fixed joint and child link beneath parent with undo selection cleanup.
+    // Creates a new fixed joint and child link beneath parent.
     void createJoint(const urdf::LinkNodePtr& parent);
     // Deletes the selected joint or the parent joint of a selected non-root link.
     void deleteSelectedJoint();
-    // Clones a non-root link subtree via CloneSubtreeCommand with undo selection cleanup.
+    // Clones a non-root link subtree via CloneSubtreeCommand.
     void duplicateSubtree(const urdf::LinkNodePtr& link);
+    // Undoes the last command and reconciles UI selection against the updated tree.
+    void performUndo();
+    // Redoes the next command and reconciles UI selection against the updated tree.
+    void performRedo();
     // Computes the clamped viewport rectangle to the right of the sidebar and below the menu bar.
     Rectangle getViewportRect() const;
     // Commits any active widget/gizmo edit transaction and executes queued commands.
     void commitActiveEdits();
-    // Selects a tree node and resets transient origin/gizmo/error state.
+    // Resets transient gizmo drag/snap state to cold.
+    void resetGizmoState();
+    // Applies a new selected node and resets transient origin/gizmo/error state without committing.
+    void assignSelectedNode(const urdf::TreeNodePtr& node);
+    // Selects a tree node after committing active edits.
     void selectNode(const urdf::TreeNodePtr& node);
-    // Clears selection, hover, origin, gizmo, and active widget snapshot state.
+    // Clears selection, hover, origin, gizmo, and modal target state.
     void clearSelection();
-    // Clears selection/hover if they reference any node inside the detached subtree.
-    void clearSelectionIfInSubtree(const urdf::JointNodePtr& detached_root);
-    // Returns a container-safe resolver for the currently selected origin, if any.
-    std::function<urdf::Origin*()> originResolverForSelection() const;
+    // Drops selection/hover/origin/modal references that are no longer attached to robot_.
+    void reconcileSelection();
     // Runs an action immediately or after confirmation when the document is dirty.
     void guardUnsavedChanges(std::function<void()> action);
 
@@ -238,7 +250,6 @@ class App {
     bool bWindowShouldClose_;
     int menubar_height_{0};
     float side_panel_width_{350.0F};
-    bool pending_about_{false};
     std::string rename_error_;
     std::string material_rename_error_;
     std::string inertial_error_;
@@ -253,44 +264,54 @@ class App {
     // and subsequent values are collision indices offset by the visual count.
     int pending_tab_ = -1;
 
-    // Tracks validation that must be acknowledged before a save proceeds.
-    std::vector<urdf::ValidationMessage> validation_results_;
-    bool pending_save_ = false;
-    std::string pending_save_path_;
-
-    // Stores an action deferred until the user confirms discarding unsaved work.
-    bool pending_discard_ = false;
-    std::function<void()> discard_action_;
-
-    // Tracks a URDF/xacro load failure to display in the Load Error modal.
-    bool pending_load_error_ = false;
-    bool load_error_missing_xacro_ = false;
-    double xacro_cmd_copied_until_ = 0.0;
-    std::string load_error_message_;
-
-    // Tracks pending .xacro argument overrides before invoking the xacro CLI.
-    struct PendingXacroArgRow {
+    // Modal dialog payloads; at most one modal may be active at a time.
+    struct ValidationModal {
+        static constexpr const char* kTitle = "Validation###ValidationModal";
+        std::string save_path;
+        std::vector<urdf::ValidationMessage> messages;
+    };
+    struct DiscardModal {
+        static constexpr const char* kTitle = "Unsaved Changes";
+        std::function<void()> action;
+    };
+    struct LoadErrorModal {
+        static constexpr const char* kTitle = "Load Error";
+        std::string message;
+        bool missing_xacro = false;
+        double copied_until = 0.0;
+    };
+    struct SaveErrorModal {
+        static constexpr const char* kTitle = "Save Error";
+        std::string message;
+    };
+    struct XacroArgRow {
         std::string name;
         std::string original_default;
         std::string current_value;
         bool has_default = false;
     };
-    bool pending_xacro_args_ = false;
-    std::string pending_xacro_path_;
-    std::vector<PendingXacroArgRow> pending_xacro_args_list_;
+    struct XacroArgsModal {
+        static constexpr const char* kTitle = "Xacro Arguments";
+        std::string path;
+        std::vector<XacroArgRow> args;
+    };
+    struct MirrorModal {
+        static constexpr const char* kTitle = "Mirror Subtree";
+        urdf::LinkNodePtr source_link;
+        urdf::MirrorAxis axis = urdf::MirrorAxis::kY;
+        std::string find_str;
+        std::string replace_str;
+        bool mirror_mesh_scale = true;
+        bool custom_naming = false;
+    };
+    struct AboutModal {
+        static constexpr const char* kTitle = "About URDF Editor";
+    };
 
-    // Tracks a URDF save failure to display in the Save Error modal.
-    bool pending_save_error_ = false;
-    std::string save_error_message_;
-
-    // Mirror Subtree modal state.
-    bool pending_mirror_ = false;
-    urdf::LinkNodePtr mirror_source_link_;
-    urdf::MirrorAxis mirror_axis_ = urdf::MirrorAxis::kY;
-    std::string mirror_find_;
-    std::string mirror_replace_;
-    bool mirror_mesh_scale_ = true;
-    bool mirror_custom_naming_ = false;
+    using ModalState = std::variant<std::monostate, ValidationModal, DiscardModal, LoadErrorModal,
+                                    SaveErrorModal, XacroArgsModal, MirrorModal, AboutModal>;
+    ModalState active_modal_;
+    bool modal_needs_open_ = false;
 
     // Cached live URDF XML preview state.
     std::string xml_preview_cache_;
@@ -318,31 +339,71 @@ class App {
     std::string pose_feedback_msg_;
     double pose_feedback_until_ = 0.0;
 
-    // Tracks startup CLI path, active file path for Save/Save As, and cached window title.
+    // Active document paths, xacro origin, file-watch state, and reload status grouped so
+    // document transitions (New / Open / Reload / Save As) reset or update state atomically.
+    struct DocumentState {
+        std::string file_path;
+        std::string xacro_source;
+        std::vector<std::pair<std::string, std::string>> xacro_args;
+
+        std::optional<std::filesystem::file_time_type> watched_mtime;
+        std::optional<std::filesystem::file_time_type> failed_reload_mtime;
+        int failed_reload_attempts = 0;
+        double next_auto_reload_retry = 0.0;
+        double last_auto_reload_poll = 0.0;
+
+        std::string reload_status_msg;
+        bool reload_status_is_error = false;
+        double reload_status_until = 0.0;
+
+        const std::string& activeDiskPath() const {
+            return !file_path.empty() ? file_path : xacro_source;
+        }
+        bool isExpandedXacro() const { return !xacro_source.empty() && file_path.empty(); }
+        void resetAutoReloadBackoff() {
+            failed_reload_mtime.reset();
+            failed_reload_attempts = 0;
+            next_auto_reload_retry = 0.0;
+        }
+        void setReloadSuccess(double now, double duration_sec = 2.5) {
+            reload_status_msg = "Reloaded";
+            reload_status_is_error = false;
+            reload_status_until = now + duration_sec;
+        }
+        void setReloadError(std::string message) {
+            reload_status_msg = std::move(message);
+            reload_status_is_error = true;
+            reload_status_until = 0.0;
+        }
+        bool hasVisibleReloadStatus(double now) const {
+            return !reload_status_msg.empty() &&
+                   (reload_status_is_error || now < reload_status_until);
+        }
+        std::string displayName() const {
+            if (!file_path.empty()) {
+                return std::filesystem::path(file_path).filename().string();
+            }
+            if (!xacro_source.empty()) {
+                return std::filesystem::path(xacro_source).filename().string() + " (expanded)";
+            }
+            return "Untitled";
+        }
+    };
+
+    // Tracks startup CLI path, active document state, user auto-reload preference, and history.
     std::string initial_file_path_;
-    std::string current_file_path_;
-    std::string loaded_xacro_source_;
-    std::vector<std::pair<std::string, std::string>> loaded_xacro_args_;
+    DocumentState doc_;
     bool bAutoReload_{false};
-    std::optional<std::filesystem::file_time_type> watched_file_mtime_;
-    std::optional<std::filesystem::file_time_type> failed_reload_mtime_;
-    int failed_reload_attempts_ = 0;
-    double next_auto_reload_retry_ = 0.0;
-    double last_auto_reload_poll_ = 0.0;
-    std::string reload_status_msg_;
-    bool reload_status_is_error_ = false;
-    double reload_status_until_ = 0.0;
     std::string last_window_title_;
     std::vector<std::string> recent_files_;
     std::filesystem::path recent_files_path_;
 
     RGizmo gizmo_;
 
-    // Tracks active gizmo snap state and live gizmo drag commit transaction.
+    // Tracks active gizmo snap state across drag frames.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
     std::optional<urdf::Origin> gizmo_unsnapped_origin_;
     bool prev_gizmo_snap_ = false;
-    std::function<void()> active_gizmo_commit_;
 
     // Draws an undoable RGBA color editor backed by an owning Vector4* resolver.
     void inputColorEdit4Undoable(const char* label, Vector4& color,

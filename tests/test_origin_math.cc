@@ -93,13 +93,13 @@ TEST_CASE("Forward kinematics updates root visual transform") {
     urdf::Visual visual;
     visual.origin = urdf::Origin(Vector3{0.25f, 0.5f, 0.75f}, Vector3{0.0f, 0.0f, 0.0f});
     root->link.visual.push_back(visual);
-    root->visual_models.push_back(Model{});
+    root->visual_models.emplace_back();
 
     urdf::Robot::forwardKinematics(root);
 
-    CHECK(root->visual_models[0].transform.m12 == doctest::Approx(1.25f));
-    CHECK(root->visual_models[0].transform.m13 == doctest::Approx(2.5f));
-    CHECK(root->visual_models[0].transform.m14 == doctest::Approx(3.75f));
+    CHECK(root->visual_models[0]->transform.m12 == doctest::Approx(1.25f));
+    CHECK(root->visual_models[0]->transform.m13 == doctest::Approx(2.5f));
+    CHECK(root->visual_models[0]->transform.m14 == doctest::Approx(3.75f));
 }
 
 TEST_CASE("Forward kinematics preserves root mesh scale") {
@@ -111,20 +111,20 @@ TEST_CASE("Forward kinematics preserves root mesh scale") {
     visual.geometry.type =
         std::make_shared<urdf::Mesh>("visual.stl", "", Vector3{2.0f, 3.0f, 4.0f});
     root->link.visual.push_back(visual);
-    root->visual_models.push_back(Model{});
+    root->visual_models.emplace_back();
 
     urdf::Collision collision;
     collision.origin = urdf::Origin(Vector3{-0.25f, -0.5f, -0.75f}, Vector3{0.0f, PI / 2.0f, 0.0f});
     collision.geometry.type =
         std::make_shared<urdf::Mesh>("collision.stl", "", Vector3{5.0f, 6.0f, 7.0f});
     root->link.collision.push_back(collision);
-    root->collision_models.push_back(Model{});
+    root->collision_models.emplace_back();
 
     // Repeated updates must rebuild the model transforms without accumulating scale.
     urdf::Robot::forwardKinematics(root);
     urdf::Robot::forwardKinematics(root);
 
-    const Matrix& visual_transform = root->visual_models[0].transform;
+    const Matrix& visual_transform = root->visual_models[0]->transform;
     CHECK(Vector3Length({visual_transform.m0, visual_transform.m1, visual_transform.m2}) ==
           doctest::Approx(2.0f));
     CHECK(Vector3Length({visual_transform.m4, visual_transform.m5, visual_transform.m6}) ==
@@ -135,7 +135,7 @@ TEST_CASE("Forward kinematics preserves root mesh scale") {
     CHECK(visual_transform.m13 == doctest::Approx(2.5f));
     CHECK(visual_transform.m14 == doctest::Approx(3.75f));
 
-    const Matrix& collision_transform = root->collision_models[0].transform;
+    const Matrix& collision_transform = root->collision_models[0]->transform;
     CHECK(Vector3Length({collision_transform.m0, collision_transform.m1, collision_transform.m2}) ==
           doctest::Approx(5.0f));
     CHECK(Vector3Length({collision_transform.m4, collision_transform.m5, collision_transform.m6}) ==
@@ -346,29 +346,20 @@ TEST_CASE("Robot::getLink respects include_collisions flag") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
 
     // Build two CPU-only triangle meshes: collision in front (z = 1), visual behind (z = -1).
-    float col_verts[9] = {-1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
-    Mesh col_mesh{};
-    col_mesh.vertexCount = 3;
-    col_mesh.triangleCount = 1;
-    col_mesh.vertices = col_verts;
-
-    Model col_model{};
-    col_model.transform = MatrixIdentity();
-    col_model.meshCount = 1;
-    col_model.meshes = &col_mesh;
-    root->collision_models.push_back(col_model);
-
-    float vis_verts[9] = {-1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 1.0f, -1.0f};
-    Mesh vis_mesh{};
-    vis_mesh.vertexCount = 3;
-    vis_mesh.triangleCount = 1;
-    vis_mesh.vertices = vis_verts;
-
-    Model vis_model{};
-    vis_model.transform = MatrixIdentity();
-    vis_model.meshCount = 1;
-    vis_model.meshes = &vis_mesh;
-    root->visual_models.push_back(vis_model);
+    auto makeTriangleModel = [](float z) {
+        Model m{};
+        m.transform = MatrixIdentity();
+        m.meshCount = 1;
+        m.meshes = static_cast<::Mesh*>(RL_CALLOC(1, sizeof(::Mesh)));
+        m.meshes[0].vertexCount = 3;
+        m.meshes[0].triangleCount = 1;
+        m.meshes[0].vertices = static_cast<float*>(RL_CALLOC(9, sizeof(float)));
+        const float verts[9] = {-1.0f, -1.0f, z, 1.0f, -1.0f, z, 0.0f, 1.0f, z};
+        for (int i = 0; i < 9; ++i) m.meshes[0].vertices[i] = verts[i];
+        return OwnedModel(m);
+    };
+    root->collision_models.push_back(makeTriangleModel(1.0f));
+    root->visual_models.push_back(makeTriangleModel(-1.0f));
 
     auto robot = std::make_shared<urdf::Robot>(root);
 
@@ -385,8 +376,4 @@ TEST_CASE("Robot::getLink respects include_collisions flag") {
     REQUIRE(hit_without_col.has_value());
     CHECK(hit_without_col->type == urdf::HitResult::kVisual);
     CHECK(hit_without_col->index == 0);
-
-    // Clear stack-backed mock models before Robot::~Robot() calls UnloadModel.
-    root->collision_models.clear();
-    root->visual_models.clear();
 }

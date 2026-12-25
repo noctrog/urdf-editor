@@ -78,9 +78,9 @@ Box::Box(const char* _size) {
 
 Box::Box(const Vector3& size_in) : size(size_in) {}
 
-Model Box::generateGeometry() {
+OwnedModel Box::generateGeometry() {
     ::Mesh mesh = GenMeshCube(size.x, size.y, size.z);
-    return LoadModelFromMesh(mesh);
+    return OwnedModel(LoadModelFromMesh(mesh));
 }
 
 std::shared_ptr<GeometryType> Box::clone() const { return std::make_shared<Box>(size); }
@@ -97,9 +97,9 @@ Cylinder::Cylinder(const char* _radius, const char* _length) {
     }
 }
 
-Model Cylinder::generateGeometry() {
+OwnedModel Cylinder::generateGeometry() {
     ::Mesh mesh = GenMeshCenteredCylinder(radius, length, kMeshSubdivisions);
-    return LoadModelFromMesh(mesh);
+    return OwnedModel(LoadModelFromMesh(mesh));
 }
 
 std::shared_ptr<GeometryType> Cylinder::clone() const {
@@ -120,9 +120,9 @@ Sphere::Sphere(const char* _radius) {
 
 Sphere::Sphere(float _radius) : radius(_radius) {}
 
-Model Sphere::generateGeometry() {
+OwnedModel Sphere::generateGeometry() {
     ::Mesh mesh = GenMeshSphere(radius, kMeshSubdivisions, kMeshSubdivisions);
-    return LoadModelFromMesh(mesh);
+    return OwnedModel(LoadModelFromMesh(mesh));
 }
 
 std::shared_ptr<GeometryType> Sphere::clone() const { return std::make_shared<Sphere>(radius); }
@@ -132,15 +132,15 @@ Mesh::Mesh(const char* filename_in, const std::string& resolved_path_in, const V
       resolved_path(resolved_path_in.empty() ? (filename_in ? filename_in : "") : resolved_path_in),
       scale(scale_in) {}
 
-Model Mesh::generateGeometry() {
-    Model model = LoadModelFromFile(resolved_path, /*load_materials=*/true);
-    model.transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model.transform);
+OwnedModel Mesh::generateGeometry() {
+    OwnedModel model = LoadModelFromFile(resolved_path, /*load_materials=*/true);
+    model->transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model->transform);
     return model;
 }
 
-Model Mesh::generateCollisionGeometry() {
-    Model model = LoadModelFromFile(resolved_path, /*load_materials=*/false);
-    model.transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model.transform);
+OwnedModel Mesh::generateCollisionGeometry() {
+    OwnedModel model = LoadModelFromFile(resolved_path, /*load_materials=*/false);
+    model->transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model->transform);
     return model;
 }
 
@@ -202,28 +202,26 @@ LinkNode::LinkNode() : link("New link"), w_T_l(MatrixIdentity()) {}
 LinkNode::LinkNode(Link link_in, const JointNodePtr& parent_joint)
     : link(std::move(link_in)), parent(parent_joint), w_T_l(MatrixIdentity()) {}
 
-void LinkNode::addVisual() {
-    link.visual.emplace_back();
-    link.visual.back().geometry.type = std::make_shared<urdf::Box>();
-    visual_models.push_back(link.visual.back().geometry.type->generateGeometry());
-}
-
 void LinkNode::deleteVisual(int i) {
-    link.visual.erase(link.visual.begin() + i);
-    UnloadModelWithImportedTextures(visual_models[i]);
-    visual_models.erase(visual_models.begin() + i);
-}
-
-void LinkNode::addCollision() {
-    link.collision.emplace_back();
-    link.collision.back().geometry.type = std::make_shared<urdf::Box>();
-    collision_models.push_back(link.collision.back().geometry.type->generateGeometry());
+    if (i < 0) return;
+    const auto idx = static_cast<size_t>(i);
+    if (idx < link.visual.size()) {
+        link.visual.erase(link.visual.begin() + i);
+    }
+    if (idx < visual_models.size()) {
+        visual_models.erase(visual_models.begin() + i);
+    }
 }
 
 void LinkNode::deleteCollision(int i) {
-    link.collision.erase(link.collision.begin() + i);
-    UnloadModel(collision_models[i]);
-    collision_models.erase(collision_models.begin() + i);
+    if (i < 0) return;
+    const auto idx = static_cast<size_t>(i);
+    if (idx < link.collision.size()) {
+        link.collision.erase(link.collision.begin() + i);
+    }
+    if (idx < collision_models.size()) {
+        collision_models.erase(collision_models.begin() + i);
+    }
 }
 
 JointNode::JointNode(Joint joint_in, const LinkNodePtr& parent_in, LinkNodePtr child_in)
@@ -280,14 +278,7 @@ Robot::~Robot() {
 
 void Robot::unloadSubtreeModels(const LinkNodePtr& subtree_root) {
     if (!subtree_root) return;
-    for (Model& mod : subtree_root->visual_models) {
-        unloadVisualModel(mod);
-    }
     subtree_root->visual_models.clear();
-    for (Model& mod : subtree_root->collision_models) {
-        UnloadModel(mod);
-        mod = Model{};
-    }
     subtree_root->collision_models.clear();
     for (const auto& j : subtree_root->children) {
         if (j && j->child) {
@@ -354,14 +345,14 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
         for (size_t i = 0; i < node->visual_models.size() && i < node->link.visual.size(); ++i) {
             const Matrix l_t_v = originToMatrix(node->link.visual[i].origin);
             const Matrix v_t_geometry = geometryLocalTransform(node->link.visual[i].geometry);
-            node->visual_models[i].transform = MatMul(node->w_T_l, MatMul(l_t_v, v_t_geometry));
+            node->visual_models[i]->transform = MatMul(node->w_T_l, MatMul(l_t_v, v_t_geometry));
         }
 
         for (size_t i = 0; i < node->collision_models.size() && i < node->link.collision.size();
              ++i) {
             const Matrix l_t_col = originToMatrix(node->link.collision[i].origin);
             const Matrix col_t_geometry = geometryLocalTransform(node->link.collision[i].geometry);
-            node->collision_models[i].transform =
+            node->collision_models[i]->transform =
                 MatMul(node->w_T_l, MatMul(l_t_col, col_t_geometry));
         }
     };
@@ -413,18 +404,19 @@ Matrix Robot::originToMatrix(const std::optional<Origin>& origin) {
     return origin ? origin->toMatrix() : MatrixIdentity();
 }
 
+bool canGenerateGeometry(const GeometryType* geom) {
+    if (!geom) return false;
+    if (const auto* mesh = dynamic_cast<const Mesh*>(geom)) {
+        std::error_code ec;
+        return !mesh->resolved_path.empty() &&
+               std::filesystem::is_regular_file(mesh->resolved_path, ec);
+    }
+    return true;
+}
+
 void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* shader_override) {
     if (!subtree_root) return;
     const Shader& active_shader = shader_override ? *shader_override : visual_shader_;
-    auto canGenerate = [](const GeometryTypePtr& geom) {
-        if (!geom) return false;
-        if (const auto* mesh = dynamic_cast<const Mesh*>(geom.get())) {
-            std::error_code ec;
-            return !mesh->resolved_path.empty() &&
-                   std::filesystem::is_regular_file(mesh->resolved_path, ec);
-        }
-        return true;
-    };
 
     std::deque<LinkNodePtr> deq{subtree_root};
     while (!deq.empty()) {
@@ -437,16 +429,17 @@ void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* 
             if (!geom) {
                 LOG_F(WARNING, "Link '%s': visual %zu has null geometry", link->link.name.c_str(),
                       i);
-                link->visual_models.push_back(Model{});
+                link->visual_models.emplace_back();
                 continue;
             }
-            Model model = canGenerate(geom) ? geom->generateGeometry() : Model{};
-            if (model.materials != nullptr) {
-                for (int m = 0; m < model.materialCount; ++m) {
-                    model.materials[m].shader = active_shader;
+            OwnedModel model =
+                canGenerateGeometry(geom.get()) ? geom->generateGeometry() : OwnedModel{};
+            if (model->materials != nullptr) {
+                for (int m = 0; m < model->materialCount; ++m) {
+                    model->materials[m].shader = active_shader;
                 }
             }
-            link->visual_models.push_back(model);
+            link->visual_models.push_back(std::move(model));
         }
         updateMaterial(link);
 
@@ -456,11 +449,11 @@ void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* 
             if (!geom) {
                 LOG_F(WARNING, "Link '%s': collision %zu has null geometry",
                       link->link.name.c_str(), i);
-                link->collision_models.push_back(Model{});
+                link->collision_models.emplace_back();
                 continue;
             }
-            link->collision_models.push_back(canGenerate(geom) ? geom->generateCollisionGeometry()
-                                                               : Model{});
+            link->collision_models.push_back(
+                canGenerateGeometry(geom.get()) ? geom->generateCollisionGeometry() : OwnedModel{});
         }
 
         for (const auto& j : link->children) {
@@ -541,12 +534,6 @@ void Robot::loadTextureForMaterial(const std::string& name, const Material& mat)
 
 namespace {
 
-// Returns true if model was loaded with embedded mesh materials (tagged via kEmbeddedMaterialFlag).
-bool hasEmbeddedMaterials(const Model& model) {
-    return model.materialCount > 0 && model.materials != nullptr &&
-           model.materials[0].params[0] == kEmbeddedMaterialFlag;
-}
-
 // Applies color and texture to the diffuse map of every material slot on model.
 void applyDiffuseToModel(Model& model, Color color, Texture2D texture) {
     for (int m = 0; m < model.materialCount; ++m) {
@@ -568,42 +555,6 @@ void restoreDiffuseMaps(Model& model, const std::vector<MaterialMap>& saved) {
 
 }  // namespace
 
-void Robot::restoreModelMaterials(Model& model) {
-    if (model.materials == nullptr || model.materialCount <= 0) return;
-    auto it = embedded_material_backups_.find(model.materials);
-    if (it == embedded_material_backups_.end()) return;
-    restoreDiffuseMaps(model, it->second);
-    embedded_material_backups_.erase(it);
-}
-
-void Robot::unloadVisualModel(Model& model) {
-    restoreModelMaterials(model);
-    // Detach any borrowed URDF textures from loaded_textures_ so UnloadModelWithImportedTextures
-    // only ever releases imported mesh textures owned exclusively by this model.
-    if (model.materials != nullptr && model.materialCount > 0 && !loaded_textures_.empty()) {
-        for (int m = 0; m < model.materialCount; ++m) {
-            if (model.materials[m].maps == nullptr) continue;
-            Texture2D& tex = model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture;
-            if (tex.id == 0) continue;
-            for (const auto& [mat_name, shared_tex] : loaded_textures_) {
-                if (shared_tex.id == tex.id) {
-                    tex = Texture2D{};
-                    break;
-                }
-            }
-        }
-    }
-    UnloadModelWithImportedTextures(model);
-}
-
-void Robot::deleteVisual(const LinkNodePtr& link, int i) {
-    if (!link || i < 0 || static_cast<size_t>(i) >= link->link.visual.size()) return;
-    if (static_cast<size_t>(i) < link->visual_models.size()) {
-        unloadVisualModel(link->visual_models[i]);
-    }
-    link->deleteVisual(i);
-}
-
 void Robot::updateSubtreeMaterials(const LinkNodePtr& subtree_root) {
     if (!subtree_root) return;
     updateMaterial(subtree_root);
@@ -621,25 +572,9 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
 
     for (size_t i = 0; i < link->link.visual.size(); ++i) {
         if (i >= link->visual_models.size()) break;
-        Model& vm = link->visual_models[i];
-        if (vm.materialCount <= 0 || vm.materials == nullptr) {
+        OwnedModel& vm = link->visual_models[i];
+        if (vm->materialCount <= 0 || vm->materials == nullptr) {
             continue;
-        }
-
-        // Only snapshot original diffuse maps for models that actually carry embedded materials.
-        const bool has_embedded = hasEmbeddedMaterials(vm);
-        auto backup_it = embedded_material_backups_.end();
-        if (has_embedded) {
-            backup_it = embedded_material_backups_.find(vm.materials);
-            if (backup_it == embedded_material_backups_.end()) {
-                std::vector<MaterialMap> orig(static_cast<size_t>(vm.materialCount));
-                for (int m = 0; m < vm.materialCount; ++m) {
-                    if (vm.materials[m].maps != nullptr) {
-                        orig[static_cast<size_t>(m)] = vm.materials[m].maps[MATERIAL_MAP_DIFFUSE];
-                    }
-                }
-                backup_it = embedded_material_backups_.emplace(vm.materials, std::move(orig)).first;
-            }
         }
 
         const auto& mat_name = link->link.visual[i].material_name;
@@ -660,12 +595,12 @@ void Robot::updateMaterial(const LinkNodePtr& link) {
                 }
             }
 
-            applyDiffuseToModel(vm, ColorFromNormalized(color), texture);
-        } else if (has_embedded && backup_it != embedded_material_backups_.end()) {
+            applyDiffuseToModel(vm.raw(), ColorFromNormalized(color), texture);
+        } else if (vm.hasEmbeddedMaterials()) {
             // Mesh carries its own embedded colors/textures (e.g. .dae/.obj): restore them.
-            restoreDiffuseMaps(vm, backup_it->second);
+            restoreDiffuseMaps(vm.raw(), vm.embedded_diffuse_maps);
         } else {
-            applyDiffuseToModel(vm, ColorFromNormalized(default_grey), default_texture);
+            applyDiffuseToModel(vm.raw(), ColorFromNormalized(default_grey), default_texture);
         }
     }
 }
@@ -706,8 +641,8 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
             const Color tint =
                 effective_xray ? (is_hovered ? Color{255, 90, 90, 120} : Color{255, 255, 255, 85})
                                : (is_hovered ? RED : WHITE);
-            for (const Model& vm : link->visual_models) {
-                drawModelWithCull(vm, tint, false);
+            for (const OwnedModel& vm : link->visual_models) {
+                drawModelWithCull(vm.raw(), tint, false);
             }
         };
         forEveryLink(draw_visuals);
@@ -735,8 +670,8 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
             } else if (is_hovered && !options.show_visuals) {
                 col_color = RED;
             }
-            for (const Model& model : link->collision_models) {
-                drawModelWithCull(model, col_color, true);
+            for (const OwnedModel& model : link->collision_models) {
+                drawModelWithCull(model.raw(), col_color, true);
             }
         };
         forEveryLink(draw_collisions);
@@ -747,9 +682,9 @@ void Robot::setShader(const Shader& sh) {
     visual_shader_ = sh;
 
     auto func = [&](const LinkNodePtr& link) {
-        for (Model& vm : link->visual_models) {
-            if (::Material* mat = vm.materials) {
-                for (int m = 0; m < vm.materialCount; ++m) {
+        for (OwnedModel& vm : link->visual_models) {
+            if (::Material* mat = vm->materials) {
+                for (int m = 0; m < vm->materialCount; ++m) {
                     mat[m].shader = visual_shader_;
                 }
             }
@@ -772,10 +707,10 @@ std::optional<HitResult> Robot::getLink(const Ray& ray, bool include_collisions,
     float closest = FLT_MAX;
     std::optional<HitResult> result;
 
-    auto testModels = [&](const LinkNodePtr& link, const std::vector<Model>& models,
+    auto testModels = [&](const LinkNodePtr& link, const std::vector<OwnedModel>& models,
                           HitResult::Type type) {
         for (int i = 0; i < static_cast<int>(models.size()); ++i) {
-            const Model& model = models[static_cast<size_t>(i)];
+            const Model& model = models[static_cast<size_t>(i)].raw();
             for (int m = 0; m < model.meshCount; ++m) {
                 const RayCollision rc = GetRayCollisionMesh(ray, model.meshes[m], model.transform);
                 if (rc.hit && rc.distance < closest) {

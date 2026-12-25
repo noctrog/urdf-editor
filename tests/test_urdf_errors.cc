@@ -421,8 +421,8 @@ TEST_CASE("Robot::buildGeometry and Robot::updateMaterial guard null geometry an
     robot->buildGeometry();
     REQUIRE(root->visual_models.size() == 1);
     REQUIRE(root->collision_models.size() == 1);
-    CHECK(root->visual_models[0].materialCount == 0);
-    CHECK(root->visual_models[0].materials == nullptr);
+    CHECK(root->visual_models[0]->materialCount == 0);
+    CHECK(root->visual_models[0]->materials == nullptr);
 
     // Must not dereference null materials
     robot->updateMaterial(root);

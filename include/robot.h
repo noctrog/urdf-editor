@@ -1,5 +1,6 @@
 #pragma once
 
+#include <import_mesh.h>
 #include <raylib.h>
 #include <raymath.h>
 
@@ -12,7 +13,6 @@
 #include <pugixml.hpp>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -69,9 +69,9 @@ struct Origin {
 struct GeometryType {
     virtual ~GeometryType() = default;
     // Generates the GPU-backed raylib render model for this geometry.
-    virtual Model generateGeometry() = 0;
+    virtual OwnedModel generateGeometry() = 0;
     // Generates geometry suitable for collision wireframes (skips embedded visual materials).
-    virtual Model generateCollisionGeometry() { return generateGeometry(); }
+    virtual OwnedModel generateCollisionGeometry() { return generateGeometry(); }
     // Returns a deep copy of this geometry, or nullptr when cloning is delegated to
     // cloneGeometry().
     virtual std::shared_ptr<GeometryType> clone() const { return nullptr; }
@@ -90,7 +90,7 @@ struct Box : public GeometryType {
     Vector3 size;
 
     // Generates a raylib cube model with this box's dimensions.
-    virtual Model generateGeometry() override;
+    OwnedModel generateGeometry() override;
     // Returns a deep copy of this box.
     std::shared_ptr<GeometryType> clone() const override;
 };
@@ -107,7 +107,7 @@ struct Cylinder : public GeometryType {
     float length;
 
     // Generates a centered Z-aligned raylib cylinder model.
-    virtual Model generateGeometry() override;
+    OwnedModel generateGeometry() override;
     // Returns a deep copy of this cylinder.
     std::shared_ptr<GeometryType> clone() const override;
 };
@@ -125,7 +125,7 @@ struct Sphere : public GeometryType {
     float radius;
 
     // Generates a raylib sphere model with this sphere's radius.
-    virtual Model generateGeometry() override;
+    OwnedModel generateGeometry() override;
     // Returns a deep copy of this sphere.
     std::shared_ptr<GeometryType> clone() const override;
 };
@@ -142,9 +142,9 @@ struct Mesh : public GeometryType {
     Vector3 scale{1.0f, 1.0f, 1.0f};
 
     // Loads the mesh with embedded materials/textures for visual rendering.
-    virtual Model generateGeometry() override;
+    OwnedModel generateGeometry() override;
     // Loads mesh geometry only (skipping embedded materials/textures) for collision wireframes.
-    virtual Model generateCollisionGeometry() override;
+    OwnedModel generateCollisionGeometry() override;
     // Returns a deep copy of this mesh reference and scale.
     std::shared_ptr<GeometryType> clone() const override;
 };
@@ -343,21 +343,17 @@ struct LinkNode : TreeNode {
     LinkNode();
     LinkNode(Link link, const JointNodePtr& parent_joint);
 
-    // Appends a default visual and its matching render-model slot.
-    void addVisual();
-    // Removes a visual and its matching render model.
+    // Removes a visual and its matching render model (bounds-checked for headless links).
     void deleteVisual(int i);
-    // Appends a default collision and its matching render-model slot.
-    void addCollision();
-    // Removes a collision and its matching render model.
+    // Removes a collision and its matching render model (bounds-checked for headless links).
     void deleteCollision(int i);
 
     Link link;
     JointNodeWeakPtr parent;
     std::vector<JointNodePtr> children;
 
-    std::vector<Model> visual_models;
-    std::vector<Model> collision_models;
+    std::vector<OwnedModel> visual_models;
+    std::vector<OwnedModel> collision_models;
 
     // Homogeneous transform from the link frame into the world frame.
     // Naming convention: a_T_b maps a point in frame b into frame a.
@@ -413,12 +409,8 @@ class Robot {
     void updateMaterial(const LinkNodePtr& link);
     // Refreshes material and texture bindings across subtree_root and all its descendants.
     void updateSubtreeMaterials(const LinkNodePtr& subtree_root);
-    // Restores backed-up embedded materials, detaches shared URDF textures, and releases model.
-    void unloadVisualModel(Model& model);
-    // Recursively unloads all visual and collision GPU models rooted at subtree_root.
-    void unloadSubtreeModels(const LinkNodePtr& subtree_root);
-    // Unloads visual_models[i] with safe shared-texture detachment and erases visual i from link.
-    void deleteVisual(const LinkNodePtr& link, int i);
+    // Recursively clears all visual and collision GPU models rooted at subtree_root.
+    static void unloadSubtreeModels(const LinkNodePtr& subtree_root);
 
     // Writes a human-readable representation of the link/joint hierarchy to stdout.
     void printTree() const;
@@ -491,8 +483,6 @@ class Robot {
     void renameTexture(const std::string& old_name, const std::string& new_name);
 
    private:
-    // Restores any backed-up embedded mesh materials on model before unloading.
-    void restoreModelMaterials(Model& model);
     // Loads and caches the texture referenced by one material.
     void loadTextureForMaterial(const std::string& name, const Material& mat);
     // Converts an optional origin to an identity transform when it is absent.
@@ -504,7 +494,6 @@ class Robot {
 
     std::map<std::string, Material> materials_;
     std::map<std::string, Texture2D> loaded_textures_;
-    std::unordered_map<const ::Material*, std::vector<MaterialMap>> embedded_material_backups_;
     std::string name_{"robot"};
     // Raw XML is retained because the editor does not otherwise model transmissions.
     std::vector<std::string> transmissions_;
@@ -603,6 +592,10 @@ struct PrincipalInertiaBox {
 
 // Decomposes an inertia tensor into its equivalent uniform-density box and principal axes.
 PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia);
+
+// Returns true if geom can be instantiated into a render model (verifying mesh files exist without
+// throwing on filesystem errors).
+bool canGenerateGeometry(const GeometryType* geom);
 
 // Returns an independent copy of a concrete geometry object.
 GeometryTypePtr cloneGeometry(const GeometryTypePtr& src);

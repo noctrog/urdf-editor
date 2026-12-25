@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <loguru.hpp>
 #include <random>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -184,10 +187,8 @@ void App::drawStatusBar() {
                                           col_incomplete ? " (incomplete)" : "");
                 }
             }
-            const bool show_reload_status =
-                !reload_status_msg_.empty() &&
-                (reload_status_is_error_ || GetTime() < reload_status_until_);
-            const char* reload_badge = reload_status_is_error_ ? "Reload failed" : "Reloaded";
+            const bool show_reload_status = doc_.hasVisibleReloadStatus(GetTime());
+            const char* reload_badge = doc_.reload_status_is_error ? "Reload failed" : "Reloaded";
 
             const float pad_x = ImGui::GetStyle().FramePadding.x * 2.0F;
             const float item_sp = ImGui::GetStyle().ItemSpacing.x;
@@ -197,7 +198,7 @@ void App::drawStatusBar() {
             if (show_reload_status) {
                 right_w += ImGui::CalcTextSize(reload_badge).x + item_sp;
             }
-            if (bAutoReload_ && !activeDiskPath().empty()) {
+            if (bAutoReload_ && !doc_.activeDiskPath().empty()) {
                 right_w += ImGui::CalcTextSize("Watch").x + item_sp;
             }
             if (bGizmoSnap_) {
@@ -210,15 +211,16 @@ void App::drawStatusBar() {
             if (start_x > left_edge + 12.0F) {
                 ImGui::SameLine(start_x);
                 if (show_reload_status) {
-                    const ImVec4 col = reload_status_is_error_ ? ImVec4(1.0F, 0.35F, 0.35F, 1.0F)
-                                                               : ImVec4(0.25F, 0.85F, 0.35F, 1.0F);
+                    const ImVec4 col = doc_.reload_status_is_error
+                                           ? ImVec4(1.0F, 0.35F, 0.35F, 1.0F)
+                                           : ImVec4(0.25F, 0.85F, 0.35F, 1.0F);
                     ImGui::TextColored(col, "%s", reload_badge);
-                    if (reload_status_is_error_ && ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("%s", reload_status_msg_.c_str());
+                    if (doc_.reload_status_is_error && ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", doc_.reload_status_msg.c_str());
                     }
                     ImGui::SameLine();
                 }
-                if (bAutoReload_ && !activeDiskPath().empty()) {
+                if (bAutoReload_ && !doc_.activeDiskPath().empty()) {
                     ImGui::TextDisabled("Watch");
                     ImGui::SameLine();
                 }
@@ -250,13 +252,13 @@ void App::drawStatusBar() {
                 if (ImGui::SmallButton(fmt::format("{}###status_proj", proj_str).c_str())) {
                     toggleCameraProjection();
                 }
-            } else if (show_reload_status && reload_status_is_error_) {
+            } else if (show_reload_status && doc_.reload_status_is_error) {
                 // Keep persistent reload failures visible even on narrow viewports.
                 const float badge_w = ImGui::CalcTextSize(reload_badge).x;
                 ImGui::SameLine(std::max(left_edge + 12.0F, content_max_x - badge_w));
                 ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "%s", reload_badge);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s", reload_status_msg_.c_str());
+                    ImGui::SetTooltip("%s", doc_.reload_status_msg.c_str());
                 }
             }
         } else {
@@ -504,174 +506,299 @@ urdf::LinkNodePtr App::mirrorableLinkForSelection() const {
 
 void App::openMirrorModal(const urdf::LinkNodePtr& link) {
     if (!link || link->parent.expired()) return;
-    mirror_source_link_ = link;
-    mirror_axis_ = urdf::MirrorAxis::kY;
-    mirror_mesh_scale_ = true;
-    mirror_custom_naming_ = false;
-
-    const auto suggested = suggestMirrorNamingForLink(link, mirror_axis_);
-    mirror_find_ = suggested.first;
-    mirror_replace_ = suggested.second;
-    pending_mirror_ = true;
+    MirrorModal modal;
+    modal.source_link = link;
+    const auto suggested = suggestMirrorNamingForLink(link, modal.axis);
+    modal.find_str = suggested.first;
+    modal.replace_str = suggested.second;
+    openModal(std::move(modal));
 }
 
-void App::drawMirrorModal() {
-    if (pending_mirror_) {
-        ImGui::OpenPopup("Mirror Subtree");
-        pending_mirror_ = false;
+void App::drawActiveModal() {
+    if (std::holds_alternative<std::monostate>(active_modal_)) {
+        modal_needs_open_ = false;
+        return;
     }
 
-    if (ImGui::BeginPopupModal("Mirror Subtree", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (!mirror_source_link_ || mirror_source_link_->parent.expired() || !robot_) {
-            mirror_source_link_.reset();
-            ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-            return;
-        }
-
-        ImGui::Text("Source subtree: %s", mirror_source_link_->link.name.c_str());
-        ImGui::Separator();
-
-        ImGui::Text("Mirror plane (in parent link frame):");
-        int axis_idx = static_cast<int>(mirror_axis_);
-        bool axis_changed = false;
-        axis_changed |= ImGui::RadioButton("Y (Left <-> Right)", &axis_idx,
-                                           static_cast<int>(urdf::MirrorAxis::kY));
-        axis_changed |= ImGui::RadioButton("X (Front <-> Back)", &axis_idx,
-                                           static_cast<int>(urdf::MirrorAxis::kX));
-        axis_changed |= ImGui::RadioButton("Z (Top <-> Bottom)", &axis_idx,
-                                           static_cast<int>(urdf::MirrorAxis::kZ));
-        if (axis_changed) {
-            mirror_axis_ = static_cast<urdf::MirrorAxis>(axis_idx);
-            if (!mirror_custom_naming_) {
-                const auto suggested =
-                    suggestMirrorNamingForLink(mirror_source_link_, mirror_axis_);
-                mirror_find_ = suggested.first;
-                mirror_replace_ = suggested.second;
+    const char* title = std::visit(
+        []([[maybe_unused]] const auto& modal) -> const char* {
+            using T = std::decay_t<decltype(modal)>;
+            if constexpr (std::is_same_v<T, std::monostate>) {
+                return "";
+            } else {
+                return T::kTitle;
             }
-        }
+        },
+        active_modal_);
 
-        ImGui::Spacing();
-        ImGui::Text("Name replacement (applied to all mirrored links & joints):");
-        if (ImGui::InputText("Find##mirror_find", &mirror_find_)) {
-            mirror_custom_naming_ = true;
-        }
-        if (ImGui::InputText("Replace##mirror_replace", &mirror_replace_)) {
-            mirror_custom_naming_ = true;
-        }
-
-        // Live rename preview using the exact same deduplication logic as mirrorSubtree().
-        std::set<std::string> existing_links;
-        std::set<std::string> existing_joints;
-        robot_->forEveryLink(
-            [&](const urdf::LinkNodePtr& l) { existing_links.insert(l->link.name); });
-        robot_->forEveryJoint(
-            [&](const urdf::JointNodePtr& j) { existing_joints.insert(j->joint.name); });
-
-        const std::string link_preview = urdf::uniqueMirrorName(
-            mirror_source_link_->link.name, mirror_find_, mirror_replace_, existing_links);
-        ImGui::TextDisabled("Preview: %s -> %s", mirror_source_link_->link.name.c_str(),
-                            link_preview.c_str());
-        if (auto p_joint = mirror_source_link_->parent.lock()) {
-            const std::string joint_preview = urdf::uniqueMirrorName(
-                p_joint->joint.name, mirror_find_, mirror_replace_, existing_joints);
-            ImGui::TextDisabled("  joint: %s -> %s", p_joint->joint.name.c_str(),
-                                joint_preview.c_str());
-        }
-
-        ImGui::Spacing();
-        ImGui::Checkbox("Mirror mesh scale", &mirror_mesh_scale_);
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip(
-                "Negates mesh scale along the mirror axis.\n"
-                "Uncheck if you plan to assign a separate mirrored mesh file.");
-        }
-
-        ImGui::Separator();
-        if (ImGui::Button("Mirror")) {
-            urdf::MirrorOptions opts;
-            opts.axis = mirror_axis_;
-            opts.find_str = mirror_find_;
-            opts.replace_str = mirror_replace_;
-            opts.mirror_mesh_scale = mirror_mesh_scale_;
-            command_buffer_.add(
-                std::make_shared<MirrorSubtreeCommand>(mirror_source_link_, robot_, shader_, opts,
-                                                       [this](const urdf::JointNodePtr& detached) {
-                                                           clearSelectionIfInSubtree(detached);
-                                                       }));
-            mirror_source_link_.reset();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
-            mirror_source_link_.reset();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-}
-
-void App::drawXacroArgsModal() {
-    if (pending_xacro_args_) {
-        ImGui::OpenPopup("Xacro Arguments");
-        pending_xacro_args_ = false;
+    if (modal_needs_open_) {
+        ImGui::OpenPopup(title);
+        modal_needs_open_ = false;
     }
 
-    if (ImGui::BeginPopupModal("Xacro Arguments", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        const std::string filename = std::filesystem::path(pending_xacro_path_).filename().string();
-        ImGui::Text("Expand %s", filename.c_str());
-        ImGui::TextDisabled(
-            "Override <xacro:arg> values if needed. Saving later writes a new .urdf file.");
-        ImGui::Separator();
+    bool close_modal = false;
+    std::function<void()> deferred_action;
 
-        const float row_h = ImGui::GetFrameHeightWithSpacing();
-        const float list_h =
-            std::min(260.0F, static_cast<float>(pending_xacro_args_list_.size()) * row_h + 12.0F);
-        if (ImGui::BeginTable("##XacroArgsTable", 2,
-                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
-                              ImVec2(460.0F, list_h))) {
-            ImGui::TableSetupColumn("Arg", ImGuiTableColumnFlags_WidthStretch, 0.45F);
-            ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55F);
-            for (size_t i = 0; i < pending_xacro_args_list_.size(); ++i) {
-                ImGui::PushID(static_cast<int>(i));
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(pending_xacro_args_list_[i].name.c_str());
-                ImGui::TableNextColumn();
-                ImGui::SetNextItemWidth(-1.0F);
-                const char* hint = pending_xacro_args_list_[i].has_default ? nullptr : "(unset)";
-                ImGui::InputTextWithHint("##val", hint ? hint : "",
-                                         &pending_xacro_args_list_[i].current_value);
-                ImGui::PopID();
-            }
-            ImGui::EndTable();
-        }
+    if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        // Ignore Escape on the same frame an InputText consumed it to cancel/unfocus editing.
+        const bool escape_dismiss = !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
+                                    ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        std::visit(
+            [&]([[maybe_unused]] auto& modal) {
+                using T = std::decay_t<decltype(modal)>;
+                if constexpr (std::is_same_v<T, ValidationModal>) {
+                    bool has_errors = false;
+                    for (const auto& msg : modal.messages) {
+                        if (msg.level == urdf::ValidationMessage::kError) has_errors = true;
+                        drawValidationMessage(msg);
+                    }
+                    ImGui::Separator();
+                    if (has_errors) {
+                        ImGui::Text("Errors must be fixed before saving.");
+                        if (ImGui::Button("OK") || escape_dismiss) {
+                            close_modal = true;
+                        }
+                    } else {
+                        if (ImGui::Button("Save anyway")) {
+                            deferred_action = [this, save_path = std::move(modal.save_path)]() {
+                                if (writeRobotToPath(save_path)) {
+                                    LOG_F(INFO, "Saved with warnings: %s", save_path.c_str());
+                                }
+                            };
+                            close_modal = true;
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel") || escape_dismiss) {
+                            close_modal = true;
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, DiscardModal>) {
+                    ImGui::Text("You have unsaved changes. Discard them?");
+                    ImGui::Separator();
+                    if (ImGui::Button("Discard")) {
+                        deferred_action = std::move(modal.action);
+                        close_modal = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel") || escape_dismiss) {
+                        close_modal = true;
+                    }
+                } else if constexpr (std::is_same_v<T, LoadErrorModal>) {
+                    if (modal.missing_xacro) {
+                        ImGui::TextColored(ImVec4(1.0F, 0.72F, 0.25F, 1.0F),
+                                           "Xacro tool not found:");
+                    } else {
+                        ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F),
+                                           "Failed to load URDF file:");
+                    }
+                    ImGui::Spacing();
+                    const float wrap_w = ImGui::GetFontSize() * 38.0F;
+                    const ImVec2 text_sz =
+                        ImGui::CalcTextSize(modal.message.c_str(), nullptr, false, wrap_w);
+                    const float box_h = std::min(300.0F, std::max(40.0F, text_sz.y + 12.0F));
+                    if (ImGui::BeginChild("##LoadErrorMsg", ImVec2(wrap_w + 20.0F, box_h), false)) {
+                        ImGui::PushTextWrapPos(wrap_w);
+                        ImGui::TextUnformatted(modal.message.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                    ImGui::EndChild();
+                    ImGui::Separator();
+                    if (modal.missing_xacro) {
+                        const std::string install_cmd = urdf::xacroInstallCommand();
+                        if (ImGui::Button(fmt::format("Copy '{}'", install_cmd).c_str())) {
+                            ImGui::SetClipboardText(install_cmd.c_str());
+                            modal.copied_until = GetTime() + 1.5;
+                        }
+                        if (GetTime() < modal.copied_until) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.25F, 0.9F, 0.35F, 1.0F), "Copied!");
+                        }
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::Button("OK") || escape_dismiss) {
+                        close_modal = true;
+                    }
+                } else if constexpr (std::is_same_v<T, SaveErrorModal>) {
+                    ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "Failed to save URDF file:");
+                    ImGui::Spacing();
+                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0F);
+                    ImGui::TextWrapped("%s", modal.message.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::Separator();
+                    if (ImGui::Button("OK") || escape_dismiss) {
+                        close_modal = true;
+                    }
+                } else if constexpr (std::is_same_v<T, XacroArgsModal>) {
+                    const std::string filename =
+                        std::filesystem::path(modal.path).filename().string();
+                    ImGui::Text("Expand %s", filename.c_str());
+                    ImGui::TextDisabled(
+                        "Override <xacro:arg> values if needed. Saving later writes a new .urdf "
+                        "file.");
+                    ImGui::Separator();
 
-        ImGui::Separator();
-        if (ImGui::Button("Expand & Open")) {
-            // Only forward arguments the user explicitly modified (or filled in when unset) so
-            // expression defaults like "$(find pkg)/..." or "${2*pi}" still evaluate in xacro.
-            std::vector<std::pair<std::string, std::string>> overrides;
-            for (const auto& arg : pending_xacro_args_list_) {
-                const bool changed = arg.has_default ? (arg.current_value != arg.original_default)
+                    const float row_h = ImGui::GetFrameHeightWithSpacing();
+                    const float list_h =
+                        std::min(260.0F, static_cast<float>(modal.args.size()) * row_h + 12.0F);
+                    if (ImGui::BeginTable(
+                            "##XacroArgsTable", 2,
+                            ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                            ImVec2(460.0F, list_h))) {
+                        ImGui::TableSetupColumn("Arg", ImGuiTableColumnFlags_WidthStretch, 0.45F);
+                        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55F);
+                        for (size_t i = 0; i < modal.args.size(); ++i) {
+                            ImGui::PushID(static_cast<int>(i));
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextUnformatted(modal.args[i].name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::SetNextItemWidth(-1.0F);
+                            const char* hint = modal.args[i].has_default ? "" : "(unset)";
+                            ImGui::InputTextWithHint("##val", hint, &modal.args[i].current_value);
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
+
+                    ImGui::Separator();
+                    if (ImGui::Button("Expand & Open")) {
+                        // Only forward arguments the user explicitly modified (or filled in when
+                        // unset) so expression defaults like "$(find pkg)/..." or "${2*pi}" still
+                        // evaluate in xacro.
+                        std::vector<std::pair<std::string, std::string>> overrides;
+                        for (const auto& arg : modal.args) {
+                            const bool changed = arg.has_default
+                                                     ? (arg.current_value != arg.original_default)
                                                      : !arg.current_value.empty();
-                if (changed) {
-                    overrides.emplace_back(arg.name, arg.current_value);
+                            if (changed) {
+                                overrides.emplace_back(arg.name, arg.current_value);
+                            }
+                        }
+                        deferred_action = [this, xacro_path = std::move(modal.path),
+                                           xacro_overrides = std::move(overrides)]() {
+                            loadDocumentFromDisk(xacro_path, /*is_xacro=*/true, xacro_overrides);
+                        };
+                        close_modal = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel") || escape_dismiss) {
+                        close_modal = true;
+                    }
+                } else if constexpr (std::is_same_v<T, MirrorModal>) {
+                    if (!modal.source_link || modal.source_link->parent.expired() || !robot_) {
+                        close_modal = true;
+                        return;
+                    }
+
+                    ImGui::Text("Source subtree: %s", modal.source_link->link.name.c_str());
+                    ImGui::Separator();
+
+                    ImGui::Text("Mirror plane (in parent link frame):");
+                    int axis_idx = static_cast<int>(modal.axis);
+                    bool axis_changed = false;
+                    axis_changed |= ImGui::RadioButton("Y (Left <-> Right)", &axis_idx,
+                                                       static_cast<int>(urdf::MirrorAxis::kY));
+                    axis_changed |= ImGui::RadioButton("X (Front <-> Back)", &axis_idx,
+                                                       static_cast<int>(urdf::MirrorAxis::kX));
+                    axis_changed |= ImGui::RadioButton("Z (Top <-> Bottom)", &axis_idx,
+                                                       static_cast<int>(urdf::MirrorAxis::kZ));
+                    if (axis_changed) {
+                        modal.axis = static_cast<urdf::MirrorAxis>(axis_idx);
+                        if (!modal.custom_naming) {
+                            const auto suggested =
+                                suggestMirrorNamingForLink(modal.source_link, modal.axis);
+                            modal.find_str = suggested.first;
+                            modal.replace_str = suggested.second;
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Text("Name replacement (applied to all mirrored links & joints):");
+                    if (ImGui::InputText("Find##mirror_find", &modal.find_str)) {
+                        modal.custom_naming = true;
+                    }
+                    if (ImGui::InputText("Replace##mirror_replace", &modal.replace_str)) {
+                        modal.custom_naming = true;
+                    }
+
+                    // Live rename preview using the exact same deduplication logic as
+                    // mirrorSubtree().
+                    std::set<std::string> existing_links;
+                    std::set<std::string> existing_joints;
+                    robot_->forEveryLink(
+                        [&](const urdf::LinkNodePtr& l) { existing_links.insert(l->link.name); });
+                    robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                        existing_joints.insert(j->joint.name);
+                    });
+
+                    const std::string link_preview =
+                        urdf::uniqueMirrorName(modal.source_link->link.name, modal.find_str,
+                                               modal.replace_str, existing_links);
+                    ImGui::TextDisabled("Preview: %s -> %s", modal.source_link->link.name.c_str(),
+                                        link_preview.c_str());
+                    if (auto p_joint = modal.source_link->parent.lock()) {
+                        const std::string joint_preview =
+                            urdf::uniqueMirrorName(p_joint->joint.name, modal.find_str,
+                                                   modal.replace_str, existing_joints);
+                        ImGui::TextDisabled("  joint: %s -> %s", p_joint->joint.name.c_str(),
+                                            joint_preview.c_str());
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Mirror mesh scale", &modal.mirror_mesh_scale);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Negates mesh scale along the mirror axis.\n"
+                            "Uncheck if you plan to assign a separate mirrored mesh file.");
+                    }
+
+                    ImGui::Separator();
+                    if (ImGui::Button("Mirror")) {
+                        urdf::MirrorOptions opts;
+                        opts.axis = modal.axis;
+                        opts.find_str = modal.find_str;
+                        opts.replace_str = modal.replace_str;
+                        opts.mirror_mesh_scale = modal.mirror_mesh_scale;
+                        command_buffer_.add(std::make_shared<MirrorSubtreeCommand>(
+                            modal.source_link, robot_, shader_, std::move(opts)));
+                        close_modal = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel") || escape_dismiss) {
+                        close_modal = true;
+                    }
+                } else if constexpr (std::is_same_v<T, AboutModal>) {
+                    ImGui::Text("URDF Editor");
+                    ImGui::TextDisabled(
+                        "Platform-agnostic WYSIWYG editor for ROS URDF robot descriptions.");
+                    ImGui::Separator();
+                    ImGui::Text("Built with: raylib, Dear ImGui, raygizmo, pugixml, Assimp, NFD.");
+                    ImGui::Spacing();
+                    ImGui::Text(
+                        "Camera: MMB or two-finger scroll to orbit, Shift to pan, Ctrl+scroll to "
+                        "zoom.");
+                    ImGui::Separator();
+                    if (ImGui::Button("Close") || escape_dismiss) {
+                        close_modal = true;
+                    }
                 }
-            }
-            const std::string path = std::move(pending_xacro_path_);
-            pending_xacro_path_.clear();
-            pending_xacro_args_list_.clear();
-            ImGui::CloseCurrentPopup();
-            loadDocumentFromDisk(path, /*is_xacro=*/true, overrides);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            pending_xacro_path_.clear();
-            pending_xacro_args_list_.clear();
+            },
+            active_modal_);
+
+        if (close_modal) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
+    } else if (!ImGui::IsPopupOpen(title)) {
+        // Popup is genuinely closed (not merely clipped/minimized); release its modal payload.
+        close_modal = true;
+    }
+
+    if (close_modal) {
+        active_modal_.emplace<std::monostate>();
+    }
+    if (deferred_action) {
+        deferred_action();
     }
 }

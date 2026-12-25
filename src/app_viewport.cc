@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace {
 
@@ -419,8 +420,8 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
     glDepthMask(GL_FALSE);
 
     rlDrawRenderBatchActive();
-    for (const Model& vm : link->visual_models) {
-        urdf::drawModelWithCull(vm, WHITE);
+    for (const OwnedModel& vm : link->visual_models) {
+        urdf::drawModelWithCull(vm.raw(), WHITE);
     }
     rlDrawRenderBatchActive();
 
@@ -429,7 +430,8 @@ void App::drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rect
     glStencilMask(0x00);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-    for (Model& vm : link->visual_models) {
+    for (OwnedModel& owned_vm : link->visual_models) {
+        Model& vm = owned_vm.raw();
         if (vm.meshCount <= 0) continue;
 
         // Set outline shader uniforms (locations cached at load time)
@@ -636,11 +638,11 @@ void App::drawScene(Rectangle viewport) {
     float camera_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
     SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
 
-    // Skip the gizmo picking FBO readback unless the cursor is over the viewport (and off the HUD)
-    // or a gizmo drag is already active.
+    // Skip the gizmo picking FBO readback while a modal is active, or unless the cursor is over
+    // the viewport (and off the HUD) or a gizmo drag is already active.
     const bool over_hud = CheckCollisionPointRec(GetMousePosition(), viewport_hud_rect_);
-    const bool allow_gizmo_update =
-        (viewport_hovered_ && !over_hud) || gizmo_.state >= RGIZMO_STATE_ACTIVE;
+    const bool allow_gizmo_update = !hasOpenModal() && ((viewport_hovered_ && !over_hud) ||
+                                                        gizmo_.state >= RGIZMO_STATE_ACTIVE);
     if (!allow_gizmo_update) {
         gizmo_.state = RGIZMO_STATE_COLD;
     }
@@ -654,40 +656,29 @@ void App::drawScene(Rectangle viewport) {
 
     // Resolve the single active gizmo target (either a link origin or a joint origin).
     struct GizmoTarget {
-        bool valid = false;
+        enum class Kind { kNone, kLinkOptional, kLinkInertial, kJoint };
+        Kind kind = Kind::kNone;
         Matrix parent_world = MatrixIdentity();
         urdf::Origin current_origin;
-        bool had_origin = false;
-        std::function<void(const urdf::Origin&)> write_origin;
+        bool valid() const { return kind != Kind::kNone; }
         Vector3 worldPos(const urdf::Origin& local) const {
             return urdf::PosFromMatrix(MatrixMultiply(local.toMatrix(), parent_world));
         }
     };
     GizmoTarget gizmo_target;
-    if (selected_link && (link_origin != nullptr || link_opt_origin != nullptr)) {
-        gizmo_target.valid = true;
+    if (selected_link && link_opt_origin != nullptr) {
+        gizmo_target.kind = GizmoTarget::Kind::kLinkOptional;
         gizmo_target.parent_world = selected_link->w_T_l;
-        gizmo_target.had_origin =
-            link_opt_origin ? link_opt_origin->has_value() : (link_origin != nullptr);
-        gizmo_target.current_origin =
-            link_opt_origin ? link_opt_origin->value_or(urdf::Origin{}) : *link_origin;
-        gizmo_target.write_origin = [link_opt_origin, link_origin](const urdf::Origin& updated) {
-            if (link_opt_origin) {
-                *link_opt_origin = updated;
-            } else if (link_origin) {
-                *link_origin = updated;
-            }
-        };
+        gizmo_target.current_origin = link_opt_origin->value_or(urdf::Origin{});
+    } else if (selected_link && link_origin != nullptr) {
+        gizmo_target.kind = GizmoTarget::Kind::kLinkInertial;
+        gizmo_target.parent_world = selected_link->w_T_l;
+        gizmo_target.current_origin = *link_origin;
     } else if (selected_joint) {
         if (auto parent_link = selected_joint->parent.lock()) {
-            gizmo_target.valid = true;
+            gizmo_target.kind = GizmoTarget::Kind::kJoint;
             gizmo_target.parent_world = parent_link->w_T_l;
-            gizmo_target.had_origin = selected_joint->joint.origin.has_value();
             gizmo_target.current_origin = selected_joint->joint.origin.value_or(urdf::Origin{});
-            gizmo_target.write_origin = [selected_joint](const urdf::Origin& updated) {
-                // Lazily create joint <origin> if it was previously omitted.
-                selected_joint->joint.origin = updated;
-            };
         }
     }
 
@@ -695,7 +686,7 @@ void App::drawScene(Rectangle viewport) {
         bGizmoSnap_ || IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     const urdf::Origin pre_gizmo_origin = gizmo_target.current_origin;
 
-    if (allow_gizmo_update && gizmo_target.valid) {
+    if (allow_gizmo_update && gizmo_target.valid()) {
         // Use the unsnapped world position while dragging so ray/screen projections never skew.
         const Vector3 update_pos = gizmo_unsnapped_origin_
                                        ? gizmo_target.worldPos(*gizmo_unsnapped_origin_)
@@ -727,9 +718,49 @@ void App::drawScene(Rectangle viewport) {
             const urdf::Origin updated =
                 gizmo_snap ? editor::snapOrigin(*gizmo_unsnapped_origin_, pos_step, rot_step)
                            : *gizmo_unsnapped_origin_;
-            gizmo_target.write_origin(updated);
-            gizmo_target.current_origin = updated;
-            robot_->forwardKinematics();
+            if (!propertyValuesEqual(updated, pre_gizmo_origin)) {
+                // Target-scoped merge key with bit 63 set so it never collides with ImGui's
+                // 32-bit widget IDs or with gizmo drags targeting a different node/slot.
+                uint64_t gizmo_merge_id = 14695981039346656037ULL;
+                auto mix = [&gizmo_merge_id](uint64_t v) {
+                    gizmo_merge_id ^= v;
+                    gizmo_merge_id *= 1099511628211ULL;
+                };
+                mix(reinterpret_cast<std::uintptr_t>(selected_node_.get()));
+                mix(static_cast<uint64_t>(selected_origin_ref_.kind));
+                mix(static_cast<uint64_t>(selected_origin_ref_.index));
+                gizmo_merge_id |= (1ULL << 63);
+                auto fk = [robot = robot_]() {
+                    if (robot) robot->forwardKinematics();
+                };
+                if (gizmo_target.kind == GizmoTarget::Kind::kLinkOptional) {
+                    const urdf::OriginRef ref = selected_origin_ref_;
+                    auto resolver = [selected_link, ref]() -> std::optional<urdf::Origin>* {
+                        return ref.resolveOptional(selected_link);
+                    };
+                    command_buffer_.add(
+                        std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                            resolver, *link_opt_origin, std::optional<urdf::Origin>(updated), fk,
+                            gizmo_merge_id));
+                } else if (gizmo_target.kind == GizmoTarget::Kind::kLinkInertial) {
+                    const urdf::OriginRef ref = selected_origin_ref_;
+                    auto resolver = [selected_link, ref]() -> urdf::Origin* {
+                        return ref.resolve(selected_link);
+                    };
+                    command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
+                        resolver, pre_gizmo_origin, updated, fk, gizmo_merge_id));
+                } else if (gizmo_target.kind == GizmoTarget::Kind::kJoint) {
+                    auto resolver = [selected_joint]() -> std::optional<urdf::Origin>* {
+                        return &selected_joint->joint.origin;
+                    };
+                    command_buffer_.add(
+                        std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
+                            resolver, selected_joint->joint.origin,
+                            std::optional<urdf::Origin>(updated), fk, gizmo_merge_id));
+                }
+                command_buffer_.execute();
+                gizmo_target.current_origin = updated;
+            }
         }
         // Re-bind scene FBO after rgizmo_update's internal picking pass
         rlEnableFramebuffer(scene_texture_.id);
@@ -739,63 +770,11 @@ void App::drawScene(Rectangle viewport) {
     const bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
     const bool is_active = gizmo_.state >= RGIZMO_STATE_ACTIVE;
 
-    if (!was_active && is_active && gizmo_target.valid) {
-        // Drag just started — install an active-edit commit transaction capturing the pre-update
-        // origin and an owning container-safe resolver.
-        auto fk = [robot = robot_]() {
-            if (robot) robot->forwardKinematics();
-        };
-        if (selected_link) {
-            const urdf::OriginRef ref = selected_origin_ref_;
-            if (link_opt_origin) {
-                auto resolver = [selected_link, ref]() -> std::optional<urdf::Origin>* {
-                    return ref.resolveOptional(selected_link);
-                };
-                const std::optional<urdf::Origin> snap =
-                    gizmo_target.had_origin ? std::optional<urdf::Origin>(pre_gizmo_origin)
-                                            : std::nullopt;
-                active_gizmo_commit_ = [this, resolver, snap, fk]() {
-                    if (auto* cur_opt = resolver(); cur_opt && cur_opt->has_value()) {
-                        command_buffer_.add(
-                            std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
-                                resolver, snap, *cur_opt, fk));
-                    }
-                };
-            } else if (link_origin) {
-                auto resolver = originResolverForSelection();
-                const urdf::Origin snap = pre_gizmo_origin;
-                active_gizmo_commit_ = [this, resolver, snap, fk]() {
-                    if (auto* cur = resolver ? resolver() : nullptr) {
-                        command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Origin>>(
-                            resolver, snap, *cur, fk));
-                    }
-                };
-            }
-        } else if (selected_joint) {
-            auto resolver = [selected_joint]() -> std::optional<urdf::Origin>* {
-                return &selected_joint->joint.origin;
-            };
-            const std::optional<urdf::Origin> snap =
-                gizmo_target.had_origin ? std::optional<urdf::Origin>(pre_gizmo_origin)
-                                        : std::nullopt;
-            active_gizmo_commit_ = [this, resolver, snap, fk]() {
-                if (auto* cur_opt = resolver(); cur_opt && cur_opt->has_value()) {
-                    command_buffer_.add(
-                        std::make_shared<UpdatePropertyCommand<std::optional<urdf::Origin>>>(
-                            resolver, snap, *cur_opt, fk));
-                }
-            };
-        }
-    }
-
-    if (was_active && !is_active && active_gizmo_commit_) {
-        auto commit = std::move(active_gizmo_commit_);
-        active_gizmo_commit_ = nullptr;
-        commit();
-    }
-
     if (!is_active) {
         gizmo_unsnapped_origin_.reset();
+        if (was_active) {
+            command_buffer_.breakMerge();
+        }
     }
 
     prev_gizmo_state_ = gizmo_.state;
@@ -834,7 +813,7 @@ void App::drawScene(Rectangle viewport) {
         drawJointAxis(selected_joint);
     }
 
-    if (gizmo_target.valid) {
+    if (gizmo_target.valid()) {
         rgizmo_draw(gizmo_, camera_, gizmo_target.worldPos(gizmo_target.current_origin), viewport);
     }
 

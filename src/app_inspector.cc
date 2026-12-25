@@ -519,8 +519,8 @@ void App::drawSideMenu() {
 
 void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
     InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
-    selected_origin_ref_ = {urdf::OriginRef::Kind::kInertial, 0};
     if (auto& inertial = link_node->link.inertial) {
+        selected_origin_ref_ = {urdf::OriginRef::Kind::kInertial, 0};
         ctx.inputFloat("Mass", inertial->mass, [link_node]() -> float* {
             return link_node->link.inertial ? &link_node->link.inertial->mass : nullptr;
         });
@@ -555,8 +555,9 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
 
         if (!has_collision || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from collision")) {
-            const Model* mod =
-                !link_node->collision_models.empty() ? &link_node->collision_models[0] : nullptr;
+            const Model* mod = !link_node->collision_models.empty()
+                                   ? &link_node->collision_models[0].raw()
+                                   : nullptr;
             applyComputedInertial(*inertial, link_node->link.collision[0].geometry.type,
                                   link_node->link.collision[0].origin, mod, "collision");
         }
@@ -566,7 +567,7 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
         if (!has_visual || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from visual")) {
             const Model* mod =
-                !link_node->visual_models.empty() ? &link_node->visual_models[0] : nullptr;
+                !link_node->visual_models.empty() ? &link_node->visual_models[0].raw() : nullptr;
             applyComputedInertial(*inertial, link_node->link.visual[0].geometry.type,
                                   link_node->link.visual[0].origin, mod, "visual");
         }
@@ -607,6 +608,7 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
                     resolver, old_inertial, std::nullopt));
         }
     } else {
+        selected_origin_ref_.clear();
         if (ImGui::Button("Create inertial component")) {
             auto resolver = [link_node]() -> std::optional<urdf::Inertial>* {
                 return &link_node->link.inertial;
@@ -689,12 +691,11 @@ void App::drawNodeProperties() {
             }
             if (ImGui::BeginPopup("AddVisColPopup")) {
                 if (ImGui::MenuItem("Add Visual")) {
-                    command_buffer_.add(std::make_shared<CreateVisualCommand>(
-                        link_node, robot_, shader_, selected_origin_ref_));
+                    command_buffer_.add(
+                        std::make_shared<CreateVisualCommand>(link_node, robot_, shader_));
                 }
                 if (ImGui::MenuItem("Add Collision")) {
-                    command_buffer_.add(
-                        std::make_shared<AddCollisionCommand>(link_node, selected_origin_ref_));
+                    command_buffer_.add(std::make_shared<AddCollisionCommand>(link_node));
                 }
                 ImGui::EndPopup();
             }
@@ -732,7 +733,7 @@ void App::drawNodeProperties() {
                     if (vis.geometry.type) {
                         ImGui::Spacing();
                         const Model* vis_mod = idx < link_node->visual_models.size()
-                                                   ? &link_node->visual_models[idx]
+                                                   ? &link_node->visual_models[idx].raw()
                                                    : nullptr;
                         auto addFittedCollision = [&](urdf::FitCollisionShape shape) {
                             if (auto fitted = urdf::fitCollisionFromVisual(vis, shape, vis_mod)) {
@@ -740,7 +741,7 @@ void App::drawNodeProperties() {
                                     num_visuals +
                                     static_cast<int>(link_node->link.collision.size());
                                 command_buffer_.add(std::make_shared<AddCollisionCommand>(
-                                    link_node, selected_origin_ref_, std::move(*fitted)));
+                                    link_node, std::move(*fitted)));
                                 pending_tab_ = new_col_tab;
                             }
                         };
@@ -768,8 +769,8 @@ void App::drawNodeProperties() {
                 }
 
                 if (!open) {
-                    command_buffer_.add(std::make_shared<DeleteVisualCommand>(
-                        link_node, i, robot_, selected_origin_ref_));
+                    command_buffer_.add(
+                        std::make_shared<DeleteVisualCommand>(link_node, i, robot_, shader_));
                 }
             }
 
@@ -788,8 +789,7 @@ void App::drawNodeProperties() {
                 }
 
                 if (!open) {
-                    command_buffer_.add(std::make_shared<DeleteCollisionCommand>(
-                        link_node, i, selected_origin_ref_));
+                    command_buffer_.add(std::make_shared<DeleteCollisionCommand>(link_node, i));
                 }
             }
 
@@ -852,8 +852,6 @@ void App::drawNodeProperties() {
                          urdf::Joint::kNumJointTypes)) {
             const auto new_type = static_cast<urdf::Joint::Type>(choice);
             if (new_type != old_type) {
-                joint_node->joint.type = new_type;
-                fk_action();
                 command_buffer_.add(std::make_shared<UpdatePropertyCommand<urdf::Joint::Type>>(
                     [joint_node]() -> urdf::Joint::Type* { return &joint_node->joint.type; },
                     old_type, new_type, fk_action));
@@ -875,7 +873,7 @@ void App::drawNodeProperties() {
         ctx.optionalOrigin(
             joint_node->joint.origin,
             [joint_node]() -> std::optional<urdf::Origin>* { return &joint_node->joint.origin; });
-        if (choice != urdf::Joint::kFixed) {
+        if (joint_node->joint.type != urdf::Joint::kFixed) {
             const bool is_angular = (joint_node->joint.type == urdf::Joint::kRevolute ||
                                      joint_node->joint.type == urdf::Joint::kContinuous);
             ctx.optionalSection(
@@ -1071,21 +1069,19 @@ void App::menuMaterial(const urdf::LinkNodePtr& link, size_t visual_index) {
                 return (*static_cast<std::vector<std::string>*>(data))[idx].c_str();
             },
             &names, static_cast<int>(names.size()))) {
-        auto old_val = material_name;
-        if (current == 0) {
-            material_name = std::nullopt;
-        } else {
-            material_name = names[current];
+        const std::optional<std::string> old_val = material_name;
+        const std::optional<std::string> new_val =
+            (current == 0) ? std::nullopt : std::optional<std::string>(names[current]);
+        if (new_val != old_val) {
+            command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
+                resolver, old_val, new_val, post));
         }
-        robot_->updateMaterial(link);
-        command_buffer_.add(std::make_shared<UpdatePropertyCommand<std::optional<std::string>>>(
-            resolver, old_val, material_name, post));
     }
 }
 
 void App::menuGeometry(const ModelTarget& target) {
     urdf::Geometry* geom_ptr = target.geometry();
-    Model* model_ptr = target.model();
+    OwnedModel* model_ptr = target.model();
     if (!geom_ptr || !model_ptr) return;
 
     urdf::Geometry& geometry = *geom_ptr;
