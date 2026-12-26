@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.22)
 
 project(urdf-editor)
 
@@ -49,11 +49,21 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/assimp/assimp.git
   GIT_TAG v5.4.3
 )
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_Install OFF CACHE BOOL "" FORCE)
+set(NLOHMANN_JSON_FETCH_ARGS
+  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+  list(APPEND NLOHMANN_JSON_FETCH_ARGS DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
+FetchContent_Declare(nlohmann_json ${NLOHMANN_JSON_FETCH_ARGS})
 set(LOGURU_WITH_STREAMS TRUE)
-FetchContent_MakeAvailable(raylib imgui loguru nfd fmt assimp)
+FetchContent_MakeAvailable(raylib imgui loguru nfd fmt assimp nlohmann_json)
 
 # Mark third-party dependency headers as SYSTEM so -Wextra/-Wshadow stay strict on first-party code.
-foreach(dep_target IN ITEMS raylib loguru fmt assimp nfd)
+foreach(dep_target IN ITEMS raylib loguru fmt assimp nfd nlohmann_json)
     if(TARGET ${dep_target})
         get_target_property(dep_inc ${dep_target} INTERFACE_INCLUDE_DIRECTORIES)
         if(dep_inc)
@@ -99,6 +109,15 @@ configure_file(
     @ONLY
 )
 
+set(AGENT_SKILL_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/SKILL.md")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AGENT_SKILL_FILE}")
+file(READ "${AGENT_SKILL_FILE}" AGENT_SKILL_MARKDOWN)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embedded_skill.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_skill.h"
+    @ONLY
+)
+
 option(URDF_EDITOR_WERROR "Treat first-party compiler warnings as errors" OFF)
 option(URDF_EDITOR_COVERAGE "Enable gcov coverage instrumentation for urdf_core tests" OFF)
 
@@ -135,12 +154,15 @@ target_include_directories(pugixml_headers SYSTEM INTERFACE
 
 # Core URDF data model, I/O, mesh import, validation, and undo/redo commands.
 add_library(urdf_core STATIC
+    src/agent_ipc.cc
+    src/agent_protocol.cc
     src/cli.cc
     src/command.cc
     src/import_mesh.cc
     src/robot.cc
     src/robot_analysis.cc
     src/robot_ops.cc
+    src/robot_ops_api.cc
     src/robot_validation.cc
     src/urdf_export.cc
     src/urdf_parse.cc
@@ -148,13 +170,14 @@ add_library(urdf_core STATIC
 )
 target_include_directories(urdf_core
     PUBLIC include
+    PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 target_include_directories(urdf_core SYSTEM PRIVATE
     ${raylib_SOURCE_DIR}/src/external
 )
 target_link_libraries(urdf_core
     PUBLIC raylib raygizmo loguru fmt
-    PRIVATE pugixml_headers assimp
+    PRIVATE pugixml_headers assimp nlohmann_json::nlohmann_json
 )
 target_compile_options(urdf_core PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
 if(MSVC)
@@ -163,6 +186,7 @@ endif()
 
 set(APP_SRC_FILES
     src/app.cc
+    src/app_agent.cc
     src/app_inspector.cc
     src/app_materials.cc
     src/app_panels.cc
@@ -180,7 +204,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE
     ${raylib_SOURCE_DIR}/src/external
 )
-target_link_libraries(${PROJECT_NAME} PRIVATE urdf_core rlimgui imgui nfd)
+target_link_libraries(${PROJECT_NAME} PRIVATE urdf_core rlimgui imgui nfd nlohmann_json::nlohmann_json)
 target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FIRST_PARTY_WARNING_FLAGS}>)
 if(APPLE)
     if(URDF_EDITOR_WERROR)
@@ -225,11 +249,12 @@ if(BUILD_TESTING)
         tests/test_robot_analysis.cc
         tests/test_xacro.cc
         tests/test_cli.cc
+        tests/test_agent_interface.cc
     )
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    target_link_libraries(unit_tests PRIVATE urdf_core pugixml_headers assimp doctest::doctest)
+    target_link_libraries(unit_tests PRIVATE urdf_core pugixml_headers assimp doctest::doctest nlohmann_json::nlohmann_json)
     target_compile_options(unit_tests PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
     if(URDF_EDITOR_COVERAGE AND NOT MSVC)
         target_compile_options(urdf_core PRIVATE --coverage -O0)

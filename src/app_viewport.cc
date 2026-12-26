@@ -1,5 +1,7 @@
+#include <agent_protocol.h>
 #include <app.h>
 #include <editor_utils.h>
+#include <fmt/format.h>
 #include <glad.h>
 #include <imgui.h>
 #include <raygizmo.h>
@@ -239,39 +241,35 @@ void App::resetCamera() {
     camera_.projection = CAMERA_PERSPECTIVE;
 }
 
+Vector3 App::cameraPresetDirection(CameraPreset preset) {
+    // Slight horizontal offset for top/bottom avoids gimbal lock with Z-up while keeping +X right.
+    constexpr float kPoleEps = 0.001F;
+    switch (preset) {
+        case CameraPreset::kIsometric:
+            return Vector3Normalize({1.0F, -1.0F, 1.0F});
+        case CameraPreset::kFront:
+            return {1.0F, 0.0F, 0.0F};
+        case CameraPreset::kBack:
+            return {-1.0F, 0.0F, 0.0F};
+        case CameraPreset::kRight:
+            return {0.0F, -1.0F, 0.0F};
+        case CameraPreset::kLeft:
+            return {0.0F, 1.0F, 0.0F};
+        case CameraPreset::kTop:
+            return Vector3Normalize({0.0F, -kPoleEps, 1.0F});
+        case CameraPreset::kBottom:
+            return Vector3Normalize({0.0F, -kPoleEps, -1.0F});
+    }
+    return Vector3Normalize({1.0F, -1.0F, 1.0F});
+}
+
 void App::setCameraPreset(CameraPreset preset) {
     float dist = Vector3Distance(camera_.position, camera_.target);
     if (dist < 0.2F) {
         dist = Vector3Distance(kDefaultCameraPosition, kDefaultCameraTarget);
     }
 
-    // Slight horizontal offset for top/bottom avoids gimbal lock with Z-up while keeping +X right.
-    constexpr float kPoleEps = 0.001F;
-    Vector3 dir = {0.0F, 1.0F, 0.0F};
-    switch (preset) {
-        case CameraPreset::kIsometric:
-            dir = Vector3Normalize({1.0F, -1.0F, 1.0F});
-            break;
-        case CameraPreset::kFront:
-            dir = {1.0F, 0.0F, 0.0F};
-            break;
-        case CameraPreset::kBack:
-            dir = {-1.0F, 0.0F, 0.0F};
-            break;
-        case CameraPreset::kRight:
-            dir = {0.0F, -1.0F, 0.0F};
-            break;
-        case CameraPreset::kLeft:
-            dir = {0.0F, 1.0F, 0.0F};
-            break;
-        case CameraPreset::kTop:
-            dir = Vector3Normalize({0.0F, -kPoleEps, 1.0F});
-            break;
-        case CameraPreset::kBottom:
-            dir = Vector3Normalize({0.0F, -kPoleEps, -1.0F});
-            break;
-    }
-
+    const Vector3 dir = cameraPresetDirection(preset);
     camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
     camera_.up = kDefaultCameraUp;
     syncOrthoStandoff(&camera_);
@@ -631,14 +629,126 @@ void App::drawInertials() const {
     }
 }
 
-void App::drawScene(Rectangle viewport) {
-    ClearBackground(LIGHTGRAY);
+void App::renderSceneOnly(const SceneRenderParams& params) {
+    ClearBackground(params.background);
     glClear(GL_STENCIL_BUFFER_BIT);
 
-    // Keep the lighting shader's view position synchronized with the camera.
-    float camera_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
+    float camera_pos[3] = {params.camera.position.x, params.camera.position.y,
+                           params.camera.position.z};
     SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
 
+    BeginMode3D(params.camera);
+
+    if (params.show_grid) {
+        drawGridZUp(kGridSlices, kGridSpacing);
+        drawWorldAxes(kWorldAxesLength);
+    }
+
+    if (robot_) {
+        urdf::Robot::DrawOptions draw_opts;
+        draw_opts.show_visuals = params.show_visuals;
+        draw_opts.xray_visuals = params.xray_visuals;
+        draw_opts.show_collisions = params.show_collisions;
+        draw_opts.colliding_links = params.colliding_links;
+        robot_->draw(params.hovered_link, params.selected_link, draw_opts);
+    }
+
+    if (params.selected_link && params.show_visuals) {
+        drawSelectionOutline(params.selected_link, params.viewport);
+    }
+
+    if (params.show_link_frames) {
+        drawLinkFrames();
+    }
+
+    if (params.show_inertials) {
+        drawInertials();
+    }
+
+    if (params.selected_joint) {
+        drawJointAxis(params.selected_joint);
+    }
+
+    EndMode3D();
+}
+
+bool App::renderOffscreenPng(const std::string& output_path, const Camera& cam, int width,
+                             int height, const SceneRenderParams& overlay_opts,
+                             std::string& error_out, bool allow_replace, bool* already_exists_out) {
+    if (already_exists_out) *already_exists_out = false;
+    if (width < agent::kMinRenderDim || height < agent::kMinRenderDim ||
+        width > agent::kMaxRenderDim || height > agent::kMaxRenderDim) {
+        error_out = fmt::format("Render dimensions must be between {} and {} pixels.",
+                                agent::kMinRenderDim, agent::kMaxRenderDim);
+        return false;
+    }
+    capture_fb_.ensureSize(width, height);
+    if (!capture_fb_.valid()) {
+        error_out = "Failed to allocate offscreen capture framebuffer.";
+        return false;
+    }
+
+    SceneRenderParams params = overlay_opts;
+    params.camera = cam;
+    params.viewport = {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height)};
+
+    BeginTextureMode(capture_fb_.target());
+    renderSceneOnly(params);
+    EndTextureMode();
+
+    // Restore lighting shader view position to the interactive viewport camera.
+    float restore_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
+    SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], restore_pos, SHADER_UNIFORM_VEC3);
+
+    struct ScopedImage {
+        Image img{};
+        ~ScopedImage() {
+            if (img.data != nullptr) UnloadImage(img);
+        }
+    } captured{LoadImageFromTexture(capture_fb_.colorTexture())};
+    if (captured.img.data == nullptr || captured.img.width <= 0 || captured.img.height <= 0) {
+        error_out = "Failed to read pixels from offscreen framebuffer.";
+        return false;
+    }
+    ImageFlipVertical(&captured.img);
+
+    // Encode PNG in memory and write through the checked atomic writer (avoiding raylib's
+    // SaveFileData short-write blind spot while honoring allow_replace).
+    int png_size = 0;
+    struct ScopedMem {
+        unsigned char* ptr = nullptr;
+        ~ScopedMem() {
+            if (ptr != nullptr) MemFree(ptr);
+        }
+    } encoded{ExportImageToMemory(captured.img, ".png", &png_size)};
+    if (encoded.ptr == nullptr || png_size <= 0) {
+        error_out = fmt::format("Failed to encode PNG '{}'.", output_path);
+        return false;
+    }
+
+    const std::filesystem::path dest(output_path);
+    std::error_code ec;
+    if (dest.has_parent_path()) {
+        std::filesystem::create_directories(dest.parent_path(), ec);
+        if (ec) {
+            error_out = fmt::format("Failed to create output directory: {}", ec.message());
+            return false;
+        }
+    }
+
+    const std::string png_bytes(reinterpret_cast<const char*>(encoded.ptr),
+                                static_cast<size_t>(png_size));
+    bool already_exists = false;
+    std::string write_err;
+    if (!ipc::writeFileAtomically(dest, png_bytes, allow_replace, already_exists, write_err)) {
+        if (already_exists_out) *already_exists_out = already_exists;
+        error_out = write_err;
+        return false;
+    }
+    return true;
+}
+
+void App::drawScene(Rectangle viewport) {
     // Skip the gizmo picking FBO readback while a modal is active, or unless the cursor is over
     // the viewport (and off the HUD) or a gizmo drag is already active.
     const bool over_hud = CheckCollisionPointRec(GetMousePosition(), viewport_hud_rect_);
@@ -781,44 +891,27 @@ void App::drawScene(Rectangle viewport) {
     prev_gizmo_state_ = gizmo_.state;
     prev_gizmo_snap_ = gizmo_snap;
 
-    BeginMode3D(camera_);
-
-    if (bShowGrid_) {
-        drawGridZUp(kGridSlices, kGridSpacing);
-        drawWorldAxes(kWorldAxesLength);
-    }
-
-    if (robot_) {
-        const auto hovered_node = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
-        urdf::Robot::DrawOptions draw_opts;
-        draw_opts.show_visuals = bShowVisuals_;
-        draw_opts.xray_visuals = bXRayVisuals_;
-        draw_opts.show_collisions = bShowCollisions_;
-        draw_opts.colliding_links = bCheckSelfCollisions_ ? &analysis_.colliding_links : nullptr;
-        robot_->draw(hovered_node, selected_link, draw_opts);
-    }
-
-    if (selected_link && bShowVisuals_) {
-        drawSelectionOutline(selected_link, viewport);
-    }
-
-    if (bShowLinkFrames_) {
-        drawLinkFrames();
-    }
-
-    if (bShowInertials_) {
-        drawInertials();
-    }
-
-    if (selected_joint) {
-        drawJointAxis(selected_joint);
-    }
+    SceneRenderParams params;
+    params.camera = camera_;
+    params.viewport = viewport;
+    params.show_grid = bShowGrid_;
+    params.show_visuals = bShowVisuals_;
+    params.xray_visuals = bXRayVisuals_;
+    params.show_collisions = bShowCollisions_;
+    params.show_link_frames = bShowLinkFrames_;
+    params.show_inertials = bShowInertials_;
+    params.hovered_link = std::dynamic_pointer_cast<urdf::LinkNode>(hovered_node_);
+    params.selected_link = selected_link;
+    params.selected_joint = selected_joint;
+    params.colliding_links = bCheckSelfCollisions_ ? &analysis_.colliding_links : nullptr;
+    params.background = LIGHTGRAY;
+    renderSceneOnly(params);
 
     if (gizmo_target.valid()) {
+        BeginMode3D(camera_);
         rgizmo_draw(gizmo_, camera_, gizmo_target.worldPos(gizmo_target.current_origin), viewport);
+        EndMode3D();
     }
-
-    EndMode3D();
 }
 
 App::SceneFramebuffer::~SceneFramebuffer() { reset(); }

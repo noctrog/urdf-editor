@@ -172,6 +172,31 @@ void App::drawStatusBar() {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNavFocus)) {
+        const bool bridge_active = agent_bridge_ && agent_bridge_->isRunning();
+        const std::string bridge_err = (agent_bridge_ && !agent_bridge_->lastError().empty())
+                                           ? agent_bridge_->lastError()
+                                           : agent_bridge_error_;
+        const bool show_agent_badge = bridge_active || !bridge_err.empty();
+        const float content_max_x = ImGui::GetWindowContentRegionMax().x;
+        const float item_sp = ImGui::GetStyle().ItemSpacing.x;
+        const char* agent_badge = !bridge_err.empty() ? "Agent (!)" : "Agent";
+        const float agent_badge_w =
+            show_agent_badge ? (ImGui::CalcTextSize(agent_badge).x + item_sp) : 0.0F;
+        auto drawAgentBadge = [&]() {
+            if (!show_agent_badge) return;
+            const ImVec4 col = !bridge_err.empty() ? ImVec4(1.0F, 0.65F, 0.25F, 1.0F)
+                                                   : ImVec4(0.35F, 0.78F, 1.0F, 1.0F);
+            ImGui::TextColored(col, "%s", agent_badge);
+            if (ImGui::IsItemHovered()) {
+                if (!bridge_err.empty()) {
+                    ImGui::SetTooltip("Agent Bridge error: %s", bridge_err.c_str());
+                } else if (agent_bridge_) {
+                    ImGui::SetTooltip("Agent Bridge active (PID %lld)",
+                                      static_cast<long long>(agent_bridge_->pid()));
+                }
+            }
+        };
+
         if (robot_) {
             std::string summary = fmt::format(
                 "Links: {}  |  Joints: {} ({} DOF)  |  Mass: {:.2f} kg", analysis_.stats.link_count,
@@ -202,10 +227,8 @@ void App::drawStatusBar() {
             const char* reload_badge = doc_.reload_status_is_error ? "Reload failed" : "Reloaded";
 
             const float pad_x = ImGui::GetStyle().FramePadding.x * 2.0F;
-            const float item_sp = ImGui::GetStyle().ItemSpacing.x;
-            const float content_max_x = ImGui::GetWindowContentRegionMax().x;
             float right_w = ImGui::CalcTextSize(proj_str).x + pad_x +
-                            ImGui::CalcTextSize(unit_str).x + pad_x + item_sp;
+                            ImGui::CalcTextSize(unit_str).x + pad_x + item_sp + agent_badge_w;
             if (show_reload_status) {
                 right_w += ImGui::CalcTextSize(reload_badge).x + item_sp;
             }
@@ -221,6 +244,10 @@ void App::drawStatusBar() {
             const float start_x = content_max_x - right_w;
             if (start_x > left_edge + 12.0F) {
                 ImGui::SameLine(start_x);
+                if (bridge_active) {
+                    drawAgentBadge();
+                    ImGui::SameLine();
+                }
                 if (show_reload_status) {
                     const ImVec4 col = doc_.reload_status_is_error
                                            ? ImVec4(1.0F, 0.35F, 0.35F, 1.0F)
@@ -263,17 +290,33 @@ void App::drawStatusBar() {
                 if (ImGui::SmallButton(fmt::format("{}###status_proj", proj_str).c_str())) {
                     toggleCameraProjection();
                 }
-            } else if (show_reload_status && doc_.reload_status_is_error) {
-                // Keep persistent reload failures visible even on narrow viewports.
-                const float badge_w = ImGui::CalcTextSize(reload_badge).x;
-                ImGui::SameLine(std::max(left_edge + 12.0F, content_max_x - badge_w));
-                ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "%s", reload_badge);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s", doc_.reload_status_msg.c_str());
+            } else if (bridge_active || (show_reload_status && doc_.reload_status_is_error)) {
+                // Keep persistent Agent Bridge and reload-error badges visible even on narrow
+                // viewports.
+                float compact_w = bridge_active ? ImGui::CalcTextSize(agent_badge).x : 0.0F;
+                if (show_reload_status && doc_.reload_status_is_error) {
+                    compact_w +=
+                        (bridge_active ? item_sp : 0.0F) + ImGui::CalcTextSize(reload_badge).x;
+                }
+                ImGui::SameLine(std::max(left_edge + 12.0F, content_max_x - compact_w));
+                if (bridge_active) {
+                    drawAgentBadge();
+                    if (show_reload_status && doc_.reload_status_is_error) ImGui::SameLine();
+                }
+                if (show_reload_status && doc_.reload_status_is_error) {
+                    ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "%s", reload_badge);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", doc_.reload_status_msg.c_str());
+                    }
                 }
             }
         } else {
             ImGui::TextDisabled("No robot loaded");
+            if (bridge_active) {
+                const float badge_w = ImGui::CalcTextSize(agent_badge).x;
+                ImGui::SameLine(std::max(120.0F, content_max_x - badge_w));
+                drawAgentBadge();
+            }
         }
     }
     ImGui::End();

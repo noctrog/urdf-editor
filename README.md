@@ -29,7 +29,8 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`) preserving mesh-embedded `.dae`/`.obj` colors & textures when no URDF `<material>` overrides them
-- Headless CLI mode (`--validate`, `--strict`, `--stats`, `--self-collision`, `--pose`, `--xacro-arg`, `--export-urdf`, `--json`) for CI pipelines without a display server
+- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `batch`, `export-urdf`) for scripts, CI, and agents
+- Opt-in Live Agent Bridge (`--agent-bridge` or `Tools -> Enable Agent Bridge`) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs of a running GUI session, plus a bundled `SKILL.md` (`urdf-editor skill install`)
 - Full undo/redo for all operations
 - Save to URDF with built-in validation
 
@@ -49,7 +50,7 @@ You can launch the editor directly or pass a `.urdf`/`.xacro` file on the comman
 
 ## Build from Source
 
-All C++ dependencies are automatically downloaded and compiled via CMake FetchContent. You only need a C++17 compiler and CMake 3.10+.
+All C++ dependencies are automatically downloaded and compiled via CMake FetchContent. You only need a C++17 compiler and CMake 3.22+.
 
 ### Linux
 
@@ -135,22 +136,34 @@ Right-click any link or joint in the tree to access quick actions (**Create Join
 | Ctrl/Cmd + Y         | Redo                                  |
 | Ctrl/Cmd + Shift + Z | Redo                                  |
 
-## Headless CLI Mode
+## Headless CLI & Live Agent Bridge
 
-Run validation, stats, self-collision checks, or `.xacro`-to-URDF export directly in scripts or CI pipelines without opening a GUI window:
+Inspect, edit, validate, or batch-build URDF/Xacro files headlessly with JSON output, or connect an agent to a live GUI window over local IPC:
 
 ```bash
-# Validate, print robot stats, and check self-collisions
-./build/urdf-editor --validate --stats --self-collision resources/r2d2.urdf
+# Headless inspection, validation, and self-collision check (with optional YAML pose)
+./build/urdf-editor validate --strict resources/r2d2.urdf
+./build/urdf-editor stats resources/r2d2.urdf
+./build/urdf-editor self-collision --pose pose.yaml robot.urdf
 
-# Machine-readable JSON output with a YAML pose file and strict warning checks
-./build/urdf-editor --validate --strict --stats --self-collision --pose pose.yaml --json robot.urdf
+# Expand a .xacro file with overrides and export standalone URDF
+./build/urdf-editor export-urdf --xacro-arg prefix=left_ robot.urdf.xacro -o out.urdf
 
-# Expand a .xacro file with overrides and write a standalone URDF
-./build/urdf-editor --xacro-arg prefix=left_ --export-urdf out.urdf robot.urdf.xacro
+# Headless editing & multi-step batching (--new, -o, --in-place, or --dry-run)
+./build/urdf-editor add-joint robot.urdf --parent base_link --name cam_joint --child-link cam_link -o out.urdf
+./build/urdf-editor batch --new my_bot --file build_robot.json -o my_bot.urdf
+
+# Live GUI Agent Bridge (opt-in via flag or Tools -> Enable Agent Bridge)
+./build/urdf-editor --agent-bridge resources/r2d2.urdf
+./build/urdf-editor live list
+./build/urdf-editor live status
+./build/urdf-editor live render -o /tmp/check.png --view iso --overlays visuals,frames,grid
+
+# Install the bundled agent SKILL.md into ~/.agents/skills/urdf-editor/
+./build/urdf-editor skill install
 ```
 
-Run `./build/urdf-editor --help` for the full flag list.
+Run `./build/urdf-editor --help`, `./build/urdf-editor live --help`, or `./build/urdf-editor capabilities` for the full command list and protocol schema.
 
 # Mesh Path Resolution
 

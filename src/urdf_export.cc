@@ -1,3 +1,4 @@
+#include <agent_ipc.h>
 #include <fmt/format.h>
 #include <raylib.h>
 #include <urdf_xml.h>
@@ -239,7 +240,9 @@ std::string exportRobotToString(const Robot& robot, const std::string& target_di
     return oss.str();
 }
 
-bool exportRobot(const Robot& robot, const std::string& out_filename) {
+bool exportRobot(const Robot& robot, const std::string& out_filename, bool allow_replace,
+                 bool* already_exists_out) {
+    if (already_exists_out) *already_exists_out = false;
     if (out_filename.empty()) {
         LOG_F(ERROR, "Export filename cannot be empty.");
         return false;
@@ -253,43 +256,11 @@ bool exportRobot(const Robot& robot, const std::string& out_filename) {
     const std::string export_dir = (!dir_ec ? abs_dir : dir).lexically_normal().string();
     const std::string xml = exportRobotToString(robot, export_dir);
 
-    // Write to a sibling temporary file first and rename into place so interrupted or disk-full
-    // writes never truncate an existing destination file.
-    static std::atomic<uint64_t> counter{0};
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path tmp_path =
-        dir / fmt::format(".{}.tmp.{}.{}", target_path.filename().string(), stamp, ++counter);
-
-    {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            LOG_F(ERROR, "File %s could not be opened for writing!", out_filename.c_str());
-            return false;
-        }
-        out.write(xml.data(), static_cast<std::streamsize>(xml.size()));
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::error_code rm_ec;
-            std::filesystem::remove(tmp_path, rm_ec);
-            LOG_F(ERROR, "Failed while writing URDF to %s!", out_filename.c_str());
-            return false;
-        }
-        out.close();
-        if (out.fail()) {
-            std::error_code rm_ec;
-            std::filesystem::remove(tmp_path, rm_ec);
-            LOG_F(ERROR, "Failed closing temporary URDF file for %s!", out_filename.c_str());
-            return false;
-        }
-    }
-
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, target_path, ec);
-    if (ec) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp_path, rm_ec);
-        LOG_F(ERROR, "Could not replace %s: %s", out_filename.c_str(), ec.message().c_str());
+    bool already_exists = false;
+    std::string write_err;
+    if (!ipc::writeFileAtomically(target_path, xml, allow_replace, already_exists, write_err)) {
+        if (already_exists_out) *already_exists_out = already_exists;
+        LOG_F(ERROR, "Could not export URDF '%s': %s", out_filename.c_str(), write_err.c_str());
         return false;
     }
     return true;

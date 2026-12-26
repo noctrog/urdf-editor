@@ -167,13 +167,6 @@ Inertia rotateInertia(const Inertia& inertia, const Matrix& rot) {
                    cleanOff(out[1][2]));
 }
 
-// Axis-aligned bounding box in a geometry's local coordinate frame.
-struct LocalBounds {
-    bool valid = false;
-    Vector3 min_pt{};
-    Vector3 max_pt{};
-};
-
 // Computes the axis-aligned local bounding box over all finite scaled vertices in meshes.
 LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 scale) {
     LocalBounds out;
@@ -191,7 +184,15 @@ LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 
     return out;
 }
 
-// Computes the local axis-aligned bounding box for any URDF primitive or mesh geometry.
+bool isFiniteComputedInertial(const ComputedInertial& c) {
+    return isPositiveFinite(c.volume) && isFiniteVec3(c.center_of_mass) &&
+           isPositiveFinite(c.inertia.ixx) && isPositiveFinite(c.inertia.iyy) &&
+           isPositiveFinite(c.inertia.izz) && std::isfinite(c.inertia.ixy) &&
+           std::isfinite(c.inertia.ixz) && std::isfinite(c.inertia.iyz);
+}
+
+}  // namespace
+
 LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* loaded_model) {
     return std::visit(
         [loaded_model]([[maybe_unused]] const auto& shape) -> LocalBounds {
@@ -226,7 +227,20 @@ LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* lo
         geometry.shape);
 }
 
-}  // namespace
+bool validateCpuMeshFile(const std::string& resolved_path) {
+    std::error_code ec;
+    if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec)) {
+        return false;
+    }
+    Mesh mesh_geom(resolved_path.c_str(), resolved_path);
+    ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(mesh_geom, nullptr);
+    for (const ::Mesh& m : mesh_list.meshes) {
+        if (m.vertices != nullptr && m.vertexCount > 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshes, Vector3 scale) {
     ComputedInertial result;
@@ -357,11 +371,14 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
     auto cleanOff = [off_eps](double v) {
         return (std::abs(v) < off_eps) ? 0.0F : static_cast<float>(v);
     };
-    result.valid = true;
     result.volume = static_cast<float>(std::abs(total_vol));
     result.center_of_mass = {cleanCom(com[0]), cleanCom(com[1]), cleanCom(com[2])};
     result.inertia = Inertia(static_cast<float>(ixx), static_cast<float>(iyy),
                              static_cast<float>(izz), cleanOff(ixy), cleanOff(ixz), cleanOff(iyz));
+    if (!isFiniteComputedInertial(result)) {
+        return ComputedInertial{};
+    }
+    result.valid = true;
     return result;
 }
 
@@ -404,6 +421,9 @@ ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
         result.center_of_mass = Vector3Transform(result.center_of_mass, geom_origin->toMatrix());
         result.inertia = rotateInertia(result.inertia, rot);
     }
+    if (result.valid && !isFiniteComputedInertial(result)) {
+        return ComputedInertial{};
+    }
     return result;
 }
 
@@ -411,15 +431,34 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
                                                 const Model* visual_model) {
     if (!visual.geometry.hasShape()) return std::nullopt;
 
+    auto isValidFittedCollision = [](const Collision& c) -> bool {
+        if (c.origin) {
+            if (!isFiniteVec3(c.origin->xyz) || !isFiniteVec3(c.origin->rpy)) return false;
+        }
+        if (const auto* b = c.geometry.as<Box>()) {
+            return isPositiveFinite(b->size.x) && isPositiveFinite(b->size.y) &&
+                   isPositiveFinite(b->size.z);
+        }
+        if (const auto* cyl = c.geometry.as<Cylinder>()) {
+            return isPositiveFinite(cyl->radius) && isPositiveFinite(cyl->length);
+        }
+        if (const auto* sph = c.geometry.as<Sphere>()) {
+            return isPositiveFinite(sph->radius);
+        }
+        return c.geometry.hasShape();
+    };
+
     Collision col;
     if (shape == FitCollisionShape::kCopyVisual) {
         col.origin = visual.origin;
         col.geometry = visual.geometry;
-        return col;
+        return isValidFittedCollision(col) ? std::optional<Collision>(std::move(col))
+                                           : std::nullopt;
     }
 
     constexpr float kMinFittedDim = 0.001F;
     const Origin vis_origin = visual.origin.value_or(Origin{});
+    if (!isFiniteVec3(vis_origin.xyz) || !isFiniteVec3(vis_origin.rpy)) return std::nullopt;
     const Matrix vis_mat = vis_origin.toMatrix();
 
     if (const auto* mesh = visual.geometry.as<Mesh>()) {
@@ -427,14 +466,26 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
         const LocalBounds bounds = computeMeshesLocalBounds(mesh_list.meshes, mesh->scale);
         if (!bounds.valid) return std::nullopt;
 
-        const Vector3 center = Vector3Scale(Vector3Add(bounds.min_pt, bounds.max_pt), 0.5F);
-        const Vector3 size = {
-            std::max(bounds.max_pt.x - bounds.min_pt.x, kMinFittedDim),
-            std::max(bounds.max_pt.y - bounds.min_pt.y, kMinFittedDim),
-            std::max(bounds.max_pt.z - bounds.min_pt.z, kMinFittedDim),
+        const Vector3 center = {
+            static_cast<float>(0.5 * (static_cast<double>(bounds.min_pt.x) + bounds.max_pt.x)),
+            static_cast<float>(0.5 * (static_cast<double>(bounds.min_pt.y) + bounds.max_pt.y)),
+            static_cast<float>(0.5 * (static_cast<double>(bounds.min_pt.z) + bounds.max_pt.z)),
         };
+        const Vector3 size = {
+            std::max(static_cast<float>(static_cast<double>(bounds.max_pt.x) - bounds.min_pt.x),
+                     kMinFittedDim),
+            std::max(static_cast<float>(static_cast<double>(bounds.max_pt.y) - bounds.min_pt.y),
+                     kMinFittedDim),
+            std::max(static_cast<float>(static_cast<double>(bounds.max_pt.z) - bounds.min_pt.z),
+                     kMinFittedDim),
+        };
+        if (!isFiniteVec3(center) || !isPositiveFinite(size.x) || !isPositiveFinite(size.y) ||
+            !isPositiveFinite(size.z)) {
+            return std::nullopt;
+        }
 
         const Vector3 world_center = Vector3Transform(center, vis_mat);
+        if (!isFiniteVec3(world_center)) return std::nullopt;
         if (world_center.x != 0.0F || world_center.y != 0.0F || world_center.z != 0.0F ||
             vis_origin.rpy.x != 0.0F || vis_origin.rpy.y != 0.0F || vis_origin.rpy.z != 0.0F) {
             col.origin = Origin(world_center, vis_origin.rpy);
@@ -442,29 +493,33 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
 
         if (shape == FitCollisionShape::kBoundingBox) {
             col.geometry = Geometry(Box(size));
-            return col;
+            return isValidFittedCollision(col) ? std::optional<Collision>(std::move(col))
+                                               : std::nullopt;
         }
         if (shape == FitCollisionShape::kBoundingCylinder) {
-            float max_r2 = 0.0F;
+            double max_r = 0.0;
             forEachScaledVertex(mesh_list.meshes, mesh->scale, [&](const Vector3& p) {
-                const float dx = p.x - center.x;
-                const float dy = p.y - center.y;
-                max_r2 = std::max(max_r2, dx * dx + dy * dy);
+                const double dx = static_cast<double>(p.x) - center.x;
+                const double dy = static_cast<double>(p.y) - center.y;
+                max_r = std::max(max_r, std::hypot(dx, dy));
             });
-            col.geometry =
-                Geometry(Cylinder(std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F), size.z));
-            return col;
+            col.geometry = Geometry(
+                Cylinder(std::max(static_cast<float>(max_r), kMinFittedDim * 0.5F), size.z));
+            return isValidFittedCollision(col) ? std::optional<Collision>(std::move(col))
+                                               : std::nullopt;
         }
         if (shape == FitCollisionShape::kBoundingSphere) {
-            float max_r2 = 0.0F;
+            double max_r = 0.0;
             forEachScaledVertex(mesh_list.meshes, mesh->scale, [&](const Vector3& p) {
-                const float dx = p.x - center.x;
-                const float dy = p.y - center.y;
-                const float dz = p.z - center.z;
-                max_r2 = std::max(max_r2, dx * dx + dy * dy + dz * dz);
+                const double dx = static_cast<double>(p.x) - center.x;
+                const double dy = static_cast<double>(p.y) - center.y;
+                const double dz = static_cast<double>(p.z) - center.z;
+                max_r = std::max(max_r, std::hypot(std::hypot(dx, dy), dz));
             });
-            col.geometry = Geometry(Sphere(std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F)));
-            return col;
+            col.geometry =
+                Geometry(Sphere(std::max(static_cast<float>(max_r), kMinFittedDim * 0.5F)));
+            return isValidFittedCollision(col) ? std::optional<Collision>(std::move(col))
+                                               : std::nullopt;
         }
         return std::nullopt;
     }
@@ -474,10 +529,16 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
     if (!bounds.valid) return std::nullopt;
     col.origin = visual.origin;
     const Vector3 size = {
-        std::max(bounds.max_pt.x - bounds.min_pt.x, kMinFittedDim),
-        std::max(bounds.max_pt.y - bounds.min_pt.y, kMinFittedDim),
-        std::max(bounds.max_pt.z - bounds.min_pt.z, kMinFittedDim),
+        std::max(static_cast<float>(static_cast<double>(bounds.max_pt.x) - bounds.min_pt.x),
+                 kMinFittedDim),
+        std::max(static_cast<float>(static_cast<double>(bounds.max_pt.y) - bounds.min_pt.y),
+                 kMinFittedDim),
+        std::max(static_cast<float>(static_cast<double>(bounds.max_pt.z) - bounds.min_pt.z),
+                 kMinFittedDim),
     };
+    if (!isPositiveFinite(size.x) || !isPositiveFinite(size.y) || !isPositiveFinite(size.z)) {
+        return std::nullopt;
+    }
     if (shape == FitCollisionShape::kBoundingBox) {
         col.geometry = Geometry(Box(size));
     } else if (shape == FitCollisionShape::kBoundingCylinder) {
@@ -486,20 +547,23 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
         } else if (const auto* src_sph = visual.geometry.as<Sphere>()) {
             col.geometry = Geometry(Cylinder(src_sph->radius, src_sph->radius * 2.0F));
         } else {
-            col.geometry = Geometry(Cylinder(std::hypot(size.x * 0.5F, size.y * 0.5F), size.z));
+            const double r =
+                std::hypot(static_cast<double>(size.x) * 0.5, static_cast<double>(size.y) * 0.5);
+            col.geometry = Geometry(Cylinder(static_cast<float>(r), size.z));
         }
     } else if (shape == FitCollisionShape::kBoundingSphere) {
-        float r = 0.0F;
+        double r = 0.0;
         if (const auto* src_sph = visual.geometry.as<Sphere>()) {
             r = src_sph->radius;
         } else if (const auto* src_cyl = visual.geometry.as<Cylinder>()) {
-            r = std::hypot(src_cyl->radius, src_cyl->length * 0.5F);
+            r = std::hypot(static_cast<double>(src_cyl->radius),
+                           static_cast<double>(src_cyl->length) * 0.5);
         } else {
-            r = 0.5F * std::sqrt(size.x * size.x + size.y * size.y + size.z * size.z);
+            r = 0.5 * std::hypot(std::hypot(static_cast<double>(size.x), size.y), size.z);
         }
-        col.geometry = Geometry(Sphere(std::max(r, kMinFittedDim * 0.5F)));
+        col.geometry = Geometry(Sphere(std::max(static_cast<float>(r), kMinFittedDim * 0.5F)));
     }
-    return col;
+    return isValidFittedCollision(col) ? std::optional<Collision>(std::move(col)) : std::nullopt;
 }
 
 namespace {
@@ -514,31 +578,50 @@ struct WorldCollisionShape {
 };
 
 // Transforms the 8 corners of local by world_mat and expands stats's world bounding box.
-void expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotStats& stats) {
-    if (!local.valid) return;
+// Returns false if any transformed corner overflows finite float range.
+bool expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotStats& stats) {
+    if (!local.valid) return false;
     const float xs[2] = {local.min_pt.x, local.max_pt.x};
     const float ys[2] = {local.min_pt.y, local.max_pt.y};
     const float zs[2] = {local.min_pt.z, local.max_pt.z};
+    Vector3 g_min{};
+    Vector3 g_max{};
+    bool first = true;
     for (float x : xs) {
         for (float y : ys) {
             for (float z : zs) {
                 const Vector3 p = Vector3Transform(Vector3{x, y, z}, world_mat);
-                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-                if (!stats.has_bounds) {
-                    stats.bounds_min = p;
-                    stats.bounds_max = p;
-                    stats.has_bounds = true;
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                    return false;
+                }
+                if (first) {
+                    g_min = p;
+                    g_max = p;
+                    first = false;
                 } else {
-                    stats.bounds_min.x = std::min(stats.bounds_min.x, p.x);
-                    stats.bounds_min.y = std::min(stats.bounds_min.y, p.y);
-                    stats.bounds_min.z = std::min(stats.bounds_min.z, p.z);
-                    stats.bounds_max.x = std::max(stats.bounds_max.x, p.x);
-                    stats.bounds_max.y = std::max(stats.bounds_max.y, p.y);
-                    stats.bounds_max.z = std::max(stats.bounds_max.z, p.z);
+                    g_min.x = std::min(g_min.x, p.x);
+                    g_min.y = std::min(g_min.y, p.y);
+                    g_min.z = std::min(g_min.z, p.z);
+                    g_max.x = std::max(g_max.x, p.x);
+                    g_max.y = std::max(g_max.y, p.y);
+                    g_max.z = std::max(g_max.z, p.z);
                 }
             }
         }
     }
+    if (!stats.has_bounds) {
+        stats.bounds_min = g_min;
+        stats.bounds_max = g_max;
+        stats.has_bounds = true;
+    } else {
+        stats.bounds_min.x = std::min(stats.bounds_min.x, g_min.x);
+        stats.bounds_min.y = std::min(stats.bounds_min.y, g_min.y);
+        stats.bounds_min.z = std::min(stats.bounds_min.z, g_min.z);
+        stats.bounds_max.x = std::max(stats.bounds_max.x, g_max.x);
+        stats.bounds_max.y = std::max(stats.bounds_max.y, g_max.y);
+        stats.bounds_max.z = std::max(stats.bounds_max.z, g_max.z);
+    }
+    return true;
 }
 
 // Tests whether sphere sph strictly penetrates oriented box obb beyond contact tolerance eps.
@@ -633,10 +716,15 @@ RobotStats computeRobotStats(const Robot& robot) {
         auto accumulate = [&](const Geometry& geom, const std::optional<Origin>& origin,
                               const Model* loaded) {
             const LocalBounds local = computeGeometryLocalBounds(geom, loaded);
-            if (!local.valid) return;
+            if (!local.valid) {
+                ++stats.skipped_geometries;
+                return;
+            }
             const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
             const Matrix world_mat = MatrixMultiply(local_mat, link->w_T_l);
-            expandWorldBounds(local, world_mat, stats);
+            if (!expandWorldBounds(local, world_mat, stats)) {
+                ++stats.skipped_geometries;
+            }
         };
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
             accumulate(link->link.visual[i].geometry, link->link.visual[i].origin,
@@ -656,7 +744,24 @@ RobotStats computeRobotStats(const Robot& robot) {
     });
 
     if (stats.has_bounds) {
-        stats.bounds_size = Vector3Subtract(stats.bounds_max, stats.bounds_min);
+        const double sx =
+            static_cast<double>(stats.bounds_max.x) - static_cast<double>(stats.bounds_min.x);
+        const double sy =
+            static_cast<double>(stats.bounds_max.y) - static_cast<double>(stats.bounds_min.y);
+        const double sz =
+            static_cast<double>(stats.bounds_max.z) - static_cast<double>(stats.bounds_min.z);
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+            std::abs(sx) > static_cast<double>(FLT_MAX) ||
+            std::abs(sy) > static_cast<double>(FLT_MAX) ||
+            std::abs(sz) > static_cast<double>(FLT_MAX)) {
+            stats.has_bounds = false;
+            stats.bounds_min = Vector3Zero();
+            stats.bounds_max = Vector3Zero();
+            stats.bounds_size = Vector3Zero();
+        } else {
+            stats.bounds_size = {static_cast<float>(sx), static_cast<float>(sy),
+                                 static_cast<float>(sz)};
+        }
     }
     return stats;
 }
@@ -682,9 +787,11 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
 
     robot.forEveryLink([&](const LinkNodePtr& link) {
         if (link->link.collision.empty()) return;
+        ++report.links_with_collision;
         LinkCollisionData entry;
         entry.link = link;
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
+            ++report.collision_geometries;
             const Collision& col = link->link.collision[i];
             const LocalBounds local =
                 computeGeometryLocalBounds(col.geometry, link->collisionModel(i));
@@ -740,9 +847,14 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
 
     for (size_t i = 0; i < collidable.size(); ++i) {
         for (size_t j = i + 1; j < collidable.size(); ++j) {
+            ++report.candidate_pairs;
             const LinkNode* pa = std::min(collidable[i].link.get(), collidable[j].link.get());
             const LinkNode* pb = std::max(collidable[i].link.get(), collidable[j].link.get());
-            if (adjacent.count({pa, pb}) > 0) continue;
+            if (adjacent.count({pa, pb}) > 0) {
+                ++report.excluded_adjacent_pairs;
+                continue;
+            }
+            ++report.tested_pairs;
 
             bool hit = false;
             for (const auto& sa : collidable[i].shapes) {

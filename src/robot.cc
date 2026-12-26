@@ -171,6 +171,8 @@ void LinkNode::appendVisual(Visual visual, OwnedModel model) {
     visual_models.push_back(std::move(model));
 }
 
+void LinkNode::appendVisualData(Visual visual) { link.visual.push_back(std::move(visual)); }
+
 void LinkNode::insertVisual(size_t i, Visual visual, OwnedModel model) {
     if (i > link.visual.size()) return;
     if (visual_models.size() != link.visual.size()) {
@@ -178,6 +180,11 @@ void LinkNode::insertVisual(size_t i, Visual visual, OwnedModel model) {
     }
     link.visual.insert(link.visual.begin() + static_cast<std::ptrdiff_t>(i), std::move(visual));
     visual_models.insert(visual_models.begin() + static_cast<std::ptrdiff_t>(i), std::move(model));
+}
+
+void LinkNode::insertVisualData(size_t i, Visual visual) {
+    if (i > link.visual.size()) return;
+    link.visual.insert(link.visual.begin() + static_cast<std::ptrdiff_t>(i), std::move(visual));
 }
 
 void LinkNode::deleteVisual(int i) {
@@ -199,6 +206,10 @@ void LinkNode::appendCollision(Collision collision, OwnedModel model) {
     collision_models.push_back(std::move(model));
 }
 
+void LinkNode::appendCollisionData(Collision collision) {
+    link.collision.push_back(std::move(collision));
+}
+
 void LinkNode::insertCollision(size_t i, Collision collision, OwnedModel model) {
     if (i > link.collision.size()) return;
     if (collision_models.size() != link.collision.size()) {
@@ -208,6 +219,12 @@ void LinkNode::insertCollision(size_t i, Collision collision, OwnedModel model) 
                           std::move(collision));
     collision_models.insert(collision_models.begin() + static_cast<std::ptrdiff_t>(i),
                             std::move(model));
+}
+
+void LinkNode::insertCollisionData(size_t i, Collision collision) {
+    if (i > link.collision.size()) return;
+    link.collision.insert(link.collision.begin() + static_cast<std::ptrdiff_t>(i),
+                          std::move(collision));
 }
 
 void LinkNode::deleteCollision(int i) {
@@ -317,18 +334,32 @@ void Robot::forwardKinematics() {
     }
 
     // Resolve effective joint positions, evaluating chained <mimic> relations safely.
-    std::function<float(const JointNodePtr&, std::set<const JointNode*>&)> resolve_q =
-        [&](const JointNodePtr& jn, std::set<const JointNode*>& visiting) -> float {
+    // Returns {effective_q, is_cyclic}; cyclic chains do not overwrite jn->q to avoid drift.
+    std::function<std::pair<float, bool>(const JointNodePtr&, std::set<const JointNode*>&)>
+        resolve_q = [&](const JointNodePtr& jn,
+                        std::set<const JointNode*>& visiting) -> std::pair<float, bool> {
         if (!jn->joint.isMimic()) {
-            return jn->q;
+            return {jn->q, false};
         }
         auto it = joints_by_name.find(jn->joint.mimic->joint);
-        if (it == joints_by_name.end() || !visiting.insert(jn.get()).second) {
-            return jn->q;
+        if (it == joints_by_name.end()) {
+            return {jn->q, false};
         }
-        float target_q = resolve_q(it->second, visiting);
+        if (!visiting.insert(jn.get()).second) {
+            return {jn->q, true};
+        }
+        auto [target_q, cyclic] = resolve_q(it->second, visiting);
         visiting.erase(jn.get());
-        return jn->joint.mimic->multiplier * target_q + jn->joint.mimic->offset;
+        if (cyclic) {
+            return {jn->q, true};
+        }
+        const double eff =
+            static_cast<double>(jn->joint.mimic->multiplier) * static_cast<double>(target_q) +
+            static_cast<double>(jn->joint.mimic->offset);
+        if (!std::isfinite(eff) || std::abs(eff) > static_cast<double>(FLT_MAX)) {
+            return {jn->q, true};
+        }
+        return {static_cast<float>(eff), false};
     };
 
     auto update_link_models = [](const LinkNodePtr& node) {
@@ -357,8 +388,8 @@ void Robot::forwardKinematics() {
             Matrix j_t_c = MatrixIdentity();
             if (joint_node->joint.isArticulated()) {
                 std::set<const JointNode*> visiting;
-                float q_eff = resolve_q(joint_node, visiting);
-                if (joint_node->joint.isMimic() &&
+                const auto [q_eff, cyclic] = resolve_q(joint_node, visiting);
+                if (!cyclic && joint_node->joint.isMimic() &&
                     joints_by_name.count(joint_node->joint.mimic->joint) > 0) {
                     joint_node->q = q_eff;
                 }
@@ -400,6 +431,32 @@ namespace {
 thread_local GeometryModelFactory g_geometry_model_factory;
 
 }  // namespace
+
+bool hasGeometryModelFactory() { return static_cast<bool>(g_geometry_model_factory); }
+
+bool hasMimicCycle(const Robot& robot, const std::string& joint_name,
+                   const std::string& candidate_target) {
+    if (joint_name.empty() || candidate_target.empty()) return false;
+    if (joint_name == candidate_target) return true;
+
+    std::map<std::string, std::string> mimic_targets;
+    robot.forEveryJoint([&](const JointNodePtr& jn) {
+        if (jn->joint.isMimic()) {
+            mimic_targets[jn->joint.name] = jn->joint.mimic->joint;
+        }
+    });
+    mimic_targets[joint_name] = candidate_target;
+
+    std::set<std::string> visited{joint_name};
+    std::string cur = candidate_target;
+    while (!cur.empty()) {
+        if (!visited.insert(cur).second) return true;
+        auto it = mimic_targets.find(cur);
+        if (it == mimic_targets.end()) break;
+        cur = it->second;
+    }
+    return false;
+}
 
 ScopedGeometryModelFactory::ScopedGeometryModelFactory(GeometryModelFactory factory)
     : previous_(std::move(g_geometry_model_factory)) {
@@ -500,11 +557,13 @@ void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* 
 }
 
 void Robot::buildGeometry() {
+    gpu_enabled_ = true;
     loadTextures();
     buildSubtreeGeometry(root_);
 }
 
 void Robot::loadTextures() {
+    if (!gpu_enabled_) return;
     for (const auto& [name, mat] : materials_) {
         loadTextureForMaterial(name, mat);
     }
@@ -555,6 +614,7 @@ void Robot::renameTexture(const std::string& old_name, const std::string& new_na
 }
 
 void Robot::loadTextureForMaterial(const std::string& name, const Material& mat) {
+    if (!gpu_enabled_) return;
     unloadTexture(name);
     if (!mat.texture_file || mat.texture_file->empty()) return;
 
@@ -594,6 +654,18 @@ void restoreDiffuseMaps(Model& model, const std::vector<MaterialMap>& saved) {
 
 }  // namespace
 
+void Robot::refreshMaterialUsers(const std::string& material_name) {
+    if (material_name.empty()) return;
+    forEveryLink([&](const LinkNodePtr& link) {
+        for (const auto& vis : link->link.visual) {
+            if (vis.material_name && *vis.material_name == material_name) {
+                updateMaterial(link);
+                break;
+            }
+        }
+    });
+}
+
 void Robot::updateSubtreeMaterials(const LinkNodePtr& subtree_root) {
     if (!subtree_root) return;
     updateMaterial(subtree_root);
@@ -605,6 +677,7 @@ void Robot::updateSubtreeMaterials(const LinkNodePtr& subtree_root) {
 }
 
 void Robot::updateMaterial(const LinkNodePtr& link) {
+    if (!link || link->visual_models.empty()) return;
     const Vector4 default_grey{0.5F, 0.5F, 0.5F, 1.0F};
     const Texture2D default_texture = {rlGetTextureIdDefault(), 1, 1, 1,
                                        PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -719,6 +792,9 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
 
 void Robot::setShader(const Shader& sh) {
     visual_shader_ = sh;
+    if (sh.id != 0) {
+        gpu_enabled_ = true;
+    }
 
     auto func = [&](const LinkNodePtr& link) {
         for (OwnedModel& vm : link->visual_models) {
@@ -732,6 +808,8 @@ void Robot::setShader(const Shader& sh) {
 
     forEveryLink(func);
 }
+
+bool Robot::shouldSyncGpu() const { return gpu_enabled_ || hasGeometryModelFactory(); }
 
 void Robot::printTree() const {
     auto func = [](const LinkNodePtr& link) { LOG_F(INFO, "%s", link->link.name.c_str()); };

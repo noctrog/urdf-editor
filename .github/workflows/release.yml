@@ -65,13 +65,20 @@ jobs:
       - name: Smoke test release binary (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: ./build/urdf-editor --validate --stats --self-collision --json resources/r2d2.urdf
+        run: |
+          ./build/urdf-editor validate resources/r2d2.urdf
+          ./build/urdf-editor stats resources/r2d2.urdf
+          ./build/urdf-editor self-collision resources/r2d2.urdf
 
       - name: Smoke test release binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & ".\build\Release\urdf-editor.exe" --validate --stats --self-collision --json resources/r2d2.urdf
+          & ".\build\Release\urdf-editor.exe" validate resources/r2d2.urdf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\build\Release\urdf-editor.exe" stats resources/r2d2.urdf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\build\Release\urdf-editor.exe" self-collision resources/r2d2.urdf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package binary (Unix)
@@ -81,7 +88,7 @@ jobs:
           package_dir="dist/${{ matrix.asset_name }}"
           mkdir -p "$package_dir"
           cp build/urdf-editor "$package_dir/"
-          cp LICENSE README.md "$package_dir/"
+          cp LICENSE README.md resources/SKILL.md "$package_dir/"
           tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
 
       - name: Package binary (Windows)
@@ -91,7 +98,7 @@ jobs:
           $packageDir = "dist/${{ matrix.asset_name }}"
           New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
           Copy-Item "build/Release/urdf-editor.exe" "$packageDir/"
-          Copy-Item "LICENSE", "README.md" "$packageDir/"
+          Copy-Item "LICENSE", "README.md", "resources/SKILL.md" "$packageDir/"
           Compress-Archive -Path $packageDir -DestinationPath "dist/${{ matrix.asset_name }}.zip"
 
       - name: Upload binary package

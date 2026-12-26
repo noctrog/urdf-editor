@@ -1,0 +1,7 @@
+#pragma once
+
+namespace embedded_skill {
+
+inline constexpr const char kSkillMarkdown[] = R"URDF_SKILL(@AGENT_SKILL_MARKDOWN@)URDF_SKILL";
+
+}  // namespace embedded_skill

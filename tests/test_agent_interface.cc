@@ -1,0 +1,1410 @@
+#include <agent_ipc.h>
+#include <agent_protocol.h>
+#include <cli.h>
+#include <command.h>
+#include <doctest/doctest.h>
+#include <robot.h>
+#include <robot_ops_api.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <string>
+#include <thread>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+#include <vector>
+
+namespace {
+
+using json = nlohmann::json;
+
+struct TempDir {
+    std::filesystem::path path;
+    bool owned = false;
+    explicit TempDir(const std::string& prefix) {
+        static std::atomic<uint64_t> counter{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               (prefix + "_" + std::to_string(stamp) + "_" + std::to_string(++counter));
+        std::error_code ec;
+        owned = std::filesystem::create_directories(path, ec) && !ec;
+        REQUIRE(owned);
+    }
+    ~TempDir() {
+        if (!owned) return;
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+// Writes a minimal closed unit-cube ASCII STL file for headless CPU mesh tests.
+void writeUnitCubeStl(const std::filesystem::path& file_path) {
+    // 12 outward triangles of [-0.5, 0.5]^3
+    const char* stl = R"(solid cube
+facet normal 0 0 1
+ outer loop
+  vertex -0.5 -0.5 0.5
+  vertex 0.5 -0.5 0.5
+  vertex 0.5 0.5 0.5
+ endloop
+endfacet
+facet normal 0 0 1
+ outer loop
+  vertex -0.5 -0.5 0.5
+  vertex 0.5 0.5 0.5
+  vertex -0.5 0.5 0.5
+ endloop
+endfacet
+facet normal 0 0 -1
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex 0.5 0.5 -0.5
+  vertex 0.5 -0.5 -0.5
+ endloop
+endfacet
+facet normal 0 0 -1
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex -0.5 0.5 -0.5
+  vertex 0.5 0.5 -0.5
+ endloop
+endfacet
+facet normal 1 0 0
+ outer loop
+  vertex 0.5 -0.5 -0.5
+  vertex 0.5 0.5 -0.5
+  vertex 0.5 0.5 0.5
+ endloop
+endfacet
+facet normal 1 0 0
+ outer loop
+  vertex 0.5 -0.5 -0.5
+  vertex 0.5 0.5 0.5
+  vertex 0.5 -0.5 0.5
+ endloop
+endfacet
+facet normal -1 0 0
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex -0.5 0.5 0.5
+  vertex -0.5 0.5 -0.5
+ endloop
+endfacet
+facet normal -1 0 0
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex -0.5 -0.5 0.5
+  vertex -0.5 0.5 0.5
+ endloop
+endfacet
+facet normal 0 1 0
+ outer loop
+  vertex -0.5 0.5 -0.5
+  vertex -0.5 0.5 0.5
+  vertex 0.5 0.5 0.5
+ endloop
+endfacet
+facet normal 0 1 0
+ outer loop
+  vertex -0.5 0.5 -0.5
+  vertex 0.5 0.5 0.5
+  vertex 0.5 0.5 -0.5
+ endloop
+endfacet
+facet normal 0 -1 0
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex 0.5 -0.5 0.5
+  vertex -0.5 -0.5 0.5
+ endloop
+endfacet
+facet normal 0 -1 0
+ outer loop
+  vertex -0.5 -0.5 -0.5
+  vertex 0.5 -0.5 -0.5
+  vertex 0.5 -0.5 0.5
+ endloop
+endfacet
+endsolid cube
+)";
+    std::ofstream out(file_path);
+    out << stl;
+}
+
+template <typename T>
+const T& requireOpt(const std::optional<T>& opt) {
+    REQUIRE(opt.has_value());
+    if (!opt.has_value()) throw std::runtime_error("unexpected empty optional");
+    return *opt;
+}
+
+urdf::RobotPtr buildRobotChecked(const std::string& xml) {
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    auto robot = requireOpt(res.value);
+    robot->forwardKinematics();
+    return robot;
+}
+
+urdf::LinkNodePtr mustLink(const urdf::Robot& robot, const std::string& name) {
+    auto res = ops::findLinkStrict(robot, name);
+    REQUIRE(res.ok);
+    return requireOpt(res.value);
+}
+
+urdf::JointNodePtr mustJoint(const urdf::Robot& robot, const std::string& name) {
+    auto res = ops::findJointStrict(robot, name);
+    REQUIRE(res.ok);
+    return requireOpt(res.value);
+}
+
+urdf::RobotPtr makeSimpleArmRobot() {
+    return buildRobotChecked(R"(
+        <robot name="arm_bot">
+            <link name="base">
+                <visual><geometry><box size="0.5 0.5 0.2"/></geometry></visual>
+            </link>
+            <link name="upper">
+                <visual><geometry><box size="0.1 0.1 0.5"/></geometry></visual>
+            </link>
+            <link name="forearm">
+                <visual><geometry><box size="0.1 0.1 0.4"/></geometry></visual>
+            </link>
+            <joint name="shoulder" type="revolute">
+                <parent link="base"/><child link="upper"/>
+                <origin xyz="0 0 0.2" rpy="0 0 0"/>
+                <axis xyz="0 1 0"/>
+                <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+            </joint>
+            <joint name="elbow" type="revolute">
+                <parent link="upper"/><child link="forearm"/>
+                <origin xyz="0 0 0.5" rpy="0 0 0"/>
+                <axis xyz="0 1 0"/>
+                <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+            </joint>
+            <transmission name="tx_shoulder"><joint name="shoulder"/></transmission>
+        </robot>
+    )");
+}
+
+struct ThreadJoiner {
+    std::atomic<bool>& flag;
+    std::thread& t;
+    ~ThreadJoiner() {
+        flag.store(true);
+        if (t.joinable()) t.join();
+    }
+};
+
+std::string expectRequestError(const std::string& req, ops::EditContext& ctx,
+                               const agent::ExecutionHooks& hooks = {}) {
+    auto dr = agent::executeRequest(req, ctx, hooks);
+    CHECK_FALSE(dr.ok);
+    return json::parse(dr.json)["error"]["code"].get<std::string>();
+}
+
+ops::AddJointSpec makeRevoluteSpec(const std::string& parent, const std::string& joint,
+                                   const std::string& child,
+                                   std::optional<urdf::Mimic> mimic = std::nullopt) {
+    ops::AddJointSpec spec;
+    spec.parent_link = parent;
+    spec.joint_name = joint;
+    spec.child_link = child;
+    spec.type = urdf::Joint::kRevolute;
+    spec.limit = urdf::Limit{-3.0F, 3.0F, 10.0F, 5.0F};
+    spec.mimic = std::move(mimic);
+    return spec;
+}
+
+}  // namespace
+
+TEST_CASE("CommandBuffer::executeNow preserves redo stack, save point, and revision on rejection") {
+    auto robot = makeSimpleArmRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    REQUIRE(ops::renameRobot(ctx, "arm_v1").ok);
+    history.setSavePoint();
+    REQUIRE(ops::renameRobot(ctx, "arm_v2").ok);
+    REQUIRE(history.isDirty());
+    history.undo();
+    REQUIRE_FALSE(history.isDirty());
+    REQUIRE(history.canRedo());
+    const uint64_t rev_before = history.revision();
+
+    auto bad_reparent = ops::reparentJoint(ctx, "shoulder", "forearm");
+    CHECK_FALSE(bad_reparent.ok);
+    CHECK(bad_reparent.error.code == "cycle");
+
+    CHECK_FALSE(history.isDirty());
+    CHECK(history.canRedo());
+    CHECK(history.redoCount() == 1);
+    CHECK(history.revision() == rev_before);
+
+    urdf::Material m;
+    m.name = "red";
+    m.rgba = Vector4{1.0F, 0.0F, 0.0F, 1.0F};
+    robot->getMutableMaterials()["red"] = m;
+    auto dup = ops::addMaterial(ctx, m);
+    CHECK_FALSE(dup.ok);
+    CHECK(dup.error.code == "duplicate_name");
+    CHECK(history.canRedo());
+    CHECK(history.revision() == rev_before);
+}
+
+TEST_CASE("Headless mesh append leaves GPU model slots empty so CPU analysis still loads meshes") {
+    TempDir dir("urdf_editor_headless_mesh");
+    const auto stl_path = dir.path / "cube.stl";
+    writeUnitCubeStl(stl_path);
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->setUrdfDir(dir.path.string());
+    robot->forwardKinematics();
+    CHECK_FALSE(robot->shouldSyncGpu());
+
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    ops::AddJointSpec spec;
+    spec.parent_link = "base";
+    spec.joint_name = "cube_joint";
+    spec.child_link = "cube_link";
+    spec.type = urdf::Joint::kFixed;
+    urdf::Visual vis;
+    vis.geometry = urdf::Geometry(urdf::Mesh("cube.stl"));
+    spec.child_visuals.push_back(vis);
+
+    auto add_res = ops::addJoint(ctx, spec);
+    REQUIRE(add_res.ok);
+
+    auto link_node = mustLink(*robot, "cube_link");
+    // Headless edits must leave visual_models empty so CPU analysis reads meshes from disk.
+    CHECK(link_node->visual_models.empty());
+    CHECK(link_node->visualModel(0) == nullptr);
+
+    auto inertia_res = ops::computeLinkInertia(ctx, "cube_link", true, 0, 6.0F, true);
+    REQUIRE(inertia_res.ok);
+    const auto& ci = requireOpt(inertia_res.value);
+    CHECK(ci.inertial.volume == doctest::Approx(1.0F).epsilon(1e-3));
+    CHECK(ci.inertial.inertia.ixx == doctest::Approx(1.0F).epsilon(1e-3));
+
+    auto fit_res =
+        ops::fitLinkCollision(ctx, "cube_link", 0, urdf::FitCollisionShape::kBoundingBox, true);
+    REQUIRE(fit_res.ok);
+    CHECK(link_node->collision_models.empty());
+    REQUIRE(link_node->link.collision.size() == 1);
+    const auto* box = link_node->link.collision[0].geometry.as<urdf::Box>();
+    REQUIRE(box != nullptr);
+    CHECK(box->size.x == doctest::Approx(1.0F).epsilon(1e-3));
+}
+
+TEST_CASE("Same-name link/joint disambiguation, mimic cycle rejection, and FK cycle stability") {
+    auto robot = buildRobotChecked(R"(
+        <robot name="ns_bot">
+            <link name="shared"/>
+            <link name="child_a"/>
+            <link name="child_b"/>
+            <joint name="shared" type="revolute">
+                <parent link="shared"/><child link="child_a"/>
+                <limit lower="-1" upper="1" effort="10" velocity="1"/>
+            </joint>
+            <joint name="j2" type="revolute">
+                <parent link="child_a"/><child link="child_b"/>
+                <limit lower="-1" upper="1" effort="10" velocity="1"/>
+            </joint>
+        </robot>
+    )");
+
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    CHECK(ops::findLinkStrict(*robot, "shared").ok);
+    CHECK(ops::findJointStrict(*robot, "shared").ok);
+
+    ops::JointPatch self_mimic;
+    self_mimic.mimic = ops::OptionalPatch<urdf::Mimic>::Set({"shared", 1.0F, 0.0F});
+    auto r1 = ops::updateJoint(ctx, "shared", self_mimic);
+    CHECK_FALSE(r1.ok);
+    CHECK(r1.error.code == "cycle");
+
+    ops::JointPatch valid_mimic;
+    valid_mimic.mimic = ops::OptionalPatch<urdf::Mimic>::Set({"shared", 2.0F, 0.1F});
+    REQUIRE(ops::updateJoint(ctx, "j2", valid_mimic).ok);
+
+    ops::JointPatch cycle_mimic;
+    cycle_mimic.mimic = ops::OptionalPatch<urdf::Mimic>::Set({"j2", 1.0F, 0.5F});
+    auto r2 = ops::updateJoint(ctx, "shared", cycle_mimic);
+    CHECK_FALSE(r2.ok);
+    CHECK(r2.error.code == "cycle");
+
+    // Manually form a mimic cycle to confirm validate() catches it and FK does not drift.
+    auto j_shared = mustJoint(*robot, "shared");
+    j_shared->joint.mimic = urdf::Mimic{"j2", 1.0F, 0.5F};
+    const auto msgs = robot->validate();
+    bool found_cycle_err = false;
+    for (const auto& m : msgs) {
+        if (m.level == urdf::ValidationMessage::kError &&
+            m.message.find("cycle") != std::string::npos) {
+            found_cycle_err = true;
+        }
+    }
+    CHECK(found_cycle_err);
+
+    j_shared->q = 0.25F;
+    robot->forwardKinematics();
+    const float q_after_1 = j_shared->q;
+    robot->forwardKinematics();
+    const float q_after_2 = j_shared->q;
+    CHECK(q_after_1 == doctest::Approx(q_after_2));
+}
+
+TEST_CASE("updateJoint resets q on revolute->prismatic conversion and reparent preserves world") {
+    auto robot = makeSimpleArmRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    auto j_shoulder = mustJoint(*robot, "shoulder");
+    j_shoulder->q = 1.2F;
+    robot->forwardKinematics();
+
+    // Converting revolute -> prismatic must reset q instead of keeping 1.2 radians as 1.2 meters.
+    ops::JointPatch to_prismatic;
+    to_prismatic.type = urdf::Joint::kPrismatic;
+    to_prismatic.limit =
+        ops::OptionalPatch<urdf::Limit>::Set(urdf::Limit(-0.5F, 0.5F, 10.0F, 1.0F));
+    REQUIRE(ops::updateJoint(ctx, "shoulder", to_prismatic).ok);
+    CHECK(j_shoulder->q == doctest::Approx(0.0F));
+
+    history.undo();
+    CHECK(j_shoulder->joint.type == urdf::Joint::kRevolute);
+    CHECK(j_shoulder->q == doctest::Approx(1.2F));
+
+    const auto tf_before_res = ops::getLinkTransform(*robot, "forearm");
+    REQUIRE(tf_before_res.ok);
+    const auto& tf_before = requireOpt(tf_before_res.value);
+    REQUIRE(ops::reparentJoint(ctx, "elbow", "base", /*preserve_world_transform=*/true).ok);
+    const auto tf_after_res = ops::getLinkTransform(*robot, "forearm");
+    REQUIRE(tf_after_res.ok);
+    const auto& tf_after = requireOpt(tf_after_res.value);
+    CHECK(tf_after.xyz.x == doctest::Approx(tf_before.xyz.x).epsilon(1e-4));
+    CHECK(tf_after.xyz.y == doctest::Approx(tf_before.xyz.y).epsilon(1e-4));
+    CHECK(tf_after.xyz.z == doctest::Approx(tf_before.xyz.z).epsilon(1e-4));
+}
+
+TEST_CASE(
+    "Agent JSON protocol enforces strict parsing, concurrency guards, busy state, and batch") {
+    auto robot = makeSimpleArmRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    std::string doc_id = "doc-abc";
+    bool busy = false;
+    agent::ExecutionHooks hooks;
+    hooks.get_document_id = [&]() { return doc_id; };
+    hooks.get_document_revision = [&]() { return history.revision(); };
+    hooks.check_busy = [&]() -> std::optional<std::string> {
+        return busy ? std::optional<std::string>("drag active") : std::nullopt;
+    };
+
+    CHECK(expectRequestError(R"({"cmd":"tree","cmd":"stats"})", ctx, hooks) == "invalid_json");
+    {
+        std::string with_nul = R"({"cmd":"tree"})";
+        with_nul.push_back('\0');
+        CHECK(expectRequestError(with_nul, ctx, hooks) == "invalid_json");
+    }
+    CHECK(expectRequestError(R"({"protocol":99,"cmd":"tree"})", ctx, hooks) ==
+          "unsupported_protocol");
+    CHECK(expectRequestError(R"({"cmd":"get-link","args":{"link":"base","typo":1}})", ctx, hooks) ==
+          "invalid_argument");
+
+    // Busy guard blocks mutations while allowing read-only queries.
+    busy = true;
+    CHECK(agent::executeRequest(R"({"cmd":"tree"})", ctx, hooks).ok);
+    CHECK(expectRequestError(R"({"cmd":"rename-robot","args":{"name":"new_arm"}})", ctx, hooks) ==
+          "busy");
+    busy = false;
+
+    CHECK(expectRequestError(
+              R"({"cmd":"rename-robot","expected_document_id":"other-doc","args":{"name":"x"}})",
+              ctx, hooks) == "conflict");
+    CHECK(
+        expectRequestError(
+            R"({"cmd":"rename-robot","expected_document_id":"doc-abc","expected_revision":99,"args":{"name":"x"}})",
+            ctx, hooks) == "conflict");
+
+    {
+        auto dr = agent::executeRequest(
+            R"({"cmd":"rename-joint","expected_document_id":"doc-abc","expected_revision":0,"args":{"old_name":"shoulder","new_name":"hip"}})",
+            ctx, hooks);
+        REQUIRE(dr.ok);
+        json resp = json::parse(dr.json);
+        CHECK(resp["changed"] == true);
+        CHECK(resp["document_revision"] == 1);
+        REQUIRE(resp.contains("warnings"));
+        CHECK_FALSE(resp["warnings"].empty());
+    }
+    {
+        auto dr = agent::executeRequest(R"({"cmd":"self-collision"})", ctx, hooks);
+        REQUIRE(dr.ok);
+        json resp = json::parse(dr.json);
+        CHECK(resp["result"]["coverage"]["links_with_collision"] == 0);
+        CHECK(resp["result"]["coverage"]["tested_pairs"] == 0);
+    }
+    {
+        auto dr = agent::executeRequest(
+            R"({"cmd":"batch","args":{"commands":[
+                {"cmd":"rename-robot","args":{"name":"batch_bot"}},
+                {"cmd":"delete-link","args":{"link":"does_not_exist"}},
+                {"cmd":"rename-robot","args":{"name":"never_reached"}}
+            ]}})",
+            ctx, hooks);
+        CHECK_FALSE(dr.ok);
+        json resp = json::parse(dr.json);
+        CHECK(resp["result"]["failed_index"] == 1);
+        CHECK(resp["result"]["completed"] == 1);
+        CHECK(robot->getName() == "batch_bot");
+    }
+}
+
+TEST_CASE("Headless CLI routing, --new + batch persistence, safety guards, and skill install") {
+    {
+        char prog[] = "urdf-editor";
+        char bridge[] = "--agent-bridge";
+        char urdf[] = "robot.urdf";
+        char cap[] = "capabilities";
+        char live[] = "live";
+        char list[] = "list";
+        char* gui_bridge[] = {prog, bridge, urdf};
+        CHECK_FALSE(cli::shouldRunHeadless(3, gui_bridge));
+        char* sub_cap[] = {prog, cap};
+        CHECK(cli::shouldRunHeadless(2, sub_cap));
+        char* sub_live[] = {prog, live, list};
+        CHECK(cli::shouldRunHeadless(3, sub_live));
+    }
+
+    TempDir dir("urdf_editor_agent_cli");
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"capabilities"}, out, err) == 0);
+        json cap = json::parse(out.str());
+        CHECK(cap["protocol"] == agent::kProtocolVersion);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out, err) == 0);
+        CHECK(std::filesystem::is_regular_file(dir.path / "urdf-editor" / "SKILL.md"));
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", "--new", "bot", "--name", "bot2"}, out, err) == 2);
+        CHECK(err.str().find("--in-place") != std::string::npos);
+    }
+
+    const std::filesystem::path out_urdf = dir.path / "built.urdf";
+    const std::string batch_json = R"([
+        {
+            "cmd": "add-joint",
+            "args": {
+                "parent": "base_link",
+                "name": "arm_joint",
+                "child_link": "arm_link",
+                "type": "revolute",
+                "origin": {"xyz": [0.0, 0.0, 0.5], "rpy": [0.0, 0.0, 0.0]},
+                "axis": [0.0, 1.0, 0.0],
+                "limit": {"lower": -1.5, "upper": 1.5, "effort": 10.0, "velocity": 2.0},
+                "child_visuals": [{"geometry": {"type": "box", "size": [0.1, 0.1, 0.5]}}]
+            }
+        },
+        {
+            "cmd": "compute-inertia",
+            "args": {"link": "arm_link", "from": "visual", "index": 0, "mass": 2.0, "apply": true}
+        },
+        {
+            "cmd": "fit-collision",
+            "args": {"link": "arm_link", "visual_index": 0, "shape": "box", "apply": true}
+        },
+        {
+            "cmd": "mirror-subtree",
+            "args": {"link": "arm_link", "axis": "y", "find": "arm", "replace": "arm_r"}
+        }
+    ])";
+    {
+        std::istringstream in(batch_json);
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", "--new", "demo_bot", "--stdin", "-o", out_urdf.string()},
+                               out, err, &in) == 0);
+        json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["completed"] == 4);
+        CHECK(std::filesystem::is_regular_file(out_urdf));
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"rename-robot", out_urdf.string(), "--name", "bot2", "-o", out_urdf.string()},
+                  out, err) == 2);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"validate", out_urdf.string(), "--strict"}, out, err) == 0);
+        json resp = json::parse(out.str());
+        CHECK(resp["result"]["valid"] == true);
+    }
+}
+
+TEST_CASE("Live IPC BridgeServer round-trip, discovery, conflict, and clean shutdown") {
+    TempDir runtime_dir("urdf_ipc_rt");
+
+    auto robot = makeSimpleArmRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+    std::string doc_id = "live-doc-1";
+
+    agent::ExecutionHooks hooks;
+    hooks.get_document_id = [&]() { return doc_id; };
+    hooks.get_document_revision = [&]() { return history.revision(); };
+    hooks.get_active_robot = [&]() { return robot; };
+    hooks.on_status = [&]() {
+        agent::HookResult hr;
+        hr.ok = true;
+        hr.result_json = json{{"robot_name", robot->getName()},
+                              {"file", "/tmp/arm.urdf"},
+                              {"document_id", doc_id},
+                              {"document_revision", history.revision()}}
+                             .dump();
+        return hr;
+    };
+
+    ipc::BridgeServer server;
+    std::string start_err;
+    REQUIRE(server.start(start_err, runtime_dir.path));
+    server.updateMetadata("/tmp/arm.urdf", "", robot->getName());
+
+    std::atomic<bool> stop_polling{false};
+    std::thread server_thread([&]() {
+        while (!stop_polling.load()) {
+            server.poll([&](const std::string& req) {
+                return agent::executeRequest(req, ctx, hooks, false).json;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    ThreadJoiner joiner{stop_polling, server_thread};
+
+    const auto instances = ipc::listInstances(runtime_dir.path);
+    REQUIRE(instances.size() == 1);
+    CHECK(instances[0].pid == server.pid());
+    CHECK(instances[0].reachable);
+    CHECK(instances[0].robot_name == "arm_bot");
+
+    const auto missing =
+        ipc::resolveTargetInstance(server.pid() + 999999, std::nullopt, runtime_dir.path);
+    CHECK_FALSE(missing.ok);
+    CHECK(missing.error_code == "instance_not_found");
+
+    const auto empty_match =
+        ipc::resolveTargetInstance(std::nullopt, std::optional<std::string>(""), runtime_dir.path);
+    CHECK_FALSE(empty_match.ok);
+    CHECK(empty_match.error_code == "invalid_argument");
+
+    const auto unmatched_file = ipc::resolveTargetInstance(
+        std::nullopt, std::optional<std::string>("/tmp/other_robot.urdf"), runtime_dir.path);
+    CHECK_FALSE(unmatched_file.ok);
+    CHECK(unmatched_file.error_code == "instance_not_found");
+
+    const auto matched_file = ipc::resolveTargetInstance(
+        std::nullopt, std::optional<std::string>("/tmp/arm.urdf"), runtime_dir.path);
+    CHECK(matched_file.ok);
+    CHECK(matched_file.target.pid == server.pid());
+    CHECK(matched_file.target.document_id == doc_id);
+
+    const auto pid_mismatch = ipc::resolveTargetInstance(
+        server.pid(), std::optional<std::string>("/tmp/other_robot.urdf"), runtime_dir.path);
+    CHECK_FALSE(pid_mismatch.ok);
+    CHECK(pid_mismatch.error_code == "conflict");
+
+    const auto pid_match = ipc::resolveTargetInstance(
+        server.pid(), std::optional<std::string>("/tmp/arm.urdf"), runtime_dir.path);
+    CHECK(pid_match.ok);
+    CHECK(pid_match.target.pid == server.pid());
+
+    {
+        const auto r = ipc::sendRequest(
+            server.endpoint(),
+            R"({"protocol":1,"cmd":"rename-robot","expected_document_id":"live-doc-1","expected_revision":0,"args":{"name":"live_renamed"}})",
+            3000);
+        INFO("IPC error: " << r.error_code << " - " << r.error_message);
+        REQUIRE(r.ok);
+        json resp = json::parse(r.response_json);
+        CHECK(resp["ok"] == true);
+        CHECK(resp["document_revision"] == 1);
+    }
+    {
+        const auto r = ipc::sendRequest(
+            server.endpoint(),
+            R"({"protocol":1,"cmd":"rename-robot","expected_document_id":"live-doc-1","expected_revision":0,"args":{"name":"stale"}})",
+            3000);
+        INFO("IPC error: " << r.error_code << " - " << r.error_message);
+        REQUIRE(r.ok);
+        json resp = json::parse(r.response_json);
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "conflict");
+    }
+
+    stop_polling.store(true);
+    server_thread.join();
+
+    const std::string ep = server.endpoint();
+    server.stop();
+    CHECK_FALSE(server.isRunning());
+    CHECK(ipc::listInstances(runtime_dir.path).empty());
+#ifndef _WIN32
+    CHECK_FALSE(std::filesystem::exists(ep));
+#endif
+}
+
+TEST_CASE("Live batch doc-switch, strict JSON boundaries, and registry safety") {
+    {
+        auto old_robot = makeSimpleArmRobot();
+        old_robot->setName("old_bot");
+        auto active_robot = old_robot;
+        CommandBuffer history;
+        std::string doc_id = "doc-old";
+        ops::EditContext ctx{active_robot, &history, Shader{}};
+
+        agent::ExecutionHooks hooks;
+        hooks.get_document_id = [&]() { return doc_id; };
+        hooks.get_document_revision = [&]() { return history.revision(); };
+        hooks.get_active_robot = [&]() { return active_robot; };
+        hooks.on_new = [&](const agent::NewDocArgs& args) {
+            auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+            active_robot = std::make_shared<urdf::Robot>(root);
+            active_robot->setName(args.name);
+            active_robot->forwardKinematics();
+            history.reset();
+            doc_id = "doc-new";
+            agent::HookResult hr;
+            hr.ok = true;
+            hr.changed = true;
+            hr.result_json = json{{"robot_name", args.name}, {"document_id", doc_id}}.dump();
+            return hr;
+        };
+
+        auto dr = agent::executeRequest(
+            R"({"cmd":"batch","args":{"commands":[
+                {"cmd":"new","args":{"name":"fresh_bot","discard_unsaved":true}},
+                {"cmd":"add-joint","args":{"parent":"root","name":"j1","child_link":"c1","type":"fixed"}}
+            ]}})",
+            ctx, hooks);
+        REQUIRE(dr.ok);
+        json resp = json::parse(dr.json);
+        CHECK(resp["document_id"] == "doc-new");
+        CHECK(resp["pose_revision"] == active_robot->poseRevision());
+        CHECK(ops::findJointStrict(*active_robot, "j1").ok);
+        CHECK_FALSE(ops::findJointStrict(*old_robot, "j1").ok);
+    }
+
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        CHECK(expectRequestError(R"({"cmd":"tree","args":{"x":1e999}})", ctx) == "invalid_json");
+        CHECK(expectRequestError(R"({"cmd":true})", ctx) == "invalid_argument");
+        CHECK(expectRequestError(
+                  R"({"cmd":"compute-inertia","args":{"link":"base","mass":1.0,"apply":"yes"}})",
+                  ctx) == "invalid_argument");
+        // Protocol version 4294967297 must not narrow to 1.
+        CHECK(expectRequestError(R"({"protocol":4294967297,"cmd":"tree"})", ctx) ==
+              "unsupported_protocol");
+        CHECK(expectRequestError(R"({"cmd":"rename-robot","args":{"name":"bad\u0000name"}})",
+                                 ctx) == "invalid_json");
+        CHECK(
+            expectRequestError(
+                R"({"cmd":"update-link","args":{"link":"base","patch":{"visuals":[{"op":"append","index":"x\u0000y"}]}}})",
+                ctx) == "invalid_json");
+        CHECK(
+            expectRequestError(
+                R"({"cmd":"update-link","args":{"link":"base","patch":{"visuals":[{"op":"append","index":0}]}}})",
+                ctx) == "invalid_argument");
+        CHECK(
+            expectRequestError(
+                R"({"cmd":"update-link","args":{"link":"base","patch":{"visuals":[{"op":"remove","index":0,"name":"x"}]}}})",
+                ctx) == "invalid_argument");
+        CHECK(expectRequestError(R"({"cmd":"tree","expected_document_id":""})", ctx) ==
+              "invalid_argument");
+
+        auto r_batch = agent::executeRequest(
+            R"({"cmd":"batch","args":{"commands":[
+                {"cmd":"rename-robot","args":{"name":"step0_bot"}},
+                {"cmd":"tree","expected_revision":42}
+            ]}})",
+            ctx);
+        CHECK_FALSE(r_batch.ok);
+        json rb = json::parse(r_batch.json);
+        CHECK(rb["changed"] == true);
+        CHECK(rb["result"]["completed"] == 1);
+        CHECK(rb["result"]["failed_index"] == 1);
+        CHECK(rb["result"]["steps"].size() == 2);
+    }
+
+    // POSIX registry cleanup refuses to delete unrelated files pointed to by forged entries.
+#ifndef _WIN32
+    {
+        TempDir runtime_dir("urdf_ipc_forged");
+        // Ensure private 0700 mode so listInstances() actually reaches registry entry cleanup.
+        REQUIRE(chmod(runtime_dir.path.c_str(), 0700) == 0);
+        TempDir victim_dir("urdf_ipc_victim");
+        const std::filesystem::path victim_file = victim_dir.path / "important.txt";
+        {
+            std::ofstream f(victim_file);
+            f << "do not delete\n";
+        }
+        // Create a forged dead-PID registry JSON pointing endpoint at victim_file.
+        const std::filesystem::path forged = runtime_dir.path / "99999999.json";
+        {
+            std::ofstream f(forged);
+            f << json{{"protocol", 1},
+                      {"instance_id", "deadbeef00000000"},
+                      {"pid", 99999999},
+                      {"endpoint", victim_file.string()}}
+                     .dump();
+        }
+        (void)ipc::listInstances(runtime_dir.path);
+        CHECK(std::filesystem::is_regular_file(victim_file));
+    }
+#endif
+}
+
+TEST_CASE("Command invariants: mimic undo, limits, renames, no-ops, and redo") {
+    auto robot = makeSimpleArmRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    // Mimic undo preserves original independent joint position q.
+    {
+        auto sh = mustJoint(*robot, "shoulder");
+        auto el = mustJoint(*robot, "elbow");
+        sh->q = 2.0F;
+        el->q = 0.5F;
+        robot->forwardKinematics();
+
+        ops::JointPatch mim_patch;
+        mim_patch.mimic = ops::OptionalPatch<urdf::Mimic>::Set(urdf::Mimic{"shoulder", 1.0F, 0.0F});
+        REQUIRE(ops::updateJoint(ctx, "elbow", mim_patch).ok);
+        CHECK(el->q == doctest::Approx(2.0F));
+
+        history.undo();
+        CHECK_FALSE(el->joint.mimic.has_value());
+        CHECK(el->q == doctest::Approx(0.5F));
+    }
+
+    // Joint limit update clamps q even when patch.type is unchanged.
+    {
+        auto sh = mustJoint(*robot, "shoulder");
+        sh->q = 2.0F;
+        robot->forwardKinematics();
+
+        ops::JointPatch lim_patch;
+        lim_patch.type = urdf::Joint::kRevolute;
+        lim_patch.limit =
+            ops::OptionalPatch<urdf::Limit>::Set(urdf::Limit(-1.0F, 1.0F, 10.0F, 2.0F));
+        REQUIRE(ops::updateJoint(ctx, "shoulder", lim_patch).ok);
+        CHECK(sh->q == doctest::Approx(1.0F));
+    }
+
+    // Identical patches return unchanged without advancing revision.
+    {
+        const uint64_t rev_before = history.revision();
+        ops::JointPatch same_axis;
+        same_axis.axis = ops::OptionalPatch<urdf::Axis>::Set(urdf::Axis({0.0F, 1.0F, 0.0F}));
+        auto r1 = ops::updateJoint(ctx, "shoulder", same_axis);
+        REQUIRE(r1.ok);
+        CHECK_FALSE(r1.changed);
+        CHECK(history.revision() == rev_before);
+
+        ops::LinkPatch same_box;
+        ops::VisualPatchOp vop;
+        vop.kind = ops::VisualPatchOp::Kind::kUpdate;
+        vop.index = 0;
+        vop.geometry = urdf::Geometry(urdf::Box({0.5F, 0.5F, 0.2F}));
+        same_box.visuals.push_back(vop);
+        auto r2 = ops::updateLink(ctx, "base", same_box);
+        REQUIRE(r2.ok);
+        CHECK_FALSE(r2.changed);
+        CHECK(history.revision() == rev_before);
+    }
+
+    // RenameMaterial undo only restores references rewritten by the rename.
+    {
+        urdf::Material mat_a;
+        mat_a.name = "mat_a";
+        mat_a.rgba = Vector4{1, 0, 0, 1};
+        REQUIRE(ops::addMaterial(ctx, mat_a).ok);
+
+        auto base = mustLink(*robot, "base");
+        auto upper = mustLink(*robot, "upper");
+        base->link.visual[0].material_name = "mat_a";
+        upper->link.visual[0].material_name = "mat_b";
+
+        REQUIRE(ops::renameMaterial(ctx, "mat_a", "mat_b").ok);
+        CHECK(base->link.visual[0].material_name == "mat_b");
+        CHECK(upper->link.visual[0].material_name == "mat_b");
+
+        history.undo();
+        CHECK(base->link.visual[0].material_name == "mat_a");
+        CHECK(upper->link.visual[0].material_name == "mat_b");
+    }
+
+    // RenameJoint rejects creating a mimic cycle through a previously dangling mimic target.
+    {
+        auto sh = mustJoint(*robot, "shoulder");
+        auto el = mustJoint(*robot, "elbow");
+        sh->joint.mimic = urdf::Mimic{"ghost", 1.0F, 0.0F};
+        el->joint.mimic = urdf::Mimic{"shoulder", 1.0F, 0.0F};
+        auto cyc_res = ops::renameJoint(ctx, "elbow", "ghost");
+        CHECK_FALSE(cyc_res.ok);
+        CHECK(cyc_res.error.code == "cycle");
+        CHECK(el->joint.name == "elbow");
+        sh->joint.mimic.reset();
+        el->joint.mimic.reset();
+    }
+
+    // Missing mesh replacement fails with load_failed and keeps old geometry.
+    {
+        ops::LinkPatch bad_mesh;
+        ops::VisualPatchOp vop;
+        vop.kind = ops::VisualPatchOp::Kind::kUpdate;
+        vop.index = 0;
+        vop.geometry = urdf::Geometry(urdf::Mesh("definitely_missing.stl"));
+        bad_mesh.visuals.push_back(vop);
+        auto res = ops::updateLink(ctx, "base", bad_mesh);
+        CHECK_FALSE(res.ok);
+        CHECK(res.error.code == "load_failed");
+        CHECK(mustLink(*robot, "base")->link.visual[0].geometry.is<urdf::Box>());
+    }
+
+    // Huge finite box (1e21) rejects non-finite derived inertia.
+    {
+        ops::LinkPatch huge_box;
+        ops::VisualPatchOp vop;
+        vop.kind = ops::VisualPatchOp::Kind::kUpdate;
+        vop.index = 0;
+        vop.geometry = urdf::Geometry(urdf::Box({1e21F, 1e21F, 1e21F}));
+        huge_box.visuals.push_back(vop);
+        REQUIRE(ops::updateLink(ctx, "base", huge_box).ok);
+        auto res = ops::computeLinkInertia(ctx, "base", true, 0, 1.0F, /*apply=*/true);
+        CHECK_FALSE(res.ok);
+        CHECK(res.error.code == "invalid_geometry");
+        history.undo();
+    }
+
+    // Exception-safe CompoundCommand rollback and rejected redo.
+    {
+        struct ThrowingCommand : Command {
+            CommandResult execute() override { throw std::runtime_error("boom"); }
+            void undo() override {}
+        };
+        const std::string orig_name = robot->getName();
+        std::vector<CommandPtr> steps;
+        steps.push_back(std::make_shared<UpdatePropertyCommand<std::string>>(
+            [robot]() { return &robot->getMutableName(); }, orig_name, "mutated_before_throw"));
+        steps.push_back(std::make_shared<ThrowingCommand>());
+        CompoundCommand cc(std::move(steps));
+        CHECK_THROWS_AS(cc.execute(), std::runtime_error);
+        CHECK(robot->getName() == orig_name);
+
+        struct RejectOnRedoCommand : Command {
+            int calls = 0;
+            CommandResult execute() override {
+                if (++calls == 1) return CommandResult::Applied();
+                return CommandResult::Rejected("blocked", "cannot redo");
+            }
+            void undo() override {}
+        };
+        CommandBuffer buf;
+        ops::EditContext c{robot, &buf, Shader{}};
+        REQUIRE(buf.executeNow(std::make_shared<RejectOnRedoCommand>()).applied());
+        buf.undo();
+        auto r = ops::redoSteps(c, 100);
+        CHECK_FALSE(r.ok);
+        CHECK(r.error.code == "blocked");
+        CHECK(buf.canRedo());
+    }
+}
+
+TEST_CASE("CLI invariants: option ordering, strict JSON, persistence guards, skill install") {
+    TempDir dir("urdf_editor_cli_regressions");
+
+    {
+        const std::filesystem::path r2d2 =
+            std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources" / "r2d2.urdf";
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", "--link", "base_link", r2d2.string()}, out, err) == 0);
+        json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["name"] == "base_link");
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", "--new", "bot", "--dry-run", "--args",
+                                R"({"name":"a","name":"b"})"},
+                               out, err) == 2);
+        CHECK(err.str().find("Duplicate") != std::string::npos);
+    }
+
+    // Failed strict validate in batch exits 1 and skips writing -o.
+    {
+        const std::filesystem::path warn_urdf = dir.path / "warn.urdf";
+        {
+            std::ofstream f(warn_urdf);
+            f << R"(<robot name="w"><link name="base"><inertial><mass value="0"/><inertia ixx="0" iyy="0" izz="0" ixy="0" ixz="0" iyz="0"/></inertial></link></robot>)";
+        }
+        const std::filesystem::path out_file = dir.path / "should_not_exist.urdf";
+        std::istringstream in(R"([{"cmd":"validate","args":{"strict":true}}])");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", warn_urdf.string(), "--stdin", "-o", out_file.string()},
+                               out, err, &in) == 1);
+        CHECK_FALSE(std::filesystem::exists(out_file));
+    }
+
+    // Persistence guards: -o *.xacro, --new --pose, --in-place on .txt, -o == --patch-file.
+    {
+        const std::filesystem::path xacro_out = dir.path / "bad.xacro";
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", "--new", "b", "--name", "b2", "-o",
+                                xacro_out.string(), "--overwrite"},
+                               out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"tree", "--new", "b", "--pose", "missing.yaml"}, out, err) == 2);
+    }
+    {
+        const std::filesystem::path txt_in = dir.path / "robot.txt";
+        {
+            std::ofstream f(txt_in);
+            f << R"(<robot name="t"><link name="base"/></robot>)";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", txt_in.string(), "--name", "t2", "--in-place"}, out,
+                               err) == 2);
+    }
+    {
+        const std::filesystem::path patch_file = dir.path / "patch.json";
+        {
+            std::ofstream f(patch_file);
+            f << R"({})";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"update-link", "--new", "b", "--link", "base_link", "--patch-file",
+                                patch_file.string(), "-o", patch_file.string(), "--overwrite"},
+                               out, err) == 2);
+    }
+
+    // skill install protects modified SKILL.md unless --overwrite is passed.
+    {
+        std::ostringstream out1, err1;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out1, err1) == 0);
+        const std::filesystem::path installed = dir.path / "urdf-editor" / "SKILL.md";
+        {
+            std::ofstream f(installed, std::ios::app);
+            f << "\n# custom user note\n";
+        }
+        std::ostringstream out2, err2;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out2, err2) == 1);
+        CHECK(err2.str().find("--overwrite") != std::string::npos);
+
+        std::ostringstream out3, err3;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string(), "--overwrite"},
+                               out3, err3) == 0);
+    }
+}
+
+TEST_CASE("Command invariants: empty patches, mimic rename/clone, overflow, batch, schemas") {
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        REQUIRE(ops::renameRobot(ctx, "renamed_temp").ok);
+        history.undo();
+        REQUIRE(history.canRedo());
+
+        auto pose_res =
+            ops::applyPose(*robot, {{"shoulder", 5.0F}}, false, /*clamp_to_limits=*/false);
+        REQUIRE(pose_res.ok);
+        auto sh = mustJoint(*robot, "shoulder");
+        CHECK(sh->q == doctest::Approx(5.0F));
+
+        const uint64_t rev_before = history.revision();
+        ops::JointPatch empty_patch;
+        auto up = ops::updateJoint(ctx, "shoulder", empty_patch);
+        REQUIRE(up.ok);
+        CHECK_FALSE(up.changed);
+        CHECK(sh->q == doctest::Approx(5.0F));
+        CHECK(history.revision() == rev_before);
+        CHECK(history.canRedo());
+    }
+
+    // RenameJoint undo restores pre-rename position of a previously dangling mimic.
+    {
+        auto robot = buildRobotChecked(R"(
+            <robot name="mimic_rename_bot">
+                <link name="base"/><link name="la"/><link name="lb"/><link name="lf"/>
+                <joint name="a" type="revolute">
+                    <parent link="base"/><child link="la"/>
+                    <limit lower="-5" upper="5" effort="10" velocity="1"/>
+                </joint>
+                <joint name="b" type="revolute">
+                    <parent link="base"/><child link="lb"/>
+                    <limit lower="-5" upper="5" effort="10" velocity="1"/>
+                </joint>
+                <joint name="follower" type="revolute">
+                    <parent link="base"/><child link="lf"/>
+                    <limit lower="-5" upper="5" effort="10" velocity="1"/>
+                    <mimic joint="a" multiplier="1" offset="0"/>
+                </joint>
+            </robot>
+        )");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        REQUIRE(ops::applyPose(*robot, {{"a", 1.0F}, {"b", 2.0F}}, false, true).ok);
+        auto lf = mustJoint(*robot, "follower");
+        CHECK(lf->q == doctest::Approx(1.0F));
+
+        REQUIRE(ops::deleteJoint(ctx, "a").ok);
+        CHECK(lf->q == doctest::Approx(1.0F));
+
+        REQUIRE(ops::renameJoint(ctx, "b", "a").ok);
+        CHECK(lf->q == doctest::Approx(2.0F));
+
+        history.undo();
+        CHECK(lf->q == doctest::Approx(1.0F));
+    }
+
+    // Clone subtree cannot introduce a mimic cycle via an existing dangling mimic.
+    {
+        auto robot = buildRobotChecked(R"(
+            <robot name="clone_cycle_bot">
+                <link name="base"/><link name="lb"/><link name="la"/>
+                <joint name="b" type="revolute">
+                    <parent link="base"/><child link="lb"/>
+                    <limit lower="-3" upper="3" effort="10" velocity="1"/>
+                    <mimic joint="a_copy" multiplier="1" offset="0"/>
+                </joint>
+                <joint name="a" type="revolute">
+                    <parent link="base"/><child link="la"/>
+                    <limit lower="-3" upper="3" effort="10" velocity="1"/>
+                    <mimic joint="b" multiplier="1" offset="0"/>
+                </joint>
+            </robot>
+        )");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        auto clone_res = ops::cloneSubtree(ctx, "la");
+        CHECK_FALSE(clone_res.ok);
+        CHECK(clone_res.error.code == "cycle");
+        CHECK_FALSE(ops::findJointStrict(*robot, "a_copy").ok);
+    }
+
+    // Derived overflow in reparent --preserve-world and mimic multiplier is rejected.
+    {
+        auto robot = buildRobotChecked(R"(
+            <robot name="overflow_bot">
+                <link name="base"/><link name="l1"/><link name="l2"/><link name="l3"/>
+                <joint name="j1" type="fixed">
+                    <parent link="base"/><child link="l1"/>
+                    <origin xyz="3e38 0 0" rpy="0 0 0"/>
+                </joint>
+                <joint name="j2" type="fixed">
+                    <parent link="base"/><child link="l2"/>
+                    <origin xyz="-3e38 0 0" rpy="0 0 0"/>
+                </joint>
+                <joint name="j3" type="fixed">
+                    <parent link="l1"/><child link="l3"/>
+                    <origin xyz="0 0 0" rpy="0 0 0"/>
+                </joint>
+            </robot>
+        )");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        auto rep_res = ops::reparentJoint(ctx, "j3", "l2", /*preserve_world_transform=*/true);
+        CHECK_FALSE(rep_res.ok);
+        CHECK(rep_res.error.code == "invalid_argument");
+    }
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        REQUIRE(ops::applyPose(*robot, {{"shoulder", 2.0F}}, false, false).ok);
+        ops::JointPatch big_mimic;
+        big_mimic.mimic =
+            ops::OptionalPatch<urdf::Mimic>::Set(urdf::Mimic{"shoulder", 3e38F, 0.0F});
+        auto up = ops::updateJoint(ctx, "elbow", big_mimic);
+        CHECK_FALSE(up.ok);
+        CHECK(up.error.code == "invalid_argument");
+    }
+
+    // Batch halts by default on failed validation unless stop_on_check_failure is false.
+    {
+        auto robot = buildRobotChecked(
+            R"(<robot name="b"><link name="base"><inertial><mass value="0"/><inertia ixx="0" iyy="0" izz="0" ixy="0" ixz="0" iyz="0"/></inertial></link></robot>)");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        auto dr = agent::executeRequest(
+            R"({"cmd":"batch","args":{"commands":[
+                {"cmd":"validate","args":{"strict":true}},
+                {"cmd":"rename-robot","args":{"name":"should_not_run"}}
+            ]}})",
+            ctx);
+        CHECK_FALSE(dr.ok);
+        json resp = json::parse(dr.json);
+        CHECK(resp["error"]["code"] == "validation_failed");
+        CHECK(resp["result"]["failed_index"] == 0);
+        CHECK(resp["result"]["steps"][0]["result"]["valid"] == false);
+        CHECK(robot->getName() == "b");
+
+        auto dr_cont = agent::executeRequest(
+            R"({"cmd":"batch","args":{"stop_on_check_failure":false,"commands":[
+                {"cmd":"validate","args":{"strict":true}},
+                {"cmd":"rename-robot","args":{"name":"did_run"}}
+            ]}})",
+            ctx);
+        CHECK(dr_cont.ok);
+        CHECK(robot->getName() == "did_run");
+    }
+
+    // Atomic no-replace publication refuses to clobber an existing file.
+    {
+        TempDir dir("urdf_atomic_noreplace");
+        const std::filesystem::path target = dir.path / "existing.urdf";
+        {
+            std::ofstream f(target);
+            f << "original content\n";
+        }
+        auto robot = makeSimpleArmRobot();
+        bool exists_conflict = false;
+        CHECK_FALSE(
+            urdf::exportRobot(*robot, target.string(), /*allow_replace=*/false, &exists_conflict));
+        CHECK(exists_conflict);
+        std::ifstream verify(target);
+        std::ostringstream ss;
+        ss << verify.rdbuf();
+        CHECK(ss.str() == "original content\n");
+    }
+
+    // Empty explicit live save/match/expected-doc rejected; capabilities matches command contracts.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "save", "-o", ""}, out, err) == 2);
+        CHECK(cli::runHeadless({"live", "status", "--match-file", ""}, out, err) == 2);
+        CHECK(cli::runHeadless({"live", "status", "--expected-doc", ""}, out, err) == 2);
+
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+        agent::ExecutionHooks hooks;
+        hooks.on_save = [](const agent::SaveDocArgs&) {
+            agent::HookResult hr;
+            hr.ok = true;
+            return hr;
+        };
+        auto save_empty = agent::executeRequest(R"({"cmd":"save","args":{"path":""}})", ctx, hooks);
+        CHECK_FALSE(save_empty.ok);
+        CHECK(json::parse(save_empty.json)["error"]["code"] == "invalid_argument");
+
+        // Capabilities schema contract check for add-joint and render.
+        json cap = json::parse(agent::buildCapabilitiesJson(false));
+        const json& aj = cap["command_args"]["add-joint"];
+        CHECK(aj.contains("parent"));
+        CHECK(aj.contains("name"));
+        CHECK(aj.contains("child_link"));
+        CHECK(aj.contains("child_visuals"));
+        CHECK_FALSE(aj.contains("parent_link"));
+        CHECK(cap["command_args"]["render"]["width"] == "int[64..4096]?");
+
+        auto add_dr = agent::executeRequest(
+            R"({"cmd":"add-joint","args":{"parent":"base","name":"contract_j","child_link":"contract_l","type":"fixed","child_visuals":[{"geometry":{"type":"box","size":[0.1,0.1,0.1]}}]}})",
+            ctx);
+        CHECK(add_dr.ok);
+    }
+}
+
+TEST_CASE("Command and IPC invariants: mimic undo, null guards, overflow, compound rollback") {
+    // Undoing CreateJointCommand and CloneSubtreeCommand restores dangling mimic q.
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        const auto leader_spec = makeRevoluteSpec("base", "leader", "leader_link");
+        REQUIRE(ops::addJoint(ctx, leader_spec).ok);
+        REQUIRE(ops::addJoint(ctx, makeRevoluteSpec("base", "mim", "mim_link",
+                                                    urdf::Mimic{"leader", 1.0F, 0.0F}))
+                    .ok);
+
+        REQUIRE(ops::applyPose(*robot, {{"leader", 1.0F}}).ok);
+        auto mim_node = mustJoint(*robot, "mim");
+        CHECK(mim_node->q == doctest::Approx(1.0F));
+
+        REQUIRE(ops::deleteJoint(ctx, "leader").ok);
+        CHECK(mim_node->q == doctest::Approx(1.0F));
+
+        REQUIRE(ops::addJoint(ctx, leader_spec).ok);
+        CHECK(mim_node->q == doctest::Approx(0.0F));
+        REQUIRE(history.canUndo());
+        history.undo();
+        CHECK(mim_node->q == doctest::Approx(1.0F));
+
+        REQUIRE(ops::addJoint(ctx, makeRevoluteSpec("base", "arm", "arm_link")).ok);
+        // Point 'mim' at "arm_copy" (the name CloneSubtreeCommand will generate).
+        mim_node->joint.mimic = urdf::Mimic{"arm_copy", 1.0F, 0.0F};
+        mim_node->q = 1.0F;
+        REQUIRE(ops::cloneSubtree(ctx, "arm_link").ok);
+        CHECK(mim_node->q == doctest::Approx(0.0F));
+        REQUIRE(history.canUndo());
+        history.undo();
+        CHECK(mim_node->q == doctest::Approx(1.0F));
+    }
+
+    // Explicit JSON null on save.path, expected_document_id, and expected_revision is rejected.
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+        agent::ExecutionHooks hooks;
+        hooks.get_document_id = []() { return std::string("doc-1"); };
+        hooks.get_document_revision = [&]() { return history.revision(); };
+        hooks.on_save = [](const agent::SaveDocArgs&) {
+            agent::HookResult hr;
+            hr.ok = true;
+            return hr;
+        };
+
+        CHECK(expectRequestError(R"({"cmd":"save","args":{"path":null}})", ctx, hooks) ==
+              "invalid_argument");
+        CHECK(expectRequestError(R"({"cmd":"status","expected_document_id":null,"args":{}})", ctx,
+                                 hooks) == "invalid_argument");
+        CHECK(expectRequestError(R"({"cmd":"status","expected_revision":null,"args":{}})", ctx,
+                                 hooks) == "invalid_argument");
+    }
+
+    // Consecutive translation overflow, large-coordinate bounds midpoint, and mimic overflow.
+    {
+        auto robot = makeSimpleArmRobot();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        ops::AddJointSpec j1;
+        j1.parent_link = "base";
+        j1.joint_name = "far1";
+        j1.child_link = "far1_link";
+        j1.type = urdf::Joint::kFixed;
+        j1.origin = urdf::Origin({3e38F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        REQUIRE(ops::addJoint(ctx, j1).ok);
+
+        ops::AddJointSpec j2 = j1;
+        j2.parent_link = "far1_link";
+        j2.joint_name = "far2";
+        j2.child_link = "far2_link";
+        auto j2_res = ops::addJoint(ctx, j2);
+        CHECK_FALSE(j2_res.ok);
+        CHECK(j2_res.error.code == "invalid_argument");
+        CHECK_FALSE(ops::findJointStrict(*robot, "far2").ok);
+
+        ops::LinkPatch lp;
+        ops::VisualPatchOp add_sph;
+        add_sph.kind = ops::VisualPatchOp::Kind::kAppend;
+        add_sph.geometry = urdf::Geometry{urdf::Sphere{1.0F}};
+        lp.visuals.push_back(add_sph);
+        REQUIRE(ops::updateLink(ctx, "far1_link", lp).ok);
+        auto b = ops::computeBounds(*robot, "far1_link");
+        REQUIRE(b.ok);
+        const auto& bounds = requireOpt(b.value);
+        CHECK(bounds.valid);
+        CHECK(std::isfinite(bounds.center.x));
+        CHECK(bounds.center.x == doctest::Approx(3e38F));
+
+        auto far1_link = mustLink(*robot, "far1_link");
+        far1_link->w_T_l.m12 = std::numeric_limits<float>::infinity();
+        const auto msgs = robot->validate();
+        bool found_nonfinite_err = false;
+        for (const auto& m : msgs) {
+            if (m.level == urdf::ValidationMessage::kError &&
+                m.message.find("non-finite") != std::string::npos) {
+                found_nonfinite_err = true;
+            }
+        }
+        CHECK(found_nonfinite_err);
+        CHECK_FALSE(ops::getLinkTransform(*robot, "far1_link").ok);
+        robot->forwardKinematics();
+
+        auto shoulder = mustJoint(*robot, "shoulder");
+        shoulder->q = 1e30F;
+        auto elbow = mustJoint(*robot, "elbow");
+        elbow->joint.mimic = urdf::Mimic{"dangling_big", 1e20F, 0.0F};
+        const auto ren_res = ops::renameJoint(ctx, "shoulder", "dangling_big");
+        CHECK_FALSE(ren_res.ok);
+        CHECK(ren_res.error.code == "invalid_argument");
+        CHECK(shoulder->joint.name == "shoulder");
+    }
+
+    // CompoundCommand rolls back a child UpdatePropertyCommand that mutates before throwing.
+    {
+        int a = 1;
+        int b = 2;
+        std::vector<CommandPtr> steps;
+        steps.push_back(std::make_shared<UpdatePropertyCommand<int>>(a, 1, 10));
+        steps.push_back(std::make_shared<UpdatePropertyCommand<int>>(
+            b, 2, 20, []() { throw std::runtime_error("boom after mutate"); }));
+        auto compound = std::make_shared<CompoundCommand>(std::move(steps));
+        CHECK_THROWS_AS(compound->execute(), std::runtime_error);
+        CHECK(a == 1);
+        CHECK(b == 2);
+    }
+
+    // Live IPC status probe returning invalid JSON must not mark instance reachable.
+    {
+        TempDir runtime_dir("urdf_bad");
+        ipc::BridgeServer server;
+        std::string start_err;
+        INFO("start_err: " << start_err);
+        REQUIRE(server.start(start_err, runtime_dir.path));
+        server.updateMetadata("/tmp/stale.urdf", "", "stale_bot");
+
+        std::atomic<bool> stop_polling{false};
+        std::thread server_thread([&]() {
+            while (!stop_polling.load()) {
+                server.poll([&](const std::string&) { return std::string("not-valid-json"); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        ThreadJoiner joiner{stop_polling, server_thread};
+
+        const auto instances = ipc::listInstances(runtime_dir.path);
+        REQUIRE(instances.size() == 1);
+        CHECK_FALSE(instances[0].reachable);
+        const auto res = ipc::resolveTargetInstance(
+            std::nullopt, std::optional<std::string>("/tmp/stale.urdf"), runtime_dir.path);
+        CHECK_FALSE(res.ok);
+        CHECK(res.error_code == "connection_failed");
+    }
+}

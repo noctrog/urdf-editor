@@ -1,5 +1,6 @@
 #pragma once
 
+#include <agent_ipc.h>
 #include <command.h>
 #include <platform_gestures.h>
 #include <raygizmo.h>
@@ -41,8 +42,33 @@ class App {
     void draw();
     // Draws the menu bar and any modal dialogs it owns.
     void drawMenu();
-    // Draws the robot scene into the supplied viewport rectangle.
+    // Draws the robot scene into the supplied viewport rectangle (interactive viewport pass).
     void drawScene(Rectangle viewport);
+    // Parameters for a pure, side-effect-free 3D scene render pass.
+    struct SceneRenderParams {
+        Camera camera{};
+        Rectangle viewport{};
+        bool show_grid = true;
+        bool show_visuals = true;
+        bool xray_visuals = false;
+        bool show_collisions = true;
+        bool show_link_frames = false;
+        bool show_inertials = false;
+        urdf::LinkNodePtr hovered_link;
+        urdf::LinkNodePtr selected_link;
+        urdf::JointNodePtr selected_joint;
+        const std::set<const urdf::LinkNode*>* colliding_links = nullptr;
+        Color background = LIGHTGRAY;
+    };
+    // Pure scene rendering pass with no input reads, gizmo mutations, or framebuffer rebinding.
+    void renderSceneOnly(const SceneRenderParams& params);
+    // Renders the active robot into capture_fb_ and exports an atomic PNG without mutating UI
+    // state or user camera/overlays. When allow_replace is false, fails atomically if output_path
+    // already exists and sets *already_exists_out = true.
+    bool renderOffscreenPng(const std::string& output_path, const Camera& cam, int width,
+                            int height, const SceneRenderParams& overlay_opts,
+                            std::string& error_out, bool allow_replace = true,
+                            bool* already_exists_out = nullptr);
     // Draws a stencil-based outline around a selected link.
     void drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rectangle viewport);
     // Draws the selected joint's axis and, when applicable, its motion limits.
@@ -124,6 +150,8 @@ class App {
 
     // Standard camera viewpoints selectable via menu or numpad shortcuts.
     enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
+    // Returns the unit viewing direction from target toward camera for preset.
+    static Vector3 cameraPresetDirection(CameraPreset preset);
 
     // Updates camera orbit, pan, zoom, and trackpad gestures from viewport input.
     void updateCamera(const PlatformGestureDelta& gestures);
@@ -142,10 +170,12 @@ class App {
     // Loads a URDF or .xacro file from path, showing an error modal without clobbering state.
     void loadFile(const std::string& path);
     // Parses (and optionally xacro-expands) a document from disk and activates it on success.
+    // When error_out is non-null, load errors are written to *error_out without touching GUI
+    // reload-status banners or opening error modals.
     bool loadDocumentFromDisk(
         const std::string& path, bool is_xacro,
         const std::vector<std::pair<std::string, std::string>>& xacro_args = {},
-        bool silent_errors = false, bool record_recent = true);
+        bool silent_errors = false, bool record_recent = true, std::string* error_out = nullptr);
     // Reloads the active URDF or .xacro file from disk, preserving camera, pose, and selection.
     bool reloadCurrentFile(bool silent_errors = false);
     // Polls the active disk file's mtime when Auto-Reload is enabled and reloads on change.
@@ -264,6 +294,7 @@ class App {
     };
 
     SceneFramebuffer scene_fb_;
+    SceneFramebuffer capture_fb_;
     bool viewport_hovered_{false};
     bool camera_mmb_dragging_{false};
     Rectangle viewport_hud_rect_{};
@@ -438,6 +469,10 @@ class App {
         std::string xacro_source;
         std::vector<std::pair<std::string, std::string>> xacro_args;
 
+        // Timestamp of the version last loaded into or saved from this editor (used for save
+        // conflict detection; never modified merely by toggling Auto-Reload).
+        std::optional<std::filesystem::file_time_type> disk_sync_mtime;
+        // Timestamp last observed by the Auto-Reload file watcher.
         std::optional<std::filesystem::file_time_type> watched_mtime;
         std::optional<std::filesystem::file_time_type> failed_reload_mtime;
         int failed_reload_attempts = 0;
@@ -484,6 +519,13 @@ class App {
 
     // Tracks startup CLI path, active document state, user auto-reload preference, and history.
     std::string initial_file_path_;
+    bool start_agent_bridge_{false};
+    std::unique_ptr<ipc::BridgeServer> agent_bridge_;
+    std::string agent_bridge_error_;
+    std::string document_id_;
+    uint64_t doc_meta_revision_ = 0;
+    bool gui_item_active_last_frame_{false};
+    bool gui_popup_open_last_frame_{false};
     DocumentState doc_;
     bool bAutoReload_{false};
     std::string last_window_title_;
@@ -496,6 +538,19 @@ class App {
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
     std::optional<urdf::Origin> gizmo_unsnapped_origin_;
     bool prev_gizmo_snap_ = false;
+
+    // Enables or disables the local live Agent IPC bridge.
+    void setAgentBridgeEnabled(bool enabled);
+    // Polls the live Agent IPC bridge on the main thread and dispatches pending requests.
+    void pollAgentBridge();
+    // Handles one NDJSON request string from the live Agent IPC bridge.
+    std::string handleAgentRequest(const std::string& request_json);
+    // Returns the active document's combined monotonic revision (command history + Save As
+    // changes).
+    uint64_t effectiveDocumentRevision() const;
+    // Writes the active robot to path without opening GUI modals; returns false on failure.
+    bool writeRobotToPathSilent(const std::string& path, bool allow_replace = true,
+                                bool* already_exists_out = nullptr);
 
     // Draws an undoable RGBA color editor backed by an owning Vector4* resolver.
     void inputColorEdit4Undoable(const char* label, Vector4& color,

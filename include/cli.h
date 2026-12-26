@@ -1,27 +1,31 @@
 #pragma once
 
+#include <istream>
 #include <ostream>
 #include <string>
 #include <vector>
 
 namespace cli {
 
-// Returns true if argv contains headless CLI flags (so main() skips opening a GUI window).
+// Returns true if argv invokes a headless CLI flag or subcommand (so main() skips opening a GUI
+// window). GUI flags such as -v [level] and --agent-bridge return false.
 bool shouldRunHeadless(int argc, char* argv[]);
 
-// Prints headless CLI usage help to out.
+// Prints CLI usage help to out.
 void printUsage(std::ostream& out, const std::string& prog_name = "urdf-editor");
 
-// Executes headless CLI commands (--validate, --stats, --self-collision, --export-urdf, etc.)
-// without initializing OpenGL or opening a window.
+// Executes headless CLI commands (structured headless subcommands, `live ...` IPC client commands,
+// `capabilities`, and `skill`).
 //
 // Args:
 //   args: Command-line arguments excluding argv[0].
 //   out: Stream for standard output (human-readable text or JSON).
 //   err: Stream for error messages.
+//   in: Optional input stream used when reading JSON/batch payloads from stdin ('-').
 //
 // Returns:
-//   0 on success, 1 on load/validation/self-collision/export failure, 2 on invalid CLI usage.
-int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::ostream& err);
+//   0 on success, 1 on runtime/validation/self-collision/IPC failure, 2 on invalid CLI usage.
+int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,
+                std::istream* in = nullptr);
 
 }  // namespace cli

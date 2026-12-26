@@ -1408,9 +1408,10 @@ TEST_CASE("CommandBuffer::execute ignores re-entrant execute calls safely") {
         CommandBuffer& cb;
         int& count;
         ReentrantCmd(CommandBuffer& c, int& n) : cb(c), count(n) {}
-        void execute() override {
+        CommandResult execute() override {
             ++count;
             cb.execute();
+            return CommandResult::Applied();
         }
         void undo() override { --count; }
     };

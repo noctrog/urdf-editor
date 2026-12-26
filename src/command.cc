@@ -4,19 +4,192 @@
 #include <robot.h>
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <loguru.hpp>
+#include <map>
 #include <set>
 #include <utility>
 
+namespace {
+
 // Assigns shader to every material slot on model when shader is valid (id != 0).
-static void applyShaderToModel(Model& model, const Shader& shader) {
+void applyShaderToModel(Model& model, const Shader& shader) {
     if (model.materials == nullptr || shader.id == 0) return;
     for (int m = 0; m < model.materialCount; ++m) {
         model.materials[m].shader = shader;
     }
 }
+
+// Returns true when visual edits on link should maintain GPU/mock visual_models slots.
+bool shouldSyncVisualGpu(const urdf::RobotPtr& robot, const urdf::LinkNodePtr& link) {
+    if (robot && robot->shouldSyncGpu()) return true;
+    if (link && !link->visual_models.empty()) return true;
+    return !robot && urdf::hasGeometryModelFactory();
+}
+
+// Returns true when collision edits on link should maintain GPU/mock collision_models slots.
+bool shouldSyncCollisionGpu(const urdf::RobotPtr& robot, const urdf::LinkNodePtr& link) {
+    if (robot && robot->shouldSyncGpu()) return true;
+    if (link && !link->collision_models.empty()) return true;
+    return !robot && urdf::hasGeometryModelFactory();
+}
+
+// Returns true when subtree attachment should build GPU/mock models.
+bool shouldSyncSubtreeGpu(const urdf::RobotPtr& robot) {
+    return robot ? robot->shouldSyncGpu() : urdf::hasGeometryModelFactory();
+}
+
+// Returns true if a generated OwnedModel contains at least one non-empty mesh and valid material.
+bool hasRenderableGeometry(const OwnedModel& model) {
+    bool has_geometry = false;
+    if (model->meshes != nullptr) {
+        for (int i = 0; i < model->meshCount; ++i) {
+            if (model->meshes[i].vertexCount > 0) {
+                has_geometry = true;
+                break;
+            }
+        }
+    }
+    const bool has_material = model->materialCount > 0 && model->materials != nullptr &&
+                              model->materials[0].maps != nullptr;
+    return has_geometry && has_material;
+}
+
+// Returns true if reparenting joint beneath new_parent would introduce a cycle in the tree.
+bool createsCycle(const urdf::JointNodePtr& joint, const urdf::LinkNodePtr& new_parent) {
+    if (!joint || !new_parent) return false;
+    urdf::LinkNodePtr cur = new_parent;
+    while (cur) {
+        if (cur == joint->child) return true;
+        auto p_joint = cur->parent.lock();
+        if (!p_joint) break;
+        if (p_joint == joint) return true;
+        cur = p_joint->parent.lock();
+    }
+    return false;
+}
+
+using MimicQSnapshot = std::vector<std::pair<urdf::JointNodePtr, float>>;
+
+// Captures current positions of all mimic joints so undo restores previously dangling followers.
+MimicQSnapshot snapshotMimicPositions(const urdf::Robot& robot) {
+    MimicQSnapshot saved;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (j->joint.isMimic()) {
+            saved.emplace_back(j, j->q);
+        }
+    });
+    return saved;
+}
+
+// Restores snapshotted mimic joint positions prior to re-running forward kinematics.
+void restoreMimicPositions(MimicQSnapshot& saved) {
+    for (const auto& [j, old_q] : saved) {
+        if (j) j->q = old_q;
+    }
+    saved.clear();
+}
+
+// Validates that a candidate mimic dependency graph has neither cycles nor finite-float overflow.
+std::optional<CommandResult> validateMimicGraph(const std::map<std::string, float>& base_q,
+                                                const std::map<std::string, urdf::Mimic>& mimics,
+                                                const std::string& cycle_message) {
+    enum class EvalState { kOk, kCycle, kOverflow };
+    std::function<std::pair<double, EvalState>(const std::string&, std::set<std::string>&)> eval =
+        [&](const std::string& name,
+            std::set<std::string>& visiting) -> std::pair<double, EvalState> {
+        auto mit = mimics.find(name);
+        if (mit == mimics.end() || mit->second.joint.empty()) {
+            auto qit = base_q.find(name);
+            return {qit != base_q.end() ? static_cast<double>(qit->second) : 0.0, EvalState::kOk};
+        }
+        if (!visiting.insert(name).second) {
+            return {0.0, EvalState::kCycle};
+        }
+        const std::string& target = mit->second.joint;
+        if (base_q.count(target) == 0) {
+            visiting.erase(name);
+            auto qit = base_q.find(name);
+            return {qit != base_q.end() ? static_cast<double>(qit->second) : 0.0, EvalState::kOk};
+        }
+        const auto [target_q, st] = eval(target, visiting);
+        visiting.erase(name);
+        if (st != EvalState::kOk) {
+            return {0.0, st};
+        }
+        const double eff = static_cast<double>(mit->second.multiplier) * target_q +
+                           static_cast<double>(mit->second.offset);
+        if (!std::isfinite(eff) || std::abs(eff) > static_cast<double>(FLT_MAX)) {
+            return {eff, EvalState::kOverflow};
+        }
+        return {eff, EvalState::kOk};
+    };
+
+    for (const auto& [name, m] : mimics) {
+        if (m.joint.empty()) continue;
+        std::set<std::string> visiting;
+        const auto [eff, st] = eval(name, visiting);
+        (void)eff;
+        if (st == EvalState::kCycle) {
+            return CommandResult::Rejected("cycle", cycle_message);
+        }
+        if (st == EvalState::kOverflow) {
+            return CommandResult::Rejected(
+                "invalid_argument",
+                fmt::format("Effective mimic position for joint '{}' overflows finite float range.",
+                            name));
+        }
+    }
+    return std::nullopt;
+}
+
+// Collects joint positions and mimic definitions for every joint inside root_joint's subtree.
+void collectSubtreeMimicState(const urdf::JointNodePtr& root_joint,
+                              std::map<std::string, float>& base_q,
+                              std::map<std::string, urdf::Mimic>& mimics) {
+    if (!root_joint) return;
+    base_q[root_joint->joint.name] = root_joint->q;
+    if (const auto& mimic = root_joint->joint.mimic; mimic && !mimic->joint.empty()) {
+        mimics[root_joint->joint.name] = *mimic;
+    }
+    if (!root_joint->child) return;
+    for (const auto& child_j : root_joint->child->children) {
+        collectSubtreeMimicState(child_j, base_q, mimics);
+    }
+}
+
+// Validates that attaching candidate_joint (and its descendants) introduces neither mimic cycles
+// nor finite-float overflow on any existing or newly attached mimic follower.
+std::optional<CommandResult> validateAttachingSubtreeMimics(
+    const urdf::Robot& robot, const urdf::JointNodePtr& candidate_joint,
+    const std::string& cycle_message) {
+    std::map<std::string, float> base_q;
+    std::map<std::string, urdf::Mimic> mimics;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (base_q.count(j->joint.name) == 0) {
+            base_q[j->joint.name] = j->q;
+            if (const auto& mimic = j->joint.mimic; mimic && !mimic->joint.empty()) {
+                mimics[j->joint.name] = *mimic;
+            }
+        }
+    });
+    collectSubtreeMimicState(candidate_joint, base_q, mimics);
+    return validateMimicGraph(base_q, mimics, cycle_message);
+}
+
+// Returns base or a numbered "base_N" variant not present in existing.
+std::string makeUniqueName(const std::string& base, const std::set<std::string>& existing) {
+    if (existing.count(base) == 0) return base;
+    for (int i = 1;; ++i) {
+        std::string candidate = fmt::format("{}_{}", base, i);
+        if (existing.count(candidate) == 0) return candidate;
+    }
+}
+
+}  // namespace
 
 void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader, urdf::Robot* robot) {
     urdf::Geometry* geom = target.geometry();
@@ -44,20 +217,6 @@ void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader, urdf
     (*slot)->transform = t;
 }
 
-// Returns true if reparenting joint beneath new_parent would introduce a cycle in the tree.
-static bool createsCycle(const urdf::JointNodePtr& joint, const urdf::LinkNodePtr& new_parent) {
-    if (!joint || !new_parent) return false;
-    urdf::LinkNodePtr cur = new_parent;
-    while (cur) {
-        if (cur == joint->child) return true;
-        auto p_joint = cur->parent.lock();
-        if (!p_joint) break;
-        if (p_joint == joint) return true;
-        cur = p_joint->parent.lock();
-    }
-    return false;
-}
-
 urdf::Geometry* ModelTarget::geometry() const {
     if (!link) return nullptr;
     if (is_visual) {
@@ -74,12 +233,145 @@ OwnedModel* ModelTarget::model() const {
     return index < link->collision_models.size() ? &link->collision_models[index] : nullptr;
 }
 
+CompoundCommand::CompoundCommand(std::vector<CommandPtr> commands,
+                                 std::function<void()> post_action)
+    : commands_(std::move(commands)), post_action_(std::move(post_action)) {}
+
+CommandResult CompoundCommand::execute() {
+    applied_indices_.clear();
+    applied_indices_.reserve(commands_.size());
+    auto rollback = [&]() {
+        for (auto it = applied_indices_.rbegin(); it != applied_indices_.rend(); ++it) {
+            commands_[*it]->undo();
+        }
+        applied_indices_.clear();
+    };
+    try {
+        for (size_t i = 0; i < commands_.size(); ++i) {
+            if (!commands_[i]) continue;
+            CommandResult res = commands_[i]->execute();
+            if (res.status == CommandStatus::kRejected) {
+                rollback();
+                return res;
+            }
+            if (res.status == CommandStatus::kApplied) {
+                applied_indices_.push_back(i);
+            }
+        }
+        if (applied_indices_.empty()) {
+            return CommandResult::Unchanged();
+        }
+        if (post_action_) {
+            post_action_();
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    return CommandResult::Applied();
+}
+
+void CompoundCommand::undo() {
+    if (applied_indices_.empty()) return;
+    for (auto it = applied_indices_.rbegin(); it != applied_indices_.rend(); ++it) {
+        commands_[*it]->undo();
+    }
+    applied_indices_.clear();
+    if (post_action_) {
+        post_action_();
+    }
+}
+
+SetJointMimicCommand::SetJointMimicCommand(urdf::JointNodePtr joint,
+                                           std::optional<urdf::Mimic> old_mimic,
+                                           std::optional<urdf::Mimic> new_mimic,
+                                           urdf::RobotPtr robot, bool run_fk)
+    : joint_(std::move(joint)),
+      old_mimic_(std::move(old_mimic)),
+      new_mimic_(std::move(new_mimic)),
+      robot_(std::move(robot)),
+      run_fk_(run_fk) {}
+
+CommandResult SetJointMimicCommand::execute() {
+    if (!joint_) {
+        return CommandResult::Rejected("not_found", "Target joint is missing.");
+    }
+    if (propertyValuesEqual(old_mimic_, new_mimic_) &&
+        propertyValuesEqual(joint_->joint.mimic, new_mimic_)) {
+        return CommandResult::Unchanged();
+    }
+    if (robot_ && new_mimic_ && !new_mimic_->joint.empty() &&
+        urdf::hasMimicCycle(*robot_, joint_->joint.name, new_mimic_->joint)) {
+        return CommandResult::Rejected(
+            "cycle", fmt::format("Setting mimic on '{}' -> '{}' creates a mimic cycle.",
+                                 joint_->joint.name, new_mimic_->joint));
+    }
+    saved_q_ = joint_->q;
+    joint_->joint.mimic = new_mimic_;
+    applied_ = true;
+    if (run_fk_ && robot_) {
+        robot_->forwardKinematics();
+    }
+    return CommandResult::Applied();
+}
+
+void SetJointMimicCommand::undo() {
+    if (!applied_ || !joint_) return;
+    joint_->joint.mimic = old_mimic_;
+    joint_->q = saved_q_;
+    applied_ = false;
+    if (run_fk_ && robot_) {
+        robot_->forwardKinematics();
+    }
+}
+
 CommandBuffer::CommandBuffer() : current_command_(0) {}
 
 void CommandBuffer::add(CommandPtr command) {
     if (command) {
         new_commands_.emplace_back(std::move(command));
     }
+}
+
+void CommandBuffer::recordApplied(CommandPtr command) {
+    // A new applied edit after undo creates a new branch, discarding the abandoned redo branch.
+    if (current_command_ < executed_commands_.size()) {
+        executed_commands_.erase(
+            executed_commands_.begin() + static_cast<std::ptrdiff_t>(current_command_),
+            executed_commands_.end());
+        if (save_point_ && *save_point_ > current_command_) {
+            save_point_.reset();
+        }
+        merge_open_ = false;
+    }
+
+    // Coalesce consecutive edits from the same active widget session unless merging would
+    // cross the saved state boundary.
+    const bool at_save_point = save_point_.has_value() && *save_point_ == executed_commands_.size();
+    if (merge_open_ && !executed_commands_.empty() && !at_save_point &&
+        executed_commands_.back()->mergeWith(*command)) {
+        if (executed_commands_.back()->isNoOp()) {
+            executed_commands_.pop_back();
+            merge_open_ = false;
+        }
+    } else {
+        executed_commands_.push_back(std::move(command));
+        merge_open_ = true;
+    }
+
+    current_command_ = executed_commands_.size();
+    ++revision_;
+}
+
+CommandResult CommandBuffer::executeNow(CommandPtr command) {
+    if (!command) {
+        return CommandResult::Rejected("invalid_argument", "Null command.");
+    }
+    CommandResult res = command->execute();
+    if (res.status == CommandStatus::kApplied) {
+        recordApplied(std::move(command));
+    }
+    return res;
 }
 
 void CommandBuffer::execute() {
@@ -89,33 +381,12 @@ void CommandBuffer::execute() {
     auto pending = std::move(new_commands_);
     new_commands_.clear();
 
-    // A new edit after undo creates a new branch, so the abandoned redo branch
-    // can no longer be reached.
-    if (current_command_ < executed_commands_.size()) {
-        executed_commands_.erase(executed_commands_.begin() + current_command_,
-                                 executed_commands_.end());
-        // A save point in the abandoned branch is now unreachable until the next save.
-        if (save_point_ && *save_point_ > current_command_) {
-            save_point_.reset();
-        }
-        merge_open_ = false;
-    }
-
-    for (const auto& command : pending) {
-        command->execute();
-        // Coalesce consecutive edits from the same active widget session unless merging would
-        // cross the saved state boundary.
-        const bool at_save_point =
-            save_point_.has_value() && *save_point_ == executed_commands_.size();
-        if (merge_open_ && !executed_commands_.empty() && !at_save_point &&
-            executed_commands_.back()->mergeWith(*command)) {
-            if (executed_commands_.back()->isNoOp()) {
-                executed_commands_.pop_back();
-                merge_open_ = false;
-            }
-        } else {
-            executed_commands_.push_back(command);
-            merge_open_ = true;
+    for (auto& command : pending) {
+        CommandResult res = command->execute();
+        if (res.status == CommandStatus::kApplied) {
+            recordApplied(std::move(command));
+        } else if (res.status == CommandStatus::kRejected) {
+            LOG_F(WARNING, "Command rejected (%s): %s", res.code.c_str(), res.message.c_str());
         }
     }
 
@@ -123,9 +394,6 @@ void CommandBuffer::execute() {
         merge_open_ = false;
         seal_merge_after_execute_ = false;
     }
-
-    current_command_ = executed_commands_.size();
-    ++revision_;
 }
 
 void CommandBuffer::undo() {
@@ -138,19 +406,30 @@ void CommandBuffer::undo() {
     ++revision_;
 }
 
-void CommandBuffer::redo() {
-    if (current_command_ == executed_commands_.size()) return;
+CommandResult CommandBuffer::redo() {
+    if (current_command_ == executed_commands_.size()) {
+        return CommandResult::Unchanged();
+    }
 
-    executed_commands_[current_command_]->execute();
+    CommandResult res = executed_commands_[current_command_]->execute();
+    if (res.status == CommandStatus::kRejected) {
+        LOG_F(WARNING, "Redo rejected (%s): %s", res.code.c_str(), res.message.c_str());
+        return res;
+    }
     current_command_++;
     merge_open_ = false;
     seal_merge_after_execute_ = false;
     ++revision_;
+    return CommandResult::Applied();
 }
 
 bool CommandBuffer::canUndo() const { return current_command_ > 0; }
 
 bool CommandBuffer::canRedo() const { return current_command_ < executed_commands_.size(); }
+
+size_t CommandBuffer::undoCount() const { return current_command_; }
+
+size_t CommandBuffer::redoCount() const { return executed_commands_.size() - current_command_; }
 
 bool CommandBuffer::isDirty() const {
     return !new_commands_.empty() || !save_point_.has_value() || current_command_ != *save_point_;
@@ -191,16 +470,28 @@ JointChangeParentCommand::JointChangeParentCommand(urdf::JointNodePtr node,
       old_parent_(joint_ ? joint_->parent.lock() : nullptr),
       robot_(std::move(robot)) {}
 
-void JointChangeParentCommand::execute() {
+CommandResult JointChangeParentCommand::execute() {
     auto cur_parent = joint_ ? joint_->parent.lock() : nullptr;
-    if (!joint_ || !new_parent_ || !cur_parent || createsCycle(joint_, new_parent_)) {
+    if (!joint_ || !new_parent_ || !cur_parent) {
         applied_ = false;
-        return;
+        return CommandResult::Rejected("not_found", "Joint or parent link is missing.");
+    }
+    if (cur_parent == new_parent_) {
+        applied_ = false;
+        return CommandResult::Unchanged();
+    }
+    if (createsCycle(joint_, new_parent_)) {
+        applied_ = false;
+        return CommandResult::Rejected(
+            "cycle", fmt::format("Reparenting joint '{}' under '{}' would create a cycle.",
+                                 joint_->joint.name, new_parent_->link.name));
     }
     auto it = std::find(cur_parent->children.begin(), cur_parent->children.end(), joint_);
     if (it == cur_parent->children.end()) {
         applied_ = false;
-        return;
+        return CommandResult::Rejected(
+            "not_found",
+            fmt::format("Joint '{}' is not attached to its parent link.", joint_->joint.name));
     }
     old_parent_ = cur_parent;
     old_position_ = static_cast<size_t>(std::distance(cur_parent->children.begin(), it));
@@ -211,6 +502,7 @@ void JointChangeParentCommand::execute() {
     joint_->joint.parent = new_parent_->link.name;
     applied_ = true;
     if (robot_) robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void JointChangeParentCommand::undo() {
@@ -231,21 +523,26 @@ void JointChangeParentCommand::undo() {
     if (robot_) robot_->forwardKinematics();
 }
 
-// Returns base or a numbered "base_N" variant not present in existing.
-static std::string makeUniqueName(const std::string& base, const std::set<std::string>& existing) {
-    if (existing.count(base) == 0) return base;
-    for (int i = 1;; ++i) {
-        std::string candidate = fmt::format("{}_{}", base, i);
-        if (existing.count(candidate) == 0) return candidate;
-    }
-}
-
 CreateJointCommand::CreateJointCommand(const char* joint_name, urdf::LinkNodePtr parent,
                                        urdf::RobotPtr robot)
-    : joint_name_(joint_name), parent_(std::move(parent)), robot_(std::move(robot)) {}
+    : joint_name_(joint_name ? joint_name : "new_joint"),
+      parent_(std::move(parent)),
+      robot_(std::move(robot)) {}
 
-void CreateJointCommand::execute() {
-    if (!parent_ || !robot_ || attached_) return;
+CreateJointCommand::CreateJointCommand(urdf::JointNodePtr prebuilt_joint, urdf::LinkNodePtr parent,
+                                       urdf::RobotPtr robot, Shader shader)
+    : parent_(std::move(parent)),
+      new_joint_(std::move(prebuilt_joint)),
+      robot_(std::move(robot)),
+      shader_(shader) {}
+
+CommandResult CreateJointCommand::execute() {
+    if (!parent_ || !robot_) {
+        return CommandResult::Rejected("not_found", "Parent link or robot is missing.");
+    }
+    if (attached_) {
+        return CommandResult::Unchanged();
+    }
 
     if (!new_joint_) {
         std::set<std::string> link_names;
@@ -261,16 +558,51 @@ void CreateJointCommand::execute() {
             std::make_shared<urdf::LinkNode>(urdf::Link{new_link_name}, nullptr);
 
         // The joint and link form an inseparable parent-to-child tree edge.
-        new_joint_ = std::make_shared<urdf::JointNode>(
+        urdf::JointNodePtr candidate = std::make_shared<urdf::JointNode>(
             urdf::JointNode{urdf::Joint(resolved_joint_name.c_str(), parent_->link.name.c_str(),
                                         new_link_name.c_str(), "fixed"),
                             parent_, child});
-        child->parent = new_joint_;
+        child->parent = candidate;
+        if (auto err = validateAttachingSubtreeMimics(
+                *robot_, candidate,
+                fmt::format("Attaching joint '{}' would create a mimic cycle.",
+                            candidate->joint.name))) {
+            return *err;
+        }
+        new_joint_ = std::move(candidate);
+    } else {
+        if (!new_joint_->child) {
+            return CommandResult::Rejected("invalid_argument",
+                                           "Pre-built joint has no child link.");
+        }
+        if (auto err = validateAttachingSubtreeMimics(
+                *robot_, new_joint_,
+                fmt::format("Attaching joint '{}' would create a mimic cycle.",
+                            new_joint_->joint.name))) {
+            return *err;
+        }
+        new_joint_->parent = parent_;
+        new_joint_->joint.parent = parent_->link.name;
+        new_joint_->joint.child = new_joint_->child->link.name;
+        new_joint_->child->parent = new_joint_;
+
+        // Prepare GPU models on the detached child before publishing into the robot tree.
+        if (shouldSyncSubtreeGpu(robot_)) {
+            if (!gpu_built_) {
+                robot_->buildSubtreeGeometry(new_joint_->child,
+                                             shader_.id != 0 ? &shader_ : nullptr);
+                gpu_built_ = true;
+            } else {
+                robot_->updateSubtreeMaterials(new_joint_->child);
+            }
+        }
     }
 
+    saved_mimic_q_ = snapshotMimicPositions(*robot_);
     parent_->children.push_back(new_joint_);
     attached_ = true;
     robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void CreateJointCommand::undo() {
@@ -280,6 +612,7 @@ void CreateJointCommand::undo() {
         parent_->children.erase(it);
     }
     attached_ = false;
+    restoreMimicPositions(saved_mimic_q_);
     if (robot_) robot_->forwardKinematics();
 }
 
@@ -289,16 +622,23 @@ DeleteJointCommand::DeleteJointCommand(urdf::JointNodePtr joint, urdf::RobotPtr 
       robot_(std::move(robot)),
       position_(0) {}
 
-void DeleteJointCommand::execute() {
-    if (!parent_ || !joint_) return;
+CommandResult DeleteJointCommand::execute() {
+    if (!parent_ || !joint_) {
+        return CommandResult::Rejected("not_found", "Joint or its parent link is missing.");
+    }
     auto& children = parent_->children;
     auto it = std::find(children.begin(), children.end(), joint_);
-    if (it == children.end()) return;
+    if (it == children.end()) {
+        return CommandResult::Rejected(
+            "not_found",
+            fmt::format("Joint '{}' is not attached to the robot.", joint_->joint.name));
+    }
     position_ = static_cast<int>(std::distance(children.begin(), it));
     children.erase(it);
     deleted_ = true;
 
     if (robot_) robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void DeleteJointCommand::undo() {
@@ -316,71 +656,130 @@ void DeleteJointCommand::undo() {
 
 ChangeGeometryCommand::ChangeGeometryCommand(urdf::Geometry old_geometry,
                                              urdf::Geometry new_geometry, ModelTarget target,
-                                             urdf::RobotPtr robot, Shader shader)
+                                             urdf::RobotPtr robot, Shader shader,
+                                             bool skip_initial_cpu_mesh_validation)
     : old_geometry_(std::move(old_geometry)),
       new_geometry_(std::move(new_geometry)),
       target_(std::move(target)),
       robot_(std::move(robot)),
-      shader_(shader) {}
+      shader_(shader),
+      skip_initial_cpu_mesh_validation_(skip_initial_cpu_mesh_validation) {}
 
-void ChangeGeometryCommand::applyGeometry(const urdf::Geometry& geom) {
+CommandResult ChangeGeometryCommand::applyGeometry(const urdf::Geometry& geom, bool validate_mesh,
+                                                   bool skip_cpu_mesh_validation) {
     urdf::Geometry* geom_target = target_.geometry();
-    OwnedModel* slot = target_.model();
-    if (!geom_target || !slot) return;
-
-    // Generate replacement before releasing the old model so an exception leaves state intact.
-    OwnedModel replacement = urdf::generateGeometryModel(geom, target_.is_visual);
-    if (target_.is_visual) {
-        applyShaderToModel(replacement.raw(), shader_);
+    if (!geom_target) {
+        return CommandResult::Rejected("not_found", "Geometry target index is out of bounds.");
     }
 
-    *geom_target = geom;
-    *slot = std::move(replacement);
+    const auto* mesh = geom.as<urdf::Mesh>();
+    const bool must_validate_mesh = validate_mesh && mesh != nullptr && !mesh->filename.empty();
 
-    if (target_.is_visual && robot_) {
-        robot_->updateMaterial(target_.link);
+    const bool sync_gpu = target_.is_visual ? shouldSyncVisualGpu(robot_, target_.link)
+                                            : shouldSyncCollisionGpu(robot_, target_.link);
+    if (sync_gpu) {
+        OwnedModel* slot = target_.model();
+        if (!slot) {
+            return CommandResult::Rejected("not_found", "Render model slot is out of bounds.");
+        }
+        // Generate replacement before releasing the old model so failures leave state intact.
+        OwnedModel replacement = urdf::generateGeometryModel(geom, target_.is_visual);
+        if (must_validate_mesh && !hasRenderableGeometry(replacement)) {
+            return CommandResult::Rejected("load_failed",
+                                           fmt::format("Mesh file '{}' could not be loaded ('{}').",
+                                                       mesh->filename, mesh->resolved_path));
+        }
+        if (target_.is_visual) {
+            applyShaderToModel(replacement.raw(), shader_);
+        }
+        *geom_target = geom;
+        *slot = std::move(replacement);
+        if (target_.is_visual && robot_) {
+            robot_->updateMaterial(target_.link);
+        }
+    } else {
+        if (must_validate_mesh && !skip_cpu_mesh_validation &&
+            !urdf::validateCpuMeshFile(mesh->resolved_path)) {
+            return CommandResult::Rejected("load_failed",
+                                           fmt::format("Mesh file '{}' could not be loaded ('{}').",
+                                                       mesh->filename, mesh->resolved_path));
+        }
+        *geom_target = geom;
     }
+
     if (robot_) {
         robot_->forwardKinematics();
     }
+    return CommandResult::Applied();
 }
 
-void ChangeGeometryCommand::execute() { applyGeometry(new_geometry_); }
+CommandResult ChangeGeometryCommand::execute() {
+    if (const urdf::Geometry* cur = target_.geometry();
+        cur && *cur == new_geometry_ && old_geometry_ == new_geometry_) {
+        return CommandResult::Unchanged();
+    }
+    const bool skip_cpu = skip_initial_cpu_mesh_validation_;
+    skip_initial_cpu_mesh_validation_ = false;
+    return applyGeometry(new_geometry_, /*validate_mesh=*/true, skip_cpu);
+}
 
-void ChangeGeometryCommand::undo() { applyGeometry(old_geometry_); }
+void ChangeGeometryCommand::undo() { (void)applyGeometry(old_geometry_, /*validate_mesh=*/false); }
 
 CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
-                                         const Shader& shader)
-    : link_(std::move(link)), robot_(std::move(robot)), shader_(shader) {}
+                                         const Shader& shader,
+                                         std::optional<urdf::Visual> initial_visual)
+    : link_(std::move(link)),
+      robot_(std::move(robot)),
+      shader_(shader),
+      initial_visual_(std::move(initial_visual)) {}
 
-void CreateVisualCommand::execute() {
-    if (!link_) return;
-    if (!saved_visual_) {
-        saved_visual_ =
-            urdf::Visual{std::nullopt, std::nullopt, urdf::Geometry{urdf::Box{}}, std::nullopt};
+CommandResult CreateVisualCommand::execute() {
+    if (!link_) {
+        return CommandResult::Rejected("not_found", "Target link is missing.");
     }
-    OwnedModel model = urdf::generateGeometryModel(saved_visual_->geometry, /*is_visual=*/true);
-    applyShaderToModel(model.raw(), shader_);
-    link_->appendVisual(*saved_visual_, std::move(model));
+    if (!saved_visual_) {
+        if (initial_visual_) {
+            saved_visual_ = *initial_visual_;
+        } else {
+            saved_visual_ =
+                urdf::Visual{std::nullopt, std::nullopt, urdf::Geometry{urdf::Box{}}, std::nullopt};
+        }
+    }
+    if (shouldSyncVisualGpu(robot_, link_)) {
+        OwnedModel model = urdf::generateGeometryModel(saved_visual_->geometry, /*is_visual=*/true);
+        applyShaderToModel(model.raw(), shader_);
+        link_->appendVisual(*saved_visual_, std::move(model));
+        if (robot_) {
+            robot_->updateMaterial(link_);
+        }
+    } else {
+        link_->appendVisualData(*saved_visual_);
+    }
     if (robot_) {
-        robot_->updateMaterial(link_);
         robot_->forwardKinematics();
     }
+    return CommandResult::Applied();
 }
 
 void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
     saved_visual_ = link_->link.visual.back();
     link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
+    if (robot_) robot_->forwardKinematics();
 }
 
 DeleteVisualCommand::DeleteVisualCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot,
                                          Shader shader)
     : link_(std::move(link)), i_(i), shader_(shader), robot_(std::move(robot)) {}
 
-void DeleteVisualCommand::execute() {
-    if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.visual.size()) return;
-    old_visual_ = link_->link.visual[i_];
+CommandResult DeleteVisualCommand::execute() {
+    if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.visual.size()) {
+        deleted_ = false;
+        return CommandResult::Rejected("out_of_range",
+                                       fmt::format("Visual index {} is out of range.", i_));
+    }
+    old_visual_ = link_->link.visual[static_cast<size_t>(i_)];
+    had_model_ = static_cast<size_t>(i_) < link_->visual_models.size();
     if (shader_.id == 0) {
         if (const Model* existing = link_->visualModel(static_cast<size_t>(i_));
             existing && existing->materialCount > 0 && existing->materials != nullptr) {
@@ -388,13 +787,23 @@ void DeleteVisualCommand::execute() {
         }
     }
     link_->deleteVisual(i_);
+    deleted_ = true;
+    if (robot_) robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void DeleteVisualCommand::undo() {
-    if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.visual.size()) return;
-    OwnedModel model = urdf::generateGeometryModel(old_visual_.geometry, /*is_visual=*/true);
-    applyShaderToModel(model.raw(), shader_);
-    link_->insertVisual(static_cast<size_t>(i_), old_visual_, std::move(model));
+    if (!deleted_ || !link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.visual.size()) {
+        return;
+    }
+    if (had_model_ || shouldSyncVisualGpu(robot_, link_)) {
+        OwnedModel model = urdf::generateGeometryModel(old_visual_.geometry, /*is_visual=*/true);
+        applyShaderToModel(model.raw(), shader_);
+        link_->insertVisual(static_cast<size_t>(i_), old_visual_, std::move(model));
+    } else {
+        link_->insertVisualData(static_cast<size_t>(i_), old_visual_);
+    }
+    deleted_ = false;
     if (robot_) {
         robot_->forwardKinematics();
         robot_->updateMaterial(link_);
@@ -407,8 +816,10 @@ AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr link, urdf::RobotPtr 
       robot_(std::move(robot)),
       initial_collision_(std::move(initial_collision)) {}
 
-void AddCollisionCommand::execute() {
-    if (!link_) return;
+CommandResult AddCollisionCommand::execute() {
+    if (!link_) {
+        return CommandResult::Rejected("not_found", "Target link is missing.");
+    }
     if (!saved_collision_) {
         if (initial_collision_) {
             saved_collision_ = *initial_collision_;
@@ -417,72 +828,112 @@ void AddCollisionCommand::execute() {
                 urdf::Collision{std::nullopt, std::nullopt, urdf::Geometry{urdf::Box{}}};
         }
     }
-    link_->appendCollision(*saved_collision_, urdf::generateGeometryModel(
-                                                  saved_collision_->geometry, /*is_visual=*/false));
+    if (shouldSyncCollisionGpu(robot_, link_)) {
+        link_->appendCollision(*saved_collision_,
+                               urdf::generateGeometryModel(saved_collision_->geometry,
+                                                           /*is_visual=*/false));
+    } else {
+        link_->appendCollisionData(*saved_collision_);
+    }
     if (robot_) robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void AddCollisionCommand::undo() {
     if (!link_ || link_->link.collision.empty()) return;
     saved_collision_ = link_->link.collision.back();
     link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
+    if (robot_) robot_->forwardKinematics();
 }
 
 DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot)
     : link_(std::move(link)), i_(i), robot_(std::move(robot)) {}
 
-void DeleteCollisionCommand::execute() {
-    if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.collision.size()) return;
-    old_collision_ = link_->link.collision[i_];
+CommandResult DeleteCollisionCommand::execute() {
+    if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.collision.size()) {
+        deleted_ = false;
+        return CommandResult::Rejected("out_of_range",
+                                       fmt::format("Collision index {} is out of range.", i_));
+    }
+    old_collision_ = link_->link.collision[static_cast<size_t>(i_)];
+    had_model_ = static_cast<size_t>(i_) < link_->collision_models.size();
     link_->deleteCollision(i_);
+    deleted_ = true;
+    if (robot_) robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void DeleteCollisionCommand::undo() {
-    if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.collision.size()) return;
-    link_->insertCollision(
-        static_cast<size_t>(i_), old_collision_,
-        urdf::generateGeometryModel(old_collision_.geometry, /*is_visual=*/false));
+    if (!deleted_ || !link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.collision.size()) {
+        return;
+    }
+    if (had_model_ || shouldSyncCollisionGpu(robot_, link_)) {
+        link_->insertCollision(
+            static_cast<size_t>(i_), old_collision_,
+            urdf::generateGeometryModel(old_collision_.geometry, /*is_visual=*/false));
+    } else {
+        link_->insertCollisionData(static_cast<size_t>(i_), old_collision_);
+    }
+    deleted_ = false;
     if (robot_) robot_->forwardKinematics();
 }
 
 AddMaterialCommand::AddMaterialCommand(urdf::RobotPtr robot, urdf::Material material)
     : robot_(std::move(robot)), material_(std::move(material)) {}
 
-void AddMaterialCommand::execute() {
-    if (robot_) robot_->getMutableMaterials()[material_.name] = material_;
+CommandResult AddMaterialCommand::execute() {
+    if (!robot_) {
+        added_ = false;
+        return CommandResult::Rejected("not_found", "Robot is missing.");
+    }
+    if (material_.name.empty()) {
+        added_ = false;
+        return CommandResult::Rejected("invalid_argument", "Material name cannot be empty.");
+    }
+    auto& mats = robot_->getMutableMaterials();
+    if (mats.count(material_.name) > 0) {
+        added_ = false;
+        return CommandResult::Rejected(
+            "duplicate_name", fmt::format("Material '{}' already exists.", material_.name));
+    }
+    mats[material_.name] = material_;
+    if (material_.texture_file && !material_.texture_file->empty()) {
+        robot_->reloadTexture(material_.name);
+    }
+    robot_->refreshMaterialUsers(material_.name);
+    added_ = true;
+    return CommandResult::Applied();
 }
 
 void AddMaterialCommand::undo() {
-    if (robot_) robot_->getMutableMaterials().erase(material_.name);
+    if (!added_ || !robot_) return;
+    robot_->unloadTexture(material_.name);
+    robot_->getMutableMaterials().erase(material_.name);
+    robot_->refreshMaterialUsers(material_.name);
+    added_ = false;
 }
 
 DeleteMaterialCommand::DeleteMaterialCommand(urdf::RobotPtr robot, const std::string& name)
     : robot_(std::move(robot)), name_(name) {}
 
-void DeleteMaterialCommand::execute() {
+CommandResult DeleteMaterialCommand::execute() {
     if (!robot_) {
         deleted_ = false;
-        return;
+        return CommandResult::Rejected("not_found", "Robot is missing.");
     }
     auto& materials = robot_->getMutableMaterials();
     auto it = materials.find(name_);
     if (it == materials.end()) {
         deleted_ = false;
-        return;
+        return CommandResult::Rejected("not_found",
+                                       fmt::format("Material '{}' does not exist.", name_));
     }
     saved_material_ = it->second;
     materials.erase(it);
     robot_->unloadTexture(name_);
     deleted_ = true;
-    // Refresh affected links so unresolved material references use the fallback.
-    robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
-        for (const auto& vis : link->link.visual) {
-            if (vis.material_name && *vis.material_name == name_) {
-                robot_->updateMaterial(link);
-                break;
-            }
-        }
-    });
+    robot_->refreshMaterialUsers(name_);
+    return CommandResult::Applied();
 }
 
 void DeleteMaterialCommand::undo() {
@@ -490,33 +941,66 @@ void DeleteMaterialCommand::undo() {
     robot_->getMutableMaterials()[saved_material_.name] = saved_material_;
     robot_->reloadTexture(saved_material_.name);
     deleted_ = false;
-    // Restore the material appearance on every visual that references it.
-    robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
-        for (const auto& vis : link->link.visual) {
-            if (vis.material_name && *vis.material_name == name_) {
-                robot_->updateMaterial(link);
-                break;
-            }
-        }
-    });
+    robot_->refreshMaterialUsers(name_);
 }
 
 RenameLinkCommand::RenameLinkCommand(urdf::RobotPtr robot, urdf::LinkNodePtr link,
                                      const std::string& old_name, const std::string& new_name)
     : robot_(std::move(robot)), link_(std::move(link)), old_name_(old_name), new_name_(new_name) {}
 
-void RenameLinkCommand::renameLink(const std::string& from, const std::string& to) {
-    if (!robot_ || !link_) return;
-    link_->link.name = to;
-    robot_->forEveryJoint([&](const urdf::JointNodePtr& joint) {
-        if (joint->joint.parent == from) joint->joint.parent = to;
-        if (joint->joint.child == from) joint->joint.child = to;
+CommandResult RenameLinkCommand::execute() {
+    if (!robot_ || !link_) {
+        applied_ = false;
+        return CommandResult::Rejected("not_found", "Link or robot is missing.");
+    }
+    if (new_name_.empty()) {
+        applied_ = false;
+        return CommandResult::Rejected("invalid_argument", "Link name cannot be empty.");
+    }
+    if (old_name_ == new_name_) {
+        applied_ = false;
+        return CommandResult::Unchanged();
+    }
+    bool duplicate = false;
+    robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
+        if (l != link_ && l->link.name == new_name_) duplicate = true;
     });
+    if (duplicate) {
+        applied_ = false;
+        return CommandResult::Rejected("duplicate_name",
+                                       fmt::format("Link '{}' already exists.", new_name_));
+    }
+    modified_joints_.clear();
+    link_->link.name = new_name_;
+    robot_->forEveryJoint([&](const urdf::JointNodePtr& joint) {
+        ModifiedJointRef ref{joint, false, false};
+        if (joint->joint.parent == old_name_) {
+            joint->joint.parent = new_name_;
+            ref.parent_changed = true;
+        }
+        if (joint->joint.child == old_name_) {
+            joint->joint.child = new_name_;
+            ref.child_changed = true;
+        }
+        if (ref.parent_changed || ref.child_changed) {
+            modified_joints_.push_back(std::move(ref));
+        }
+    });
+    applied_ = true;
+    return CommandResult::Applied();
 }
 
-void RenameLinkCommand::execute() { renameLink(old_name_, new_name_); }
-
-void RenameLinkCommand::undo() { renameLink(new_name_, old_name_); }
+void RenameLinkCommand::undo() {
+    if (!applied_ || !link_) return;
+    link_->link.name = old_name_;
+    for (const ModifiedJointRef& ref : modified_joints_) {
+        if (!ref.joint) continue;
+        if (ref.parent_changed) ref.joint->joint.parent = old_name_;
+        if (ref.child_changed) ref.joint->joint.child = old_name_;
+    }
+    modified_joints_.clear();
+    applied_ = false;
+}
 
 RenameJointCommand::RenameJointCommand(urdf::RobotPtr robot, urdf::JointNodePtr joint,
                                        const std::string& old_name, const std::string& new_name)
@@ -525,19 +1009,80 @@ RenameJointCommand::RenameJointCommand(urdf::RobotPtr robot, urdf::JointNodePtr 
       old_name_(old_name),
       new_name_(new_name) {}
 
-void RenameJointCommand::renameJoint(const std::string& from, const std::string& to) {
-    if (!joint_ || !robot_) return;
-    joint_->joint.name = to;
+CommandResult RenameJointCommand::execute() {
+    if (!joint_ || !robot_) {
+        applied_ = false;
+        return CommandResult::Rejected("not_found", "Joint or robot is missing.");
+    }
+    if (new_name_.empty()) {
+        applied_ = false;
+        return CommandResult::Rejected("invalid_argument", "Joint name cannot be empty.");
+    }
+    if (old_name_ == new_name_) {
+        applied_ = false;
+        return CommandResult::Unchanged();
+    }
+    bool duplicate = false;
     robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
-        if (j->joint.mimic && j->joint.mimic->joint == from) {
-            j->joint.mimic->joint = to;
+        if (j != joint_ && j->joint.name == new_name_) duplicate = true;
+    });
+    if (duplicate) {
+        applied_ = false;
+        return CommandResult::Rejected("duplicate_name",
+                                       fmt::format("Joint '{}' already exists.", new_name_));
+    }
+
+    // Validate that renaming introduces neither a mimic cycle nor finite-float overflow (e.g., via
+    // a previously dangling mimic referencing new_name_).
+    std::map<std::string, float> post_q;
+    std::map<std::string, urdf::Mimic> post_mimics;
+    robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+        const std::string src = (j == joint_) ? new_name_ : j->joint.name;
+        if (post_q.count(src) == 0) {
+            post_q[src] = j->q;
+            if (const auto& mimic = j->joint.mimic; mimic && !mimic->joint.empty()) {
+                urdf::Mimic updated = *mimic;
+                if (updated.joint == old_name_) updated.joint = new_name_;
+                post_mimics[src] = std::move(updated);
+            }
         }
     });
+    if (auto err = validateMimicGraph(
+            post_q, post_mimics,
+            fmt::format("Renaming joint '{}' to '{}' would create a mimic cycle.", old_name_,
+                        new_name_))) {
+        applied_ = false;
+        return *err;
+    }
+
+    modified_mimics_.clear();
+    saved_mimic_q_ = snapshotMimicPositions(*robot_);
+    joint_->joint.name = new_name_;
+    robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+        if (j->joint.mimic && j->joint.mimic->joint == old_name_) {
+            j->joint.mimic->joint = new_name_;
+            modified_mimics_.push_back(j);
+        }
+    });
+    applied_ = true;
+    robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
-void RenameJointCommand::execute() { renameJoint(old_name_, new_name_); }
-
-void RenameJointCommand::undo() { renameJoint(new_name_, old_name_); }
+void RenameJointCommand::undo() {
+    if (!applied_ || !joint_) return;
+    joint_->joint.name = old_name_;
+    for (const urdf::JointNodePtr& j : modified_mimics_) {
+        if (!j) continue;
+        if (auto& mimic = j->joint.mimic) {
+            mimic->joint = old_name_;
+        }
+    }
+    modified_mimics_.clear();
+    restoreMimicPositions(saved_mimic_q_);
+    applied_ = false;
+    if (robot_) robot_->forwardKinematics();
+}
 
 UpdateMaterialTextureCommand::UpdateMaterialTextureCommand(
     urdf::RobotPtr robot, std::string material_name, std::optional<std::string> old_file,
@@ -551,79 +1096,188 @@ UpdateMaterialTextureCommand::UpdateMaterialTextureCommand(
       new_resolved_(std::move(new_resolved)),
       post_action_(std::move(post_action)) {}
 
-void UpdateMaterialTextureCommand::apply(const std::optional<std::string>& file,
-                                         const std::optional<std::string>& resolved) {
-    if (!robot_) return;
+CommandResult UpdateMaterialTextureCommand::apply(const std::optional<std::string>& file,
+                                                  const std::optional<std::string>& resolved) {
+    if (!robot_) {
+        return CommandResult::Rejected("not_found", "Robot is missing.");
+    }
     auto& mats = robot_->getMutableMaterials();
     auto it = mats.find(material_name_);
-    if (it == mats.end()) return;
+    if (it == mats.end()) {
+        return CommandResult::Rejected(
+            "not_found", fmt::format("Material '{}' does not exist.", material_name_));
+    }
+    const std::optional<std::string> prev_file = it->second.texture_file;
+    const std::optional<std::string> prev_resolved = it->second.resolved_texture_file;
     it->second.texture_file = file;
     it->second.resolved_texture_file = resolved;
-    robot_->reloadTexture(material_name_);
-    if (post_action_) post_action_();
+    try {
+        robot_->reloadTexture(material_name_);
+        if (post_action_) post_action_();
+    } catch (...) {
+        it->second.texture_file = prev_file;
+        it->second.resolved_texture_file = prev_resolved;
+        robot_->reloadTexture(material_name_);
+        throw;
+    }
+    return CommandResult::Applied();
 }
 
-void UpdateMaterialTextureCommand::execute() { apply(new_file_, new_resolved_); }
+CommandResult UpdateMaterialTextureCommand::execute() {
+    if (robot_) {
+        const auto& mats = robot_->getMaterials();
+        if (auto it = mats.find(material_name_);
+            it != mats.end() && old_file_ == new_file_ && old_resolved_ == new_resolved_ &&
+            it->second.texture_file == new_file_ &&
+            it->second.resolved_texture_file == new_resolved_) {
+            return CommandResult::Unchanged();
+        }
+    }
+    return apply(new_file_, new_resolved_);
+}
 
-void UpdateMaterialTextureCommand::undo() { apply(old_file_, old_resolved_); }
+void UpdateMaterialTextureCommand::undo() { (void)apply(old_file_, old_resolved_); }
 
 RenameMaterialCommand::RenameMaterialCommand(urdf::RobotPtr robot, const std::string& old_name,
                                              const std::string& new_name)
     : robot_(std::move(robot)), old_name_(old_name), new_name_(new_name) {}
 
-void RenameMaterialCommand::renameMaterial(const std::string& from, const std::string& to) {
-    if (!robot_) return;
+CommandResult RenameMaterialCommand::execute() {
+    if (!robot_) {
+        applied_ = false;
+        return CommandResult::Rejected("not_found", "Robot is missing.");
+    }
+    if (new_name_.empty()) {
+        applied_ = false;
+        return CommandResult::Rejected("invalid_argument", "Material name cannot be empty.");
+    }
     auto& materials = robot_->getMutableMaterials();
-    auto it = materials.find(from);
-    if (it == materials.end()) return;
-
+    auto it = materials.find(old_name_);
+    if (it == materials.end()) {
+        applied_ = false;
+        return CommandResult::Rejected("not_found",
+                                       fmt::format("Material '{}' does not exist.", old_name_));
+    }
+    if (old_name_ == new_name_) {
+        applied_ = false;
+        return CommandResult::Unchanged();
+    }
+    if (materials.count(new_name_) > 0) {
+        applied_ = false;
+        return CommandResult::Rejected("duplicate_name",
+                                       fmt::format("Material '{}' already exists.", new_name_));
+    }
     urdf::Material mat = it->second;
-    mat.name = to;
+    mat.name = new_name_;
     materials.erase(it);
-    materials[to] = mat;
-    robot_->renameTexture(from, to);
+    materials[new_name_] = mat;
+    robot_->renameTexture(old_name_, new_name_);
 
+    modified_visuals_.clear();
     robot_->forEveryLink([&](const urdf::LinkNodePtr& link) {
-        for (auto& vis : link->link.visual) {
-            if (vis.material_name && *vis.material_name == from) {
-                vis.material_name = to;
+        bool touched = false;
+        for (size_t i = 0; i < link->link.visual.size(); ++i) {
+            auto& vis = link->link.visual[i];
+            if (vis.material_name && *vis.material_name == old_name_) {
+                vis.material_name = new_name_;
+                modified_visuals_.emplace_back(link, i);
+                touched = true;
+            } else if (vis.material_name && *vis.material_name == new_name_) {
+                touched = true;
             }
         }
-        robot_->updateMaterial(link);
+        if (touched) {
+            robot_->updateMaterial(link);
+        }
     });
+    applied_ = true;
+    return CommandResult::Applied();
 }
 
-void RenameMaterialCommand::execute() { renameMaterial(old_name_, new_name_); }
-
-void RenameMaterialCommand::undo() { renameMaterial(new_name_, old_name_); }
+void RenameMaterialCommand::undo() {
+    if (!applied_ || !robot_) return;
+    auto& materials = robot_->getMutableMaterials();
+    auto it = materials.find(new_name_);
+    if (it != materials.end()) {
+        urdf::Material mat = it->second;
+        mat.name = old_name_;
+        materials.erase(it);
+        materials[old_name_] = mat;
+        robot_->renameTexture(new_name_, old_name_);
+    }
+    for (const auto& [link, idx] : modified_visuals_) {
+        if (link && idx < link->link.visual.size()) {
+            link->link.visual[idx].material_name = old_name_;
+        }
+    }
+    modified_visuals_.clear();
+    robot_->refreshMaterialUsers(old_name_);
+    robot_->refreshMaterialUsers(new_name_);
+    applied_ = false;
+}
 
 AttachSubtreeCommand::AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot,
                                            const Shader& shader)
     : source_(std::move(source)), robot_(std::move(robot)), shader_(shader) {}
 
-void AttachSubtreeCommand::execute() {
-    if (attached_ || !robot_) return;
+CommandResult AttachSubtreeCommand::execute() {
+    if (attached_) {
+        return CommandResult::Unchanged();
+    }
+    if (!robot_) {
+        return CommandResult::Rejected("not_found", "Robot is missing.");
+    }
 
     if (created_joint_) {
         // Redo reattaches the previously created subtree directly to its stored parent.
-        if (!attach_parent_) return;
+        if (!attach_parent_) {
+            return CommandResult::Rejected("not_found", "Attach parent link is missing.");
+        }
+        if (auto err = validateAttachingSubtreeMimics(
+                *robot_, created_joint_,
+                "Reattaching cloned/mirrored subtree would create a mimic cycle.")) {
+            return *err;
+        }
+        saved_mimic_q_ = snapshotMimicPositions(*robot_);
         attach_parent_->children.push_back(created_joint_);
         robot_->updateSubtreeMaterials(created_joint_->child);
     } else {
-        if (!source_) return;
+        if (!source_) {
+            return CommandResult::Rejected("not_found", "Source link is missing.");
+        }
         auto p_joint = source_->parent.lock();
-        if (!p_joint) return;
+        if (!p_joint) {
+            return CommandResult::Rejected("invalid_argument",
+                                           "Cannot clone or mirror the root link.");
+        }
         attach_parent_ = p_joint->parent.lock();
-        if (!attach_parent_) return;
+        if (!attach_parent_) {
+            return CommandResult::Rejected("not_found", "Source link parent is missing.");
+        }
 
-        created_joint_ = buildSubtree(source_, attach_parent_, robot_);
-        if (!created_joint_) return;
+        urdf::SubtreeCloneResult built = buildSubtree(source_, attach_parent_, robot_);
+        if (!built.joint) {
+            return CommandResult::Rejected("invalid_argument", "Failed to build cloned subtree.");
+        }
+        if (auto err = validateAttachingSubtreeMimics(
+                *robot_, built.joint,
+                "Cloning or mirroring this subtree would create a mimic cycle via an "
+                "existing mimic reference.")) {
+            return *err;
+        }
+        // Build GPU models before attaching so exceptions cannot leave a partial tree.
+        if (shouldSyncSubtreeGpu(robot_)) {
+            robot_->buildSubtreeGeometry(built.joint->child, &shader_);
+        }
+        saved_mimic_q_ = snapshotMimicPositions(*robot_);
+        clone_result_ = std::move(built);
+        created_joint_ = clone_result_.joint;
         attach_parent_->children.push_back(created_joint_);
-        robot_->buildSubtreeGeometry(created_joint_->child, &shader_);
     }
 
     attached_ = true;
     robot_->forwardKinematics();
+    return CommandResult::Applied();
 }
 
 void AttachSubtreeCommand::undo() {
@@ -634,6 +1288,7 @@ void AttachSubtreeCommand::undo() {
         children.erase(it);
     }
     attached_ = false;
+    restoreMimicPositions(saved_mimic_q_);
     if (robot_) {
         robot_->forwardKinematics();
     }
@@ -643,10 +1298,10 @@ CloneSubtreeCommand::CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPt
                                          const Shader& shader)
     : AttachSubtreeCommand(std::move(source), std::move(robot), shader) {}
 
-urdf::JointNodePtr CloneSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
-                                                     const urdf::LinkNodePtr& attach_parent,
-                                                     const urdf::RobotPtr& robot) {
-    return urdf::cloneSubtree(source, attach_parent, robot);
+urdf::SubtreeCloneResult CloneSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
+                                                           const urdf::LinkNodePtr& attach_parent,
+                                                           const urdf::RobotPtr& robot) {
+    return urdf::cloneSubtreeDetailed(source, attach_parent, robot);
 }
 
 MirrorSubtreeCommand::MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot,
@@ -654,10 +1309,10 @@ MirrorSubtreeCommand::MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::Robot
     : AttachSubtreeCommand(std::move(source), std::move(robot), shader),
       options_(std::move(options)) {}
 
-urdf::JointNodePtr MirrorSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
-                                                      const urdf::LinkNodePtr& attach_parent,
-                                                      const urdf::RobotPtr& robot) {
-    return urdf::mirrorSubtree(source, attach_parent, robot, options_);
+urdf::SubtreeCloneResult MirrorSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
+                                                            const urdf::LinkNodePtr& attach_parent,
+                                                            const urdf::RobotPtr& robot) {
+    return urdf::mirrorSubtreeDetailed(source, attach_parent, robot, options_);
 }
 
 UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(const std::string& new_filename,
@@ -680,8 +1335,25 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
                                             const std::string& resolved_path) {
     urdf::Geometry* geom = target_.geometry();
     urdf::Mesh* mesh = geom ? geom->as<urdf::Mesh>() : nullptr;
+    if (!mesh) return false;
+
+    const bool sync_gpu =
+        loader_ || (target_.is_visual ? shouldSyncVisualGpu(robot_, target_.link)
+                                      : shouldSyncCollisionGpu(robot_, target_.link));
+
+    if (!sync_gpu) {
+        if (!urdf::validateCpuMeshFile(resolved_path)) {
+            LOG_F(WARNING, "Mesh file could not be loaded: '%s'", resolved_path.c_str());
+            return false;
+        }
+        mesh->filename = filename;
+        mesh->resolved_path = resolved_path;
+        if (robot_) robot_->forwardKinematics();
+        return true;
+    }
+
     OwnedModel* slot = target_.model();
-    if (!slot || !mesh) return false;
+    if (!slot) return false;
 
     std::error_code ec;
     if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec)) {
@@ -697,18 +1369,7 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
         replacement = urdf::generateGeometryModel(candidate, target_.is_visual);
     }
 
-    bool has_geometry = false;
-    if (replacement->meshes != nullptr) {
-        for (int i = 0; i < replacement->meshCount; ++i) {
-            if (replacement->meshes[i].vertexCount > 0) {
-                has_geometry = true;
-                break;
-            }
-        }
-    }
-    const bool has_material = replacement->materialCount > 0 && replacement->materials != nullptr &&
-                              replacement->materials[0].maps != nullptr;
-    if (!has_geometry || !has_material) {
+    if (!hasRenderableGeometry(replacement)) {
         LOG_F(WARNING, "Mesh file could not be loaded: '%s'", resolved_path.c_str());
         return false;
     }
@@ -736,15 +1397,16 @@ void UpdateGeometryMeshCommand::restoreMetadataAndClearModel(const std::string& 
                                                              const std::string& resolved_path) {
     urdf::Geometry* geom = target_.geometry();
     urdf::Mesh* mesh = geom ? geom->as<urdf::Mesh>() : nullptr;
-    OwnedModel* slot = target_.model();
-    if (!slot || !mesh) return;
-    slot->reset();
+    if (!mesh) return;
+    if (OwnedModel* slot = target_.model()) {
+        slot->reset();
+    }
     mesh->filename = filename;
     mesh->resolved_path = resolved_path;
     if (robot_) robot_->forwardKinematics();
 }
 
-void UpdateGeometryMeshCommand::execute() {
+CommandResult UpdateGeometryMeshCommand::execute() {
     if (!ever_applied_) {
         std::string base_dir = robot_ ? robot_->getUrdfDir() : "";
         if (base_dir.empty() && !old_resolved_path_.empty()) {
@@ -752,18 +1414,27 @@ void UpdateGeometryMeshCommand::execute() {
         }
         new_resolved_path_ =
             new_filename_.empty() ? std::string{} : urdf::resolveFilePath(new_filename_, base_dir);
+        if (new_filename_ == old_filename_ && new_resolved_path_ == old_resolved_path_) {
+            applied_ = false;
+            return CommandResult::Unchanged();
+        }
     }
     if (replaceMesh(new_filename_, new_resolved_path_)) {
         applied_ = true;
         ever_applied_ = true;
-    } else if (ever_applied_) {
+        return CommandResult::Applied();
+    }
+    if (ever_applied_) {
         // Redo after the replacement file disappeared externally: still restore target metadata
         // and clear the stale model so history and dirty-state tracking stay symmetric with undo.
         restoreMetadataAndClearModel(new_filename_, new_resolved_path_);
         applied_ = true;
-    } else {
-        applied_ = false;
+        return CommandResult::Applied();
     }
+    applied_ = false;
+    return CommandResult::Rejected(
+        "load_failed", fmt::format("Mesh file '{}' could not be loaded ('{}').", new_filename_,
+                                   new_resolved_path_));
 }
 
 void UpdateGeometryMeshCommand::undo() {

@@ -5,11 +5,14 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
+
+using json = nlohmann::json;
 
 struct TempDir {
     std::filesystem::path path;
@@ -32,12 +35,13 @@ struct TempDir {
 
 }  // namespace
 
-TEST_CASE("cli::shouldRunHeadless detects CLI flags vs GUI launch") {
+TEST_CASE("cli::shouldRunHeadless routes GUI flags vs subcommands and CLI flags") {
     char prog[] = "urdf-editor";
     char file[] = "robot.urdf";
     char verbose[] = "-v";
     char level[] = "INFO";
-    char validate[] = "--validate";
+    char bridge[] = "--agent-bridge";
+    char validate[] = "validate";
     char help[] = "-h";
     char bogus[] = "-x";
 
@@ -47,13 +51,16 @@ TEST_CASE("cli::shouldRunHeadless detects CLI flags vs GUI launch") {
     char* gui_verbose[] = {prog, verbose, level, file};
     CHECK_FALSE(cli::shouldRunHeadless(4, gui_verbose));
 
+    char* gui_bridge[] = {prog, bridge, file};
+    CHECK_FALSE(cli::shouldRunHeadless(3, gui_bridge));
+
     char* headless_validate[] = {prog, validate, file};
     CHECK(cli::shouldRunHeadless(3, headless_validate));
 
     char* headless_help[] = {prog, help};
     CHECK(cli::shouldRunHeadless(2, headless_help));
 
-    // -v without a verbosity value before a headless flag must not swallow --validate.
+    // -v without a verbosity value before a subcommand must not swallow the subcommand.
     char* headless_bare_v[] = {prog, verbose, validate, file};
     CHECK(cli::shouldRunHeadless(4, headless_bare_v));
 
@@ -67,20 +74,21 @@ TEST_CASE("cli::runHeadless handles --help and usage errors") {
         std::ostringstream out;
         std::ostringstream err;
         CHECK(cli::runHeadless({"--help"}, out, err) == 0);
-        CHECK(out.str().find("--validate") != std::string::npos);
+        CHECK(out.str().find("validate") != std::string::npos);
+        CHECK(out.str().find("live <command>") != std::string::npos);
         CHECK(err.str().empty());
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--validate"}, out, err) == 2);
+        CHECK(cli::runHeadless({"validate"}, out, err) == 2);
         CHECK(err.str().find("missing input") != std::string::npos);
     }
     {
         std::ostringstream out;
         std::ostringstream err;
         CHECK(cli::runHeadless({"robot.urdf"}, out, err) == 2);
-        CHECK(err.str().find("at least one action") != std::string::npos);
+        CHECK(err.str().find("unknown command") != std::string::npos);
     }
     {
         std::ostringstream out;
@@ -91,44 +99,28 @@ TEST_CASE("cli::runHeadless handles --help and usage errors") {
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--stats", "--strict", "robot.urdf"}, out, err) == 2);
-        CHECK(err.str().find("--strict requires --validate") != std::string::npos);
+        CHECK(cli::runHeadless({"stats", "--pose", "", "robot.urdf"}, out, err) == 2);
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--stats", "--pose", "", "robot.urdf"}, out, err) == 2);
+        CHECK(cli::runHeadless({"stats", "--pose", "--strict", "robot.urdf"}, out, err) == 2);
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--pose", "--stats", "robot.urdf"}, out, err) == 2);
-    }
-    {
-        std::ostringstream out;
-        std::ostringstream err;
-        CHECK(cli::runHeadless({"--export-urdf", "--json", "robot.urdf"}, out, err) == 2);
-    }
-    {
-        std::ostringstream out;
-        std::ostringstream err;
-        CHECK(cli::runHeadless({"--validate", "--xacro-arg", "a=1", "robot.urdf"}, out, err) == 2);
+        CHECK(cli::runHeadless({"validate", "--xacro-arg", "a=1", "robot.urdf"}, out, err) == 2);
         CHECK(err.str().find(".xacro") != std::string::npos);
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--xacro-arg", "missing_equals", "a.xacro"}, out, err) == 2);
-    }
-    {
-        std::ostringstream out;
-        std::ostringstream err;
-        CHECK(cli::runHeadless({"--validate", "--export-urdf", "-", "a.urdf"}, out, err) == 2);
-        CHECK(err.str().find("cannot be combined") != std::string::npos);
+        CHECK(cli::runHeadless({"validate", "--xacro-arg", "missing_equals", "a.xacro"}, out,
+                               err) == 2);
     }
 }
 
-TEST_CASE("cli::runHeadless runs --validate, --stats, --self-collision, --pose, and --json") {
+TEST_CASE("cli::runHeadless runs validate, stats, self-collision, export-urdf, and --pose") {
     TempDir dir("urdf_editor_cli_test");
     const std::string urdf_xml = R"(
         <robot name="cli_bot">
@@ -169,26 +161,44 @@ TEST_CASE("cli::runHeadless runs --validate, --stats, --self-collision, --pose, 
         f << urdf_xml;
     }
 
-    // Refuse overwriting the input file via --export-urdf.
+    // Refuse overwriting the input file via export-urdf -o.
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--export-urdf", urdf_file.string(), urdf_file.string()}, out,
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o", urdf_file.string()}, out,
                                err) == 2);
         CHECK(err.str().find("must not overwrite") != std::string::npos);
     }
 
-    // At default pose (tip at x=1.0), base and tip do not collide -> exit 0.
+    // validate, stats, and default-pose self-collision all pass with exit 0.
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = cli::runHeadless(
-            {"--validate", "--stats", "--self-collision", urdf_file.string()}, out, err);
-        CHECK(rc == 0);
-        CHECK(err.str().empty());
-        CHECK(out.str().find("Validation: 0 error(s), 0 warning(s)") != std::string::npos);
-        CHECK(out.str().find("Links: 3  Joints: 2 (1 DOF)  Mass: 4.0000 kg") != std::string::npos);
-        CHECK(out.str().find("Self-collisions: 0") != std::string::npos);
+        CHECK(cli::runHeadless({"validate", urdf_file.string(), "--strict"}, out, err) == 0);
+        const json j = json::parse(out.str());
+        CHECK(j["ok"] == true);
+        CHECK(j["result"]["valid"] == true);
+        CHECK(j["result"]["errors"] == 0);
+        CHECK(j["result"]["warnings"] == 0);
+    }
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        CHECK(cli::runHeadless({"stats", urdf_file.string()}, out, err) == 0);
+        const json j = json::parse(out.str());
+        CHECK(j["result"]["robot"] == "cli_bot");
+        CHECK(j["result"]["links"] == 3);
+        CHECK(j["result"]["joints"] == 2);
+        CHECK(j["result"]["dof"] == 1);
+        CHECK(j["result"]["total_mass"].get<double>() == doctest::Approx(4.0));
+    }
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        CHECK(cli::runHeadless({"self-collision", urdf_file.string()}, out, err) == 0);
+        const json j = json::parse(out.str());
+        CHECK(j["result"]["collision_free"] == true);
+        CHECK(j["result"]["coverage"]["tested_pairs"] == 1);
     }
 
     // Apply pose YAML moving tip onto base (j2 = -1.0) -> self-collision detected -> exit 1!
@@ -200,17 +210,16 @@ TEST_CASE("cli::runHeadless runs --validate, --stats, --self-collision, --pose, 
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = cli::runHeadless({"--validate", "--stats", "--self-collision", "--json",
-                                         "--pose", pose_file.string(), urdf_file.string()},
-                                        out, err);
+        const int rc = cli::runHeadless(
+            {"self-collision", urdf_file.string(), "--pose", pose_file.string()}, out, err);
         CHECK(rc == 1);
-        CHECK(out.str().find("\"ok\": false") != std::string::npos);
-        CHECK(out.str().find("\"robot\": \"cli_bot\"") != std::string::npos);
-        CHECK(out.str().find("\"dof\": 1") != std::string::npos);
-        CHECK(out.str().find("\"complete\": true") != std::string::npos);
-        CHECK(out.str().find("\"count\": 1") != std::string::npos);
-        CHECK(out.str().find("\"base\"") != std::string::npos);
-        CHECK(out.str().find("\"tip\"") != std::string::npos);
+        const json j = json::parse(out.str());
+        CHECK(j["ok"] == true);
+        CHECK(j["result"]["collision_free"] == false);
+        CHECK(j["result"]["complete"] == true);
+        CHECK(j["result"]["count"] == 1);
+        CHECK(j["result"]["pairs"][0][0] == "base");
+        CHECK(j["result"]["pairs"][0][1] == "tip");
     }
 
     // Export URDF to stdout ('-') and to a separate file.
@@ -218,22 +227,22 @@ TEST_CASE("cli::runHeadless runs --validate, --stats, --self-collision, --pose, 
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--export-urdf", "-", urdf_file.string()}, out, err) == 0);
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o", "-"}, out, err) == 0);
         CHECK(out.str().find("<robot name=\"cli_bot\">") != std::string::npos);
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--export-urdf", exported.string(), urdf_file.string()}, out,
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o", exported.string()}, out,
                                err) == 0);
         CHECK(std::filesystem::exists(exported));
     }
 
-    // Bare -v before input file does not swallow the input path, and unmatched pose fails.
+    // Leading bare -v before subcommand works, and unmatched pose fails with exit 1.
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--validate", "-v", urdf_file.string()}, out, err) == 0);
+        CHECK(cli::runHeadless({"-v", "validate", urdf_file.string()}, out, err) == 0);
     }
     const std::filesystem::path bad_pose = dir.path / "bad_pose.yaml";
     {
@@ -243,12 +252,11 @@ TEST_CASE("cli::runHeadless runs --validate, --stats, --self-collision, --pose, 
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless(
-                  {"--self-collision", "--json", "--pose", bad_pose.string(), urdf_file.string()},
-                  out, err) == 1);
-        CHECK(err.str().find("matched") != std::string::npos);
-        CHECK(out.str().find("\"ok\": false") != std::string::npos);
-        CHECK(out.str().find("\"error\":") != std::string::npos);
+        CHECK(cli::runHeadless({"self-collision", urdf_file.string(), "--pose", bad_pose.string()},
+                               out, err) == 1);
+        const json j = json::parse(out.str());
+        CHECK(j["ok"] == false);
+        CHECK(j["error"]["code"] == "pose_failed");
     }
 }
 
@@ -270,13 +278,14 @@ TEST_CASE("cli::runHeadless fails on unreadable collision meshes and unknown joi
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--self-collision", "--json", missing_mesh_urdf.string()}, out,
-                               err) == 1);
-        CHECK(out.str().find("\"complete\": false") != std::string::npos);
-        CHECK(out.str().find("\"skipped_geometries\"") != std::string::npos);
+        CHECK(cli::runHeadless({"self-collision", missing_mesh_urdf.string()}, out, err) == 1);
+        const json j = json::parse(out.str());
+        CHECK(j["result"]["complete"] == false);
+        CHECK(j["result"]["collision_free"] == false);
+        CHECK_FALSE(j["result"]["skipped_geometries"].empty());
     }
 
-    // Unknown joint type is rejected at parse time (and returns JSON error when --json is set).
+    // Unknown joint type is rejected at parse time with structured JSON error.
     const std::filesystem::path bad_joint_urdf = dir.path / "bad_joint.urdf";
     {
         std::ofstream f(bad_joint_urdf);
@@ -292,13 +301,15 @@ TEST_CASE("cli::runHeadless fails on unreadable collision meshes and unknown joi
     {
         std::ostringstream out;
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--validate", "--strict", "--json", bad_joint_urdf.string()}, out,
-                               err) == 1);
-        CHECK(out.str().find("\"ok\": false") != std::string::npos);
-        CHECK(out.str().find("unknown joint type") != std::string::npos);
+        CHECK(cli::runHeadless({"validate", "--strict", bad_joint_urdf.string()}, out, err) == 1);
+        const json j = json::parse(out.str());
+        CHECK(j["ok"] == false);
+        CHECK(j["error"]["code"] == "load_failed");
+        CHECK(j["error"]["message"].get<std::string>().find("unknown joint type") !=
+              std::string::npos);
     }
 
-    // --validate --strict fails on warnings while plain --validate succeeds.
+    // validate --strict fails on warnings while plain validate succeeds.
     const std::filesystem::path warn_urdf = dir.path / "warn.urdf";
     {
         std::ofstream f(warn_urdf);
@@ -315,9 +326,9 @@ TEST_CASE("cli::runHeadless fails on unreadable collision meshes and unknown joi
     }
     {
         std::ostringstream out1, err1;
-        CHECK(cli::runHeadless({"--validate", warn_urdf.string()}, out1, err1) == 0);
+        CHECK(cli::runHeadless({"validate", warn_urdf.string()}, out1, err1) == 0);
         std::ostringstream out2, err2;
-        CHECK(cli::runHeadless({"--validate", "--strict", warn_urdf.string()}, out2, err2) == 1);
+        CHECK(cli::runHeadless({"validate", "--strict", warn_urdf.string()}, out2, err2) == 1);
     }
 }
 
@@ -345,11 +356,11 @@ TEST_CASE("cli::runHeadless guards pose overwrite, validates xacro-arg names, an
         f << pose_content;
     }
 
-    // --export-urdf must refuse to overwrite --pose (exact path and normalized relative alias).
+    // export-urdf -o must refuse to overwrite --pose (exact path and normalized relative alias).
     {
         std::ostringstream out, err;
-        CHECK(cli::runHeadless({"--pose", pose_path.string(), "--export-urdf", pose_path.string(),
-                                urdf_path.string()},
+        CHECK(cli::runHeadless({"export-urdf", urdf_path.string(), "--pose", pose_path.string(),
+                                "-o", pose_path.string()},
                                out, err) == 2);
         CHECK(err.str().find("overwrite") != std::string::npos);
         std::ifstream check_pose(pose_path);
@@ -360,8 +371,8 @@ TEST_CASE("cli::runHeadless guards pose overwrite, validates xacro-arg names, an
     {
         const std::filesystem::path alias_pose = dir.path / "." / "pose.yaml";
         std::ostringstream out, err;
-        CHECK(cli::runHeadless({"--pose", pose_path.string(), "--export-urdf", alias_pose.string(),
-                                urdf_path.string()},
+        CHECK(cli::runHeadless({"export-urdf", urdf_path.string(), "--pose", pose_path.string(),
+                                "-o", alias_pose.string()},
                                out, err) == 2);
         CHECK(err.str().find("overwrite") != std::string::npos);
     }
@@ -370,7 +381,7 @@ TEST_CASE("cli::runHeadless guards pose overwrite, validates xacro-arg names, an
     {
         const std::filesystem::path xacro_path = dir.path / "bot.urdf.xacro";
         std::ostringstream out, err;
-        CHECK(cli::runHeadless({"--validate", "--xacro-arg", "prefix:=left_", xacro_path.string()},
+        CHECK(cli::runHeadless({"validate", "--xacro-arg", "prefix:=left_", xacro_path.string()},
                                out, err) == 2);
         CHECK(err.str().find("--xacro-arg") != std::string::npos);
     }
@@ -387,7 +398,7 @@ TEST_CASE("cli::runHeadless guards pose overwrite, validates xacro-arg names, an
         std::ostringstream bad_out;
         bad_out.setstate(std::ios::badbit);
         std::ostringstream err;
-        CHECK(cli::runHeadless({"--stats", urdf_path.string()}, bad_out, err) == 1);
+        CHECK(cli::runHeadless({"stats", urdf_path.string()}, bad_out, err) == 1);
         CHECK(err.str().find("write output") != std::string::npos);
     }
 }

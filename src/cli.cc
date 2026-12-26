@@ -1,15 +1,27 @@
+#include <agent_ipc.h>
+#include <agent_protocol.h>
 #include <cli.h>
+#include <command.h>
 #include <editor_utils.h>
+#include <embedded_skill.h>
 #include <fmt/format.h>
 #include <robot.h>
 #include <xacro.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <loguru.hpp>
+#include <map>
+#include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -17,50 +29,9 @@
 
 namespace cli {
 
+using json = nlohmann::json;
+
 namespace {
-
-// Escapes input for safe embedding inside a JSON string literal.
-std::string jsonEscape(const std::string& input) {
-    std::string out;
-    out.reserve(input.size() + 8);
-    for (char ch : input) {
-        const auto c = static_cast<unsigned char>(ch);
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (c < 0x20) {
-                    out += fmt::format("\\u{:04x}", static_cast<unsigned int>(c));
-                } else {
-                    out.push_back(ch);
-                }
-                break;
-        }
-    }
-    return out;
-}
-
-// Returns v widened to double, or 0.0 when v is NaN or infinite (for valid JSON/text output).
-double finiteOrZero(float v) { return std::isfinite(v) ? static_cast<double>(v) : 0.0; }
 
 // Parses a loguru verbosity token such as "INFO", "WARNING", "OFF", or an integer ("2", "-1").
 std::optional<loguru::Verbosity> parseVerbosityToken(const std::string& token) {
@@ -70,16 +41,111 @@ std::optional<loguru::Verbosity> parseVerbosityToken(const std::string& token) {
         return named;
     }
     char* end = nullptr;
+    errno = 0;
     const long num = std::strtol(token.c_str(), &end, 10);
-    if (end != token.c_str() && *end == '\0' && num >= loguru::Verbosity_OFF &&
+    if (errno != ERANGE && end != token.c_str() && *end == '\0' && num >= loguru::Verbosity_OFF &&
         num <= loguru::Verbosity_MAX) {
         return static_cast<loguru::Verbosity>(num);
     }
     return std::nullopt;
 }
 
+bool isKnownSubcommand(const std::string& token) {
+    static const std::set<std::string> kSubcommands = {
+        "capabilities",    "live",
+        "skill",           "tree",
+        "get-robot",       "get-link",
+        "get-joint",       "get-materials",
+        "get-pose",        "get-transform",
+        "bounds",          "validate",
+        "stats",           "self-collision",
+        "export-urdf",     "rename-robot",
+        "add-joint",       "delete-link",
+        "delete-joint",    "reparent-joint",
+        "rename-link",     "rename-joint",
+        "clone-subtree",   "mirror-subtree",
+        "update-link",     "update-joint",
+        "compute-inertia", "fit-collision",
+        "material-add",    "material-update",
+        "material-rename", "material-delete",
+        "set-pose",        "batch",
+        "request",
+    };
+    return kSubcommands.count(token) > 0;
+}
+
+bool isMutatingSubcommand(const std::string& cmd) {
+    static const std::set<std::string> kMutating = {
+        "rename-robot",    "add-joint",       "delete-link",     "delete-joint",
+        "reparent-joint",  "rename-link",     "rename-joint",    "clone-subtree",
+        "mirror-subtree",  "update-link",     "update-joint",    "material-add",
+        "material-update", "material-rename", "material-delete", "batch",
+    };
+    return kMutating.count(cmd) > 0;
+}
+
+// Returns the operand arity (0 or 1) for command-specific flags so pass-1 headless option
+// splitting never mistakes a flag's value (e.g. `--link base_link`) for the input URDF path.
+int commandOptionArity(const std::string& cmd, const std::string& flag) {
+    if (flag == "--focus") return (cmd == "render") ? 1 : 0;
+    static const std::set<std::string> kValueFlags = {
+        "--args",     "--args-file",     "--link",       "--joint",
+        "--parent",   "--name",          "--child-link", "--type",
+        "--old-name", "--new-name",      "--axis",       "--xyz",
+        "--rpy",      "--find",          "--replace",    "--mirror-mesh-scale",
+        "--patch",    "--patch-file",    "--from",       "--index",
+        "--visual",   "--replace-index", "--mass",       "--shape",
+        "--rgba",     "--texture",       "--set",        "--yaml",
+        "--steps",    "--file",          "--view",       "--eye",
+        "--target",   "--overlays",      "--size",       "--xacro-arg",
+    };
+    return kValueFlags.count(flag) > 0 ? 1 : 0;
+}
+
+bool isUrdfOrXmlExtension(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".urdf" || ext == ".xml";
+}
+
+// Converts a relative path to an absolute path resolved against the CLI's current directory.
+std::string makeAbsolutePath(const std::string& path) {
+    if (path.empty() || path == "-") return path;
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(path), ec);
+    return ec ? path : abs.lexically_normal().string();
+}
+
+// Normalizes CLI-supplied relative filesystem operands inside a live request envelope (including
+// nested batch steps) against the CLI's current working directory before IPC forwarding.
+void normalizeLiveRequestPaths(json& obj) {
+    if (!obj.is_object() || !obj.contains("cmd") || !obj["cmd"].is_string() ||
+        !obj.contains("args") || !obj["args"].is_object()) {
+        return;
+    }
+    const std::string cmd = obj["cmd"].get<std::string>();
+    json& args = obj["args"];
+    if ((cmd == "open" || cmd == "save") && args.contains("path") && args["path"].is_string()) {
+        const std::string p = args["path"].get<std::string>();
+        if (!p.empty()) args["path"] = makeAbsolutePath(p);
+    } else if (cmd == "render" && args.contains("output") && args["output"].is_string()) {
+        const std::string p = args["output"].get<std::string>();
+        if (!p.empty()) args["output"] = makeAbsolutePath(p);
+    } else if (cmd == "export-urdf" && args.contains("target_dir") &&
+               args["target_dir"].is_string()) {
+        const std::string p = args["target_dir"].get<std::string>();
+        if (!p.empty()) args["target_dir"] = makeAbsolutePath(p);
+    } else if (cmd == "batch" && args.contains("commands") && args["commands"].is_array()) {
+        for (auto& step : args["commands"]) {
+            normalizeLiveRequestPaths(step);
+        }
+    }
+}
+
 // Returns true if paths a and b refer to the same file on disk (including symlinks/hardlinks).
 bool pathsResolveToSameFile(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a == "-" || b == "-") return false;
     std::error_code ec;
     const std::filesystem::path pa(a);
     const std::filesystem::path pb(b);
@@ -96,41 +162,6 @@ bool pathsResolveToSameFile(const std::string& a, const std::string& b) {
     return pa.lexically_normal() == pb.lexically_normal();
 }
 
-// Parsed headless CLI flags and file operands.
-struct Options {
-    bool help = false;
-    std::optional<loguru::Verbosity> verbosity;
-    bool validate = false;
-    bool strict = false;
-    bool stats = false;
-    bool self_collision = false;
-    bool json = false;
-    std::string input_file;
-    std::string pose_file;
-    std::string export_urdf;
-    std::vector<std::pair<std::string, std::string>> xacro_args;
-};
-
-// Aggregated validation, statistics, and self-collision results for one headless run.
-struct ReportData {
-    std::vector<urdf::ValidationMessage> validation_msgs;
-    size_t error_count = 0;
-    size_t warning_count = 0;
-    urdf::RobotStats stats;
-    urdf::Robot::CenterOfMass com;
-    urdf::SelfCollisionReport collision_report;
-
-    // Returns true when validation found no errors (and no warnings when strict is enabled).
-    bool validationOk(bool strict) const {
-        return error_count == 0 && (!strict || warning_count == 0);
-    }
-
-    // Returns true when no self-collisions occurred and no collision geometries were skipped.
-    bool selfCollisionOk() const {
-        return collision_report.pairs.empty() && collision_report.skipped_geometries.empty();
-    }
-};
-
 // Returns true when val is empty or looks like another flag instead of an option operand.
 bool isMissingOptionOperand(const std::string& val, bool allow_dash) {
     if (val.empty()) return true;
@@ -138,134 +169,168 @@ bool isMissingOptionOperand(const std::string& val, bool allow_dash) {
     return val[0] == '-';
 }
 
-// Parses headless CLI flags from args into opt. Returns 0 on success or 2 on usage error.
-int parseOptions(const std::vector<std::string>& args, Options& opt, std::ostream& err) {
-    for (size_t i = 0; i < args.size(); ++i) {
-        const std::string& arg = args[i];
-        if (arg == "-h" || arg == "--help") {
-            opt.help = true;
-            return 0;
-        }
-        if (arg == "-v") {
-            if (i + 1 < args.size()) {
-                if (const auto parsed_v = parseVerbosityToken(args[i + 1])) {
-                    opt.verbosity = parsed_v;
-                    ++i;
-                    continue;
-                }
-            }
-            opt.verbosity = loguru::Verbosity_INFO;
-            continue;
-        }
-        if (arg == "--validate") {
-            opt.validate = true;
-        } else if (arg == "--strict") {
-            opt.strict = true;
-        } else if (arg == "--stats") {
-            opt.stats = true;
-        } else if (arg == "--self-collision") {
-            opt.self_collision = true;
-        } else if (arg == "--json") {
-            opt.json = true;
-        } else if (arg == "--pose") {
-            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], false)) {
-                err << "Error: --pose requires a non-empty file path.\n";
-                return 2;
-            }
-            opt.pose_file = args[++i];
-        } else if (arg == "--export-urdf") {
-            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], true)) {
-                err << "Error: --export-urdf requires a non-empty output path (or '-' for "
-                       "stdout).\n";
-                return 2;
-            }
-            opt.export_urdf = args[++i];
-        } else if (arg == "--xacro-arg") {
-            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], false)) {
-                err << "Error: --xacro-arg requires a name=value argument.\n";
-                return 2;
-            }
-            const std::string& kv = args[++i];
-            const size_t eq = kv.find('=');
-            const std::string name = (eq != std::string::npos) ? kv.substr(0, eq) : "";
-            if (eq == std::string::npos || name.empty() || name[0] == '-' ||
-                name.find(':') != std::string::npos) {
-                err << "Error: --xacro-arg expects a valid name=value, got '" << kv << "'.\n";
-                return 2;
-            }
-            opt.xacro_args.emplace_back(name, kv.substr(eq + 1));
-        } else if (!arg.empty() && arg[0] == '-') {
-            err << "Error: unknown option '" << arg << "'. Use --help for usage.\n";
-            return 2;
-        } else {
-            if (!opt.input_file.empty()) {
-                err << "Error: multiple input files specified ('" << opt.input_file << "' and '"
-                    << arg << "').\n";
-                return 2;
-            }
-            opt.input_file = arg;
-        }
-    }
-
-    if (opt.input_file.empty()) {
-        err << "Error: missing input URDF or .xacro file.\n";
-        return 2;
-    }
-    const bool has_report_action = opt.validate || opt.stats || opt.self_collision;
-    if (!has_report_action && opt.export_urdf.empty()) {
-        err << "Error: specify at least one action (--validate, --stats, --self-collision, or "
-               "--export-urdf).\n";
-        return 2;
-    }
-    if (opt.strict && !opt.validate) {
-        err << "Error: --strict requires --validate.\n";
-        return 2;
-    }
-    if (!opt.xacro_args.empty() && !editor::isXacroPath(opt.input_file)) {
-        err << "Error: --xacro-arg can only be used with a .xacro input file.\n";
-        return 2;
-    }
-    if (opt.export_urdf == "-" && (has_report_action || opt.json)) {
-        err << "Error: --export-urdf - cannot be combined with --validate, --stats, "
-               "--self-collision, or --json (stdout would mix XML and report output).\n";
-        return 2;
-    }
-    if (!opt.export_urdf.empty() && opt.export_urdf != "-") {
-        for (const std::string* input_path : {&opt.input_file, &opt.pose_file}) {
-            if (!input_path->empty() && pathsResolveToSameFile(*input_path, opt.export_urdf)) {
-                err << "Error: --export-urdf output path must not overwrite the input file '"
-                    << *input_path << "'.\n";
-                return 2;
-            }
-        }
+// Flushes out and reports a write error on err if the stream failed.
+int flushOutput(std::ostream& out, std::ostream& err) {
+    out.flush();
+    if (!out.good()) {
+        err << "Error: failed to write output.\n";
+        return 1;
     }
     return 0;
 }
 
-// Writes a runtime error to err and, when --json is active, emits a structured JSON error payload.
-void reportRuntimeError(const Options& opt, const std::string& message, std::ostream& out,
-                        std::ostream& err) {
-    err << "Error: " << message << '\n';
-    if (opt.json) {
-        out << "{\n"
-            << "  \"ok\": false,\n"
-            << "  \"file\": \"" << jsonEscape(opt.input_file) << "\",\n"
-            << "  \"error\": \"" << jsonEscape(message) << "\"\n"
-            << "}\n";
+// Reads text from a file path, or from `in` (defaulting to std::cin) when path == "-".
+bool readTextFromPathOrStdin(const std::string& path, std::istream* in, std::string& out_text,
+                             std::string& err_msg) {
+    if (path == "-") {
+        std::istream& src = in ? *in : std::cin;
+        std::ostringstream ss;
+        ss << src.rdbuf();
+        out_text = ss.str();
+        return true;
     }
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) {
+        err_msg = fmt::format("Could not open '{}'.", path);
+        return false;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out_text = ss.str();
+    return true;
 }
 
-// Loads a URDF or expands a .xacro input file for headless inspection; returns nullptr on failure.
-urdf::RobotPtr loadRobotForCli(const Options& opt, std::string& error_out) {
-    if (editor::isXacroPath(opt.input_file)) {
-        const urdf::XacroResult xres = urdf::expandXacroFile(opt.input_file, opt.xacro_args);
+// Parses a CLI JSON fragment using the exact same strict rules as the protocol dispatcher
+// (no duplicate keys, bounded depth, no NUL bytes, no numeric overflow).
+bool parseStrictJsonArg(const std::string& raw, const char* label, json& out, std::ostream& err) {
+    std::string strict_err;
+    if (!agent::validateStrictJson(raw, strict_err)) {
+        err << "Error: invalid JSON in " << label << ": " << strict_err << '\n';
+        return false;
+    }
+    try {
+        out = json::parse(raw);
+    } catch (const std::exception& e) {
+        err << "Error: invalid JSON in " << label << ": " << e.what() << '\n';
+        return false;
+    }
+    return true;
+}
+
+bool parseCsvDoubles(const std::string& s, size_t expected_count, json& out_arr) {
+    std::vector<double> vals;
+    std::istringstream iss(s);
+    iss.imbue(std::locale::classic());
+    std::string tok;
+    while (std::getline(iss, tok, ',')) {
+        tok = editor::trimWhitespace(tok);
+        if (tok.empty()) return false;
+        std::istringstream num(tok);
+        num.imbue(std::locale::classic());
+        double v = 0.0;
+        char extra = '\0';
+        if (!(num >> v) || (num >> extra) || !std::isfinite(v)) return false;
+        vals.push_back(v);
+    }
+    if (vals.size() != expected_count) return false;
+    out_arr = vals;
+    return true;
+}
+
+bool parseSingleDouble(const std::string& s, double& out) {
+    std::istringstream num(editor::trimWhitespace(s));
+    num.imbue(std::locale::classic());
+    char extra = '\0';
+    return (num >> out) && !(num >> extra) && std::isfinite(out);
+}
+
+bool parseSingleInt64(const std::string& s, int64_t& out) {
+    const std::string trimmed = editor::trimWhitespace(s);
+    if (trimmed.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(trimmed.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    out = static_cast<int64_t>(val);
+    return true;
+}
+
+bool parseBoolFlagValue(const std::string& s, bool& out) {
+    if (s == "true" || s == "1" || s == "yes") {
+        out = true;
+        return true;
+    }
+    if (s == "false" || s == "0" || s == "no") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parseKeyValueArg(const std::string& kv, std::string& key, std::string& val,
+                      bool reject_colon) {
+    const size_t eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0) return false;
+    key = kv.substr(0, eq);
+    if (key[0] == '-' || (reject_colon && key.find(':') != std::string::npos)) return false;
+    val = kv.substr(eq + 1);
+    return true;
+}
+
+// Evaluates both envelope ok and semantic check predicates (validate.valid,
+// self-collision.collision_free) across top-level responses and all batch steps.
+bool responsePassesSemanticChecks(const json& resp) {
+    if (!resp.is_object() || !resp.contains("ok") || !resp["ok"].is_boolean() ||
+        !resp["ok"].get<bool>()) {
+        return false;
+    }
+    if (!resp.contains("cmd") || !resp["cmd"].is_string() || !resp.contains("result") ||
+        !resp["result"].is_object()) {
+        return true;
+    }
+    const std::string cmd = resp["cmd"].get<std::string>();
+    const json& result = resp["result"];
+    auto checkOne = [](const std::string& c, const json& r) -> bool {
+        if (!r.is_object()) return true;
+        if (c == "validate") {
+            return r.contains("valid") && r["valid"].is_boolean() && r["valid"].get<bool>();
+        }
+        if (c == "self-collision") {
+            return r.contains("collision_free") && r["collision_free"].is_boolean() &&
+                   r["collision_free"].get<bool>();
+        }
+        return true;
+    };
+    if (!checkOne(cmd, result)) return false;
+    if (cmd == "batch" && result.contains("steps") && result["steps"].is_array()) {
+        for (const auto& step : result["steps"]) {
+            if (!step.is_object()) continue;
+            if (!step.contains("ok") || !step["ok"].is_boolean() || !step["ok"].get<bool>()) {
+                return false;
+            }
+            if (step.contains("cmd") && step["cmd"].is_string() && step.contains("result")) {
+                if (!checkOne(step["cmd"].get<std::string>(), step["result"])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Loads a URDF or expands a .xacro input file for headless commands; returns nullptr on failure.
+urdf::RobotPtr loadRobotFromDisk(const std::string& input_file,
+                                 const std::vector<std::pair<std::string, std::string>>& xacro_args,
+                                 std::string& error_out) {
+    if (editor::isXacroPath(input_file)) {
+        const urdf::XacroResult xres = urdf::expandXacroFile(input_file, xacro_args);
         if (!xres.ok) {
             error_out = xres.error;
             return nullptr;
         }
         std::error_code dir_ec;
-        const std::filesystem::path abs_in = std::filesystem::absolute(opt.input_file, dir_ec);
-        const std::string urdf_dir = (!dir_ec ? abs_in : std::filesystem::path(opt.input_file))
+        const std::filesystem::path abs_in = std::filesystem::absolute(input_file, dir_ec);
+        const std::string urdf_dir = (!dir_ec ? abs_in : std::filesystem::path(input_file))
                                          .parent_path()
                                          .lexically_normal()
                                          .string();
@@ -277,7 +342,7 @@ urdf::RobotPtr loadRobotForCli(const Options& opt, std::string& error_out) {
         return *res.value;
     }
 
-    auto res = urdf::buildRobot(opt.input_file.c_str());
+    auto res = urdf::buildRobot(input_file.c_str());
     if (!res.value) {
         error_out = res.error;
         return nullptr;
@@ -315,128 +380,1000 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
     return true;
 }
 
-// Serializes the requested validation, stats, and self-collision results to out as JSON.
-void writeJsonReport(const Options& opt, const urdf::Robot& robot, const ReportData& data, bool ok,
-                     std::ostream& out) {
-    out << "{\n"
-        << "  \"ok\": " << (ok ? "true" : "false") << ",\n"
-        << "  \"file\": \"" << jsonEscape(opt.input_file) << "\",\n"
-        << "  \"robot\": \"" << jsonEscape(robot.getName()) << "\"";
-
-    if (opt.validate) {
-        out << ",\n  \"validation\": {\n"
-            << "    \"ok\": " << (data.validationOk(opt.strict) ? "true" : "false") << ",\n"
-            << "    \"errors\": " << data.error_count << ",\n"
-            << "    \"warnings\": " << data.warning_count << ",\n"
-            << "    \"messages\": [";
-        for (size_t i = 0; i < data.validation_msgs.size(); ++i) {
-            const auto& m = data.validation_msgs[i];
-            out << (i == 0 ? "\n" : ",\n") << "      {\"level\": \""
-                << (m.level == urdf::ValidationMessage::kError ? "error" : "warning")
-                << "\", \"message\": \"" << jsonEscape(m.message) << "\"}";
-        }
-        out << (data.validation_msgs.empty() ? "]\n  }" : "\n    ]\n  }");
-    }
-
-    if (opt.stats) {
-        out << ",\n  \"stats\": {\n"
-            << "    \"links\": " << data.stats.link_count << ",\n"
-            << "    \"joints\": " << data.stats.joint_count << ",\n"
-            << "    \"dof\": " << data.stats.dof_count << ",\n"
-            << fmt::format("    \"total_mass\": {:.6f},\n", finiteOrZero(data.stats.total_mass));
-        if (data.com.total_mass > 0.0F) {
-            out << fmt::format("    \"center_of_mass\": [{:.6f}, {:.6f}, {:.6f}],\n",
-                               finiteOrZero(data.com.position.x), finiteOrZero(data.com.position.y),
-                               finiteOrZero(data.com.position.z));
-        } else {
-            out << "    \"center_of_mass\": null,\n";
-        }
-        out << "    \"has_bounds\": " << (data.stats.has_bounds ? "true" : "false") << ",\n";
-        if (data.stats.has_bounds) {
-            out << fmt::format("    \"bounds_size\": [{:.6f}, {:.6f}, {:.6f}]\n",
-                               finiteOrZero(data.stats.bounds_size.x),
-                               finiteOrZero(data.stats.bounds_size.y),
-                               finiteOrZero(data.stats.bounds_size.z));
-        } else {
-            out << "    \"bounds_size\": null\n";
-        }
-        out << "  }";
-    }
-
-    if (opt.self_collision) {
-        const auto& pairs = data.collision_report.pairs;
-        const auto& skipped = data.collision_report.skipped_geometries;
-        out << ",\n  \"self_collisions\": {\n"
-            << "    \"ok\": " << (data.selfCollisionOk() ? "true" : "false") << ",\n"
-            << "    \"complete\": " << (skipped.empty() ? "true" : "false") << ",\n"
-            << "    \"count\": " << pairs.size() << ",\n"
-            << "    \"pairs\": [";
-        for (size_t i = 0; i < pairs.size(); ++i) {
-            const std::string a = pairs[i].link_a ? pairs[i].link_a->link.name : "";
-            const std::string b = pairs[i].link_b ? pairs[i].link_b->link.name : "";
-            out << (i == 0 ? "\n" : ",\n") << "      [\"" << jsonEscape(a) << "\", \""
-                << jsonEscape(b) << "\"]";
-        }
-        out << (pairs.empty() ? "],\n" : "\n    ],\n");
-        out << "    \"skipped_geometries\": [";
-        for (size_t i = 0; i < skipped.size(); ++i) {
-            out << (i == 0 ? "\n" : ",\n") << "      \"" << jsonEscape(skipped[i]) << "\"";
-        }
-        out << (skipped.empty() ? "]\n  }" : "\n    ]\n  }");
-    }
-
-    out << "\n}\n";
+void printLiveUsage(std::ostream& out) {
+    out << "Usage: urdf-editor live <command> [options]\n\n"
+        << "Target selection:\n"
+        << "  --pid <pid>               Target a specific GUI PID (or set URDF_EDITOR_PID)\n"
+        << "  --match-file <path>       Match instance with this file open (fails if unmatched)\n"
+        << "  --timeout-ms <ms>         IPC timeout in milliseconds (default 10000)\n"
+        << "  --expected-doc <id>       Fail with 'conflict' if active document_id differs\n"
+        << "  --expected-rev <N>        Fail with 'conflict' if active document_revision "
+           "differs\n\n"
+        << "Discovery & session commands:\n"
+        << "  live list                 List running agent-bridge GUI instances\n"
+        << "  live status               Inspect open file, dirty flag, selection, revisions\n"
+        << "  live new [--name N] [--discard-unsaved]\n"
+        << "  live open <path> [--xacro-arg k=v] [--discard-unsaved]\n"
+        << "  live reload [--discard-unsaved]\n"
+        << "  live save [path | -o path] [--ignore-warnings] [--overwrite]\n"
+        << "  live undo [--steps N] | live redo [--steps N]\n"
+        << "  live select (--link L | --joint J | --none) [--focus]\n"
+        << "  live render -o <out.png> [--overwrite] [--view "
+           "iso|front|back|left|right|top|bottom]\n"
+        << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--focus L]\n"
+        << "              [--overlays visuals,collisions,frames,inertials,grid,xray] [--size "
+           "WxH]\n\n"
+        << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
+        << "Use `--args <json>` or `--args-file <path|->` to pass arbitrary structured JSON "
+           "args.\n";
 }
 
-// Writes human-readable validation, stats, and self-collision results to out.
-void writeTextReport(const Options& opt, const urdf::Robot& robot, const ReportData& data,
-                     std::ostream& out) {
-    if (opt.validate) {
-        for (const auto& msg : data.validation_msgs) {
-            out << (msg.level == urdf::ValidationMessage::kError ? "[ERROR] " : "[WARNING] ")
-                << msg.message << '\n';
+// Parses typed flags for a subcommand into `args_json`. Returns 0 on success, 2 on usage error.
+int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>& tokens,
+                         json& args_json, std::istream* in, std::ostream& err,
+                         bool allow_positional_path_for_open_save,
+                         std::vector<std::string>* referenced_input_files = nullptr) {
+    args_json = json::object();
+    json pose_joints = json::object();
+    json xacro_args = json::array();
+    bool has_pose_joints = false;
+
+    auto trackInput = [&](const std::string& p) {
+        if (referenced_input_files && !p.empty() && p != "-") {
+            referenced_input_files->push_back(p);
         }
-        out << fmt::format("Validation: {} error(s), {} warning(s)\n", data.error_count,
-                           data.warning_count);
+    };
+
+    static const std::map<std::string, const char*> kStringFlags = {
+        {"--link", "link"},
+        {"--joint", "joint"},
+        {"--parent", "parent"},
+        {"--name", "name"},
+        {"--child-link", "child_link"},
+        {"--type", "type"},
+        {"--old-name", "old_name"},
+        {"--new-name", "new_name"},
+        {"--find", "find"},
+        {"--replace", "replace"},
+        {"--from", "from"},
+        {"--shape", "shape"},
+        {"--view", "view"},
+    };
+    static const std::map<std::string, std::pair<const char*, bool>> kBoolFlags = {
+        {"--preserve-world", {"preserve_world_transform", true}},
+        {"--strict", {"strict", true}},
+        {"--apply", {"apply", true}},
+        {"--reset", {"reset", true}},
+        {"--no-clamp", {"clamp", false}},
+        {"--discard-unsaved", {"discard_unsaved", true}},
+        {"--ignore-warnings", {"ignore_warnings", true}},
+        {"--overwrite", {"overwrite", true}},
+        {"--none", {"none", true}},
+    };
+    static const std::map<std::string, const char*> kUintFlags = {
+        {"--index", "index"},
+        {"--visual", "visual_index"},
+        {"--replace-index", "replace_index"},
+        {"--steps", "steps"},
+    };
+
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& tok = tokens[i];
+        auto needVal = [&](const char* flag) -> std::optional<std::string> {
+            if (i + 1 >= tokens.size()) {
+                err << "Error: " << flag << " requires a value.\n";
+                return std::nullopt;
+            }
+            return tokens[++i];
+        };
+
+        if (auto sit = kStringFlags.find(tok); sit != kStringFlags.end()) {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            args_json[sit->second] = *v;
+        } else if (auto bit = kBoolFlags.find(tok); bit != kBoolFlags.end()) {
+            args_json[bit->second.first] = bit->second.second;
+        } else if (auto uit = kUintFlags.find(tok); uit != kUintFlags.end()) {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            int64_t n = 0;
+            if (!parseSingleInt64(*v, n) || n < 0) {
+                err << "Error: " << tok << " expects a non-negative integer.\n";
+                return 2;
+            }
+            args_json[uit->second] = n;
+        } else if (tok == "--args" || tok == "--args-file") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            std::string raw = *v;
+            if (tok == "--args-file") {
+                trackInput(*v);
+                std::string rerr;
+                if (!readTextFromPathOrStdin(*v, in, raw, rerr)) {
+                    err << "Error: " << rerr << '\n';
+                    return 2;
+                }
+            }
+            json parsed;
+            if (!parseStrictJsonArg(raw, tok.c_str(), parsed, err)) return 2;
+            if (!parsed.is_object()) {
+                err << "Error: " << tok << " must contain a JSON object.\n";
+                return 2;
+            }
+            args_json.update(parsed);
+        } else if (tok == "--axis") {
+            auto v = needVal("--axis");
+            if (!v) return 2;
+            if (cmd == "mirror-subtree") {
+                args_json["axis"] = *v;
+            } else {
+                json arr;
+                if (!parseCsvDoubles(*v, 3, arr)) {
+                    err << "Error: --axis expects x,y,z numbers.\n";
+                    return 2;
+                }
+                args_json["axis"] = std::move(arr);
+            }
+        } else if (tok == "--xyz" || tok == "--rpy") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            json arr;
+            if (!parseCsvDoubles(*v, 3, arr)) {
+                err << "Error: " << tok << " expects 3 comma-separated numbers.\n";
+                return 2;
+            }
+            if (!args_json.contains("origin") || !args_json["origin"].is_object()) {
+                args_json["origin"] = json::object();
+            }
+            args_json["origin"][tok == "--xyz" ? "xyz" : "rpy"] = std::move(arr);
+        } else if (tok == "--mirror-mesh-scale") {
+            auto v = needVal("--mirror-mesh-scale");
+            if (!v) return 2;
+            bool b = true;
+            if (!parseBoolFlagValue(*v, b)) {
+                err << "Error: --mirror-mesh-scale expects true or false.\n";
+                return 2;
+            }
+            args_json["mirror_mesh_scale"] = b;
+        } else if (tok == "--patch" || tok == "--patch-file") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            std::string raw = *v;
+            if (tok == "--patch-file") {
+                trackInput(*v);
+                std::string rerr;
+                if (!readTextFromPathOrStdin(*v, in, raw, rerr)) {
+                    err << "Error: " << rerr << '\n';
+                    return 2;
+                }
+            }
+            json parsed;
+            if (!parseStrictJsonArg(raw, tok.c_str(), parsed, err)) return 2;
+            args_json["patch"] = std::move(parsed);
+        } else if (tok == "--mass") {
+            auto v = needVal("--mass");
+            if (!v) return 2;
+            double m = 0.0;
+            if (!parseSingleDouble(*v, m)) {
+                err << "Error: --mass expects a finite number.\n";
+                return 2;
+            }
+            args_json["mass"] = m;
+        } else if (tok == "--rgba") {
+            auto v = needVal("--rgba");
+            if (!v) return 2;
+            if (*v == "null") {
+                args_json["rgba"] = nullptr;
+            } else {
+                json arr;
+                if (!parseCsvDoubles(*v, 4, arr)) {
+                    err << "Error: --rgba expects r,g,b,a numbers (or 'null').\n";
+                    return 2;
+                }
+                args_json["rgba"] = std::move(arr);
+            }
+        } else if (tok == "--texture") {
+            auto v = needVal("--texture");
+            if (!v) return 2;
+            args_json["texture_file"] = (*v == "null") ? json(nullptr) : json(*v);
+        } else if (tok == "--set") {
+            auto v = needVal("--set");
+            if (!v) return 2;
+            std::string k;
+            std::string val_str;
+            double num = 0.0;
+            if (!parseKeyValueArg(*v, k, val_str, /*reject_colon=*/false) ||
+                !parseSingleDouble(val_str, num)) {
+                err << "Error: --set expects joint=value with a finite number.\n";
+                return 2;
+            }
+            pose_joints[k] = num;
+            has_pose_joints = true;
+        } else if (tok == "--yaml") {
+            auto v = needVal("--yaml");
+            if (!v) return 2;
+            trackInput(*v);
+            std::string raw;
+            std::string rerr;
+            if (!readTextFromPathOrStdin(*v, in, raw, rerr)) {
+                err << "Error: " << rerr << '\n';
+                return 2;
+            }
+            for (const auto& [k, val] : editor::parseJointPositionsYaml(raw)) {
+                pose_joints[k] = static_cast<double>(val);
+                has_pose_joints = true;
+            }
+        } else if (tok == "--file" || tok == "--stdin") {
+            std::string path = "-";
+            if (tok == "--file") {
+                auto v = needVal("--file");
+                if (!v) return 2;
+                path = *v;
+                trackInput(path);
+            }
+            if (cmd == "batch") {
+                std::string raw;
+                std::string rerr;
+                if (!readTextFromPathOrStdin(path, in, raw, rerr)) {
+                    err << "Error: " << rerr << '\n';
+                    return 2;
+                }
+                json parsed;
+                if (!parseStrictJsonArg(raw, "batch input", parsed, err)) return 2;
+                if (parsed.is_array()) {
+                    args_json["commands"] = std::move(parsed);
+                } else if (parsed.is_object() && parsed.contains("commands")) {
+                    args_json.update(parsed);
+                } else {
+                    err << "Error: batch input must be a JSON array or {\"commands\": [...]}.\n";
+                    return 2;
+                }
+            } else {
+                args_json["path"] = path;
+            }
+        } else if (tok == "--focus") {
+            if (cmd == "render") {
+                auto v = needVal("--focus");
+                if (!v) return 2;
+                args_json["focus"] = *v;
+            } else {
+                args_json["focus"] = true;
+            }
+        } else if (tok == "-o" || tok == "--output") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            if (v->empty()) {
+                err << "Error: " << tok << " requires a non-empty path.\n";
+                return 2;
+            }
+            args_json[cmd == "save" ? "path" : "output"] = *v;
+        } else if (tok == "--eye" || tok == "--target") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            json arr;
+            if (!parseCsvDoubles(*v, 3, arr)) {
+                err << "Error: " << tok << " expects x,y,z numbers.\n";
+                return 2;
+            }
+            args_json[tok == "--eye" ? "eye" : "target"] = std::move(arr);
+        } else if (tok == "--ortho" || tok == "--persp") {
+            args_json["projection"] = (tok == "--ortho") ? "ortho" : "persp";
+        } else if (tok == "--overlays") {
+            auto v = needVal("--overlays");
+            if (!v) return 2;
+            json ov = json::array();
+            std::istringstream iss(*v);
+            std::string item;
+            while (std::getline(iss, item, ',')) {
+                item = editor::trimWhitespace(item);
+                if (!item.empty()) ov.push_back(item);
+            }
+            args_json["overlays"] = std::move(ov);
+        } else if (tok == "--size") {
+            auto v = needVal("--size");
+            if (!v) return 2;
+            const size_t x = v->find('x');
+            if (x == std::string::npos) {
+                err << "Error: --size expects WxH (e.g. 1280x720).\n";
+                return 2;
+            }
+            int64_t w = 0;
+            int64_t h = 0;
+            if (!parseSingleInt64(v->substr(0, x), w) || !parseSingleInt64(v->substr(x + 1), h) ||
+                w <= 0 || h <= 0) {
+                err << "Error: --size expects positive WxH integers.\n";
+                return 2;
+            }
+            args_json["width"] = w;
+            args_json["height"] = h;
+        } else if (tok == "--xacro-arg") {
+            auto v = needVal("--xacro-arg");
+            if (!v) return 2;
+            std::string k;
+            std::string val;
+            if (!parseKeyValueArg(*v, k, val, /*reject_colon=*/true)) {
+                err << "Error: --xacro-arg expects name=value, got '" << *v << "'.\n";
+                return 2;
+            }
+            xacro_args.push_back({{"name", k}, {"value", val}});
+        } else if (tok == "--json") {
+            // Structured subcommands always emit JSON; accept --json cleanly.
+        } else if (!tok.empty() && tok[0] != '-' && allow_positional_path_for_open_save &&
+                   (cmd == "open" || cmd == "save") && !args_json.contains("path")) {
+            args_json["path"] = tok;
+        } else {
+            err << "Error: unknown or unexpected argument '" << tok << "' for command '" << cmd
+                << "'.\n";
+            return 2;
+        }
     }
 
-    if (opt.stats) {
-        out << fmt::format("Robot: {}\n", robot.getName());
-        out << fmt::format("Links: {}  Joints: {} ({} DOF)  Mass: {:.4f} kg\n",
-                           data.stats.link_count, data.stats.joint_count, data.stats.dof_count,
-                           finiteOrZero(data.stats.total_mass));
-        if (data.com.total_mass > 0.0F) {
-            out << fmt::format("Center of Mass: ({:.4f}, {:.4f}, {:.4f}) m\n",
-                               finiteOrZero(data.com.position.x), finiteOrZero(data.com.position.y),
-                               finiteOrZero(data.com.position.z));
+    if (has_pose_joints) {
+        args_json["joints"] = std::move(pose_joints);
+    }
+    if (!xacro_args.empty()) {
+        args_json["xacro_args"] = std::move(xacro_args);
+    }
+    return 0;
+}
+
+int runSkillSubcommand(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
+    if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
+        out << "Usage:\n"
+            << "  urdf-editor skill show                                   Print bundled SKILL.md\n"
+            << "  urdf-editor skill install [--dir <path>] [--overwrite]   Install SKILL.md into "
+               "~/.agents/skills/urdf-editor/\n";
+        return flushOutput(out, err);
+    }
+    if (args[1] == "show") {
+        out << embedded_skill::kSkillMarkdown;
+        return flushOutput(out, err);
+    }
+    if (args[1] == "install") {
+        std::filesystem::path base_dir;
+        bool overwrite = false;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--dir") {
+                if (i + 1 >= args.size() || args[i + 1].empty()) {
+                    err << "Error: --dir requires a path.\n";
+                    return 2;
+                }
+                base_dir = std::filesystem::path(args[++i]);
+            } else if (args[i] == "--overwrite") {
+                overwrite = true;
+            } else {
+                err << "Error: unknown option '" << args[i] << "' for 'skill install'.\n";
+                return 2;
+            }
         }
-        if (data.stats.has_bounds) {
-            out << fmt::format(
-                "Bounds: {:.4f} x {:.4f} x {:.4f} m\n", finiteOrZero(data.stats.bounds_size.x),
-                finiteOrZero(data.stats.bounds_size.y), finiteOrZero(data.stats.bounds_size.z));
+        if (base_dir.empty()) {
+#ifdef _WIN32
+            char* buf = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&buf, &len, "USERPROFILE") == 0 && buf != nullptr) {
+                base_dir = std::filesystem::path(buf) / ".agents" / "skills";
+                std::free(buf);
+            }
+#else
+            if (const char* home = std::getenv("HOME"); home && *home) {
+                base_dir = std::filesystem::path(home) / ".agents" / "skills";
+            }
+#endif
+        }
+        if (base_dir.empty()) {
+            err << "Error: could not determine home directory; specify --dir <path>.\n";
+            return 1;
+        }
+        const std::filesystem::path skill_dir = base_dir / "urdf-editor";
+        const std::filesystem::path dest = skill_dir / "SKILL.md";
+        std::error_code ec;
+        std::filesystem::create_directories(skill_dir, ec);
+        if (ec) {
+            err << "Error: failed to create '" << skill_dir.string() << "': " << ec.message()
+                << '\n';
+            return 1;
+        }
+        const std::string content(embedded_skill::kSkillMarkdown);
+        const bool dest_exists = std::filesystem::exists(dest, ec);
+        if (ec) {
+            err << "Error: failed to inspect '" << dest.string() << "': " << ec.message() << '\n';
+            return 1;
+        }
+        bool identical_existing = false;
+        if (dest_exists && !overwrite) {
+            std::ifstream existing(dest, std::ios::binary);
+            std::ostringstream ss;
+            if (existing.is_open()) ss << existing.rdbuf();
+            if (!existing.is_open() || ss.str() != content) {
+                err << "Error: '" << dest.string()
+                    << "' already exists with different content (pass --overwrite to replace "
+                       "it).\n";
+                return 1;
+            }
+            identical_existing = true;
+        }
+        if (!identical_existing) {
+            bool already_exists = false;
+            std::string write_err;
+            if (!ipc::writeFileAtomically(dest, content, /*allow_replace=*/overwrite,
+                                          already_exists, write_err)) {
+                if (already_exists) {
+                    err << "Error: '" << dest.string()
+                        << "' already exists (pass --overwrite to replace it).\n";
+                } else {
+                    err << "Error: " << write_err << '\n';
+                }
+                return 1;
+            }
+        }
+        json j = {{"ok", true}, {"installed", dest.string()}};
+        out << j.dump(2) << '\n';
+        out.flush();
+        return out.good() ? 0 : 1;
+    }
+
+    err << "Error: unknown skill subcommand '" << args[1] << "'. Use 'show' or 'install'.\n";
+    return 2;
+}
+
+int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,
+                      std::istream* in) {
+    if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
+        printLiveUsage(out);
+        return flushOutput(out, err);
+    }
+
+    const std::string& sub = args[1];
+    if (sub == "list") {
+        const auto instances = ipc::listInstances();
+        json arr = json::array();
+        for (const auto& inst : instances) {
+            arr.push_back({{"protocol", inst.protocol},
+                           {"instance_id", inst.instance_id},
+                           {"pid", inst.pid},
+                           {"endpoint", inst.endpoint},
+                           {"file", inst.file},
+                           {"xacro_source", inst.xacro_source},
+                           {"robot_name", inst.robot_name},
+                           {"reachable", inst.reachable}});
+        }
+        json resp = {
+            {"protocol", agent::kProtocolVersion}, {"ok", true}, {"instances", std::move(arr)}};
+        out << resp.dump(2) << '\n';
+        out.flush();
+        return out.good() ? 0 : 1;
+    }
+
+    std::optional<int64_t> explicit_pid;
+    std::optional<std::string> match_file;
+    std::optional<std::string> expected_doc;
+    std::optional<int64_t> expected_rev;
+    int timeout_ms = 10000;
+    std::vector<std::string> cmd_tokens;
+
+    std::string raw_request_json;
+    std::string raw_request_file;
+
+    for (size_t i = 2; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--pid") {
+            if (i + 1 >= args.size()) {
+                err << "Error: --pid requires an integer PID.\n";
+                return 2;
+            }
+            int64_t p = 0;
+            if (!parseSingleInt64(args[++i], p) || p <= 0) {
+                err << "Error: --pid must be a positive integer.\n";
+                return 2;
+            }
+            explicit_pid = p;
+        } else if (a == "--match-file") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                err << "Error: --match-file requires a non-empty path.\n";
+                return 2;
+            }
+            match_file = makeAbsolutePath(args[++i]);
+        } else if (a == "--timeout-ms") {
+            if (i + 1 >= args.size()) {
+                err << "Error: --timeout-ms requires a positive integer.\n";
+                return 2;
+            }
+            int64_t t = 0;
+            if (!parseSingleInt64(args[++i], t) || t <= 0 || t > INT_MAX) {
+                err << "Error: --timeout-ms must be a positive 32-bit integer.\n";
+                return 2;
+            }
+            timeout_ms = static_cast<int>(t);
+        } else if (a == "--expected-doc") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                err << "Error: --expected-doc requires a non-empty document ID.\n";
+                return 2;
+            }
+            expected_doc = args[++i];
+        } else if (a == "--expected-rev") {
+            if (i + 1 >= args.size()) {
+                err << "Error: --expected-rev requires a non-negative integer.\n";
+                return 2;
+            }
+            int64_t r = 0;
+            if (!parseSingleInt64(args[++i], r) || r < 0) {
+                err << "Error: --expected-rev must be a non-negative integer.\n";
+                return 2;
+            }
+            expected_rev = r;
+        } else if (sub == "request" && a == "--json") {
+            if (i + 1 >= args.size()) {
+                err << "Error: --json requires a JSON request string.\n";
+                return 2;
+            }
+            raw_request_json = args[++i];
+        } else if (sub == "request" && (a == "--file" || a == "--stdin")) {
+            if (a == "--stdin") {
+                raw_request_file = "-";
+            } else {
+                if (i + 1 >= args.size()) {
+                    err << "Error: --file requires a path (or '-').\n";
+                    return 2;
+                }
+                raw_request_file = args[++i];
+            }
+        } else {
+            cmd_tokens.push_back(a);
         }
     }
 
-    if (opt.self_collision) {
-        const auto& pairs = data.collision_report.pairs;
-        const auto& skipped = data.collision_report.skipped_geometries;
-        out << fmt::format("Self-collisions: {}\n", pairs.size());
-        for (const auto& pair : pairs) {
-            if (!pair.link_a || !pair.link_b) continue;
-            out << fmt::format("  {} <-> {}\n", pair.link_a->link.name, pair.link_b->link.name);
+    json req_obj;
+    if (sub == "request") {
+        if (!cmd_tokens.empty()) {
+            err << "Error: unexpected argument '" << cmd_tokens[0] << "' for 'live request'.\n";
+            return 2;
         }
-        if (!skipped.empty()) {
-            out << fmt::format("Skipped collision geometries: {}\n", skipped.size());
-            for (const auto& reason : skipped) {
-                out << "  [INCOMPLETE] " << reason << '\n';
+        if (!raw_request_file.empty()) {
+            std::string rerr;
+            if (!readTextFromPathOrStdin(raw_request_file, in, raw_request_json, rerr)) {
+                err << "Error: " << rerr << '\n';
+                return 2;
+            }
+        }
+        if (raw_request_json.empty()) {
+            err << "Error: 'live request' requires --json <str>, --file <path>, or --stdin.\n";
+            return 2;
+        }
+        if (!parseStrictJsonArg(raw_request_json, "live request", req_obj, err)) {
+            return 2;
+        }
+        if (!req_obj.is_object()) {
+            err << "Error: live request JSON must be an object.\n";
+            return 2;
+        }
+        if (expected_doc) {
+            if (req_obj.contains("expected_document_id") &&
+                (!req_obj["expected_document_id"].is_string() ||
+                 req_obj["expected_document_id"].get<std::string>() != *expected_doc)) {
+                err << "Error: --expected-doc conflicts with 'expected_document_id' in raw "
+                       "request.\n";
+                return 2;
+            }
+            req_obj["expected_document_id"] = *expected_doc;
+        }
+        if (expected_rev) {
+            if (req_obj.contains("expected_revision") &&
+                (!req_obj["expected_revision"].is_number_integer() ||
+                 req_obj["expected_revision"].get<int64_t>() != *expected_rev)) {
+                err << "Error: --expected-rev conflicts with 'expected_revision' in raw request.\n";
+                return 2;
+            }
+            req_obj["expected_revision"] = *expected_rev;
+        }
+        normalizeLiveRequestPaths(req_obj);
+    } else {
+        json cmd_args;
+        if (const int rc = parseCommandArgsJson(sub, cmd_tokens, cmd_args, in, err,
+                                                /*allow_positional_path_for_open_save=*/true);
+            rc != 0) {
+            return rc;
+        }
+        req_obj = {
+            {"protocol", agent::kProtocolVersion},
+            {"cmd", sub},
+            {"args", std::move(cmd_args)},
+        };
+        normalizeLiveRequestPaths(req_obj);
+        if (expected_doc) req_obj["expected_document_id"] = *expected_doc;
+        if (expected_rev) req_obj["expected_revision"] = *expected_rev;
+    }
+
+    const ipc::TargetResolution target = ipc::resolveTargetInstance(explicit_pid, match_file);
+    if (!target.ok) {
+        json candidates = json::array();
+        for (const auto& c : target.candidates) {
+            candidates.push_back({{"pid", c.pid},
+                                  {"instance_id", c.instance_id},
+                                  {"file", c.file},
+                                  {"robot_name", c.robot_name},
+                                  {"reachable", c.reachable}});
+        }
+        json err_json = {
+            {"protocol", agent::kProtocolVersion},
+            {"ok", false},
+            {"error", {{"code", target.error_code}, {"message", target.error_message}}},
+            {"instances", std::move(candidates)},
+        };
+        out << err_json.dump(2) << '\n';
+        return 1;
+    }
+
+    // Bind the matched document_id into the request envelope when --match-file selected the
+    // instance so a concurrent document switch before execution fails cleanly with 'conflict'.
+    if (match_file && !target.target.document_id.empty() &&
+        !req_obj.contains("expected_document_id")) {
+        req_obj["expected_document_id"] = target.target.document_id;
+    }
+
+    const ipc::ClientResult client_res =
+        ipc::sendRequest(target.target.endpoint, req_obj.dump(), timeout_ms);
+    if (!client_res.ok) {
+        json err_json = {
+            {"protocol", agent::kProtocolVersion},
+            {"ok", false},
+            {"error", {{"code", client_res.error_code}, {"message", client_res.error_message}}},
+        };
+        out << err_json.dump(2) << '\n';
+        return 1;
+    }
+
+    const json parsed = json::parse(client_res.response_json, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded()) {
+        out << client_res.response_json << '\n';
+        return 1;
+    }
+    out << parsed.dump(2) << '\n';
+    if (flushOutput(out, err) != 0) return 1;
+    return responsePassesSemanticChecks(parsed) ? 0 : 1;
+}
+
+int runHeadlessSubcommand(const std::vector<std::string>& args,
+                          std::optional<loguru::Verbosity> initial_verbosity, std::ostream& out,
+                          std::ostream& err, std::istream* in) {
+    const std::string& cmd = args[0];
+    if (cmd == "capabilities") {
+        out << agent::buildCapabilitiesJson(/*pretty=*/true) << '\n';
+        return flushOutput(out, err);
+    }
+    if (cmd == "skill") {
+        return runSkillSubcommand(args, out, err);
+    }
+    if (cmd == "live") {
+        return runLiveSubcommand(args, out, err, in);
+    }
+
+    std::string input_file;
+    bool create_new = false;
+    std::string new_robot_name = "robot";
+    std::string output_file;
+    bool in_place = false;
+    bool dry_run = false;
+    bool overwrite = false;
+    std::string pose_file;
+    std::vector<std::pair<std::string, std::string>> xacro_args;
+    std::optional<loguru::Verbosity> verbosity = initial_verbosity;
+    std::string raw_request_json;
+    std::string raw_request_file;
+    std::vector<std::string> cmd_tokens;
+
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "-h" || a == "--help") {
+            printUsage(out);
+            return flushOutput(out, err);
+        }
+        if (a == "-v") {
+            if (i + 1 < args.size()) {
+                if (const auto parsed_v = parseVerbosityToken(args[i + 1])) {
+                    verbosity = parsed_v;
+                    ++i;
+                    continue;
+                }
+            }
+            verbosity = loguru::Verbosity_INFO;
+            continue;
+        }
+        if (a == "--new") {
+            create_new = true;
+            if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+                new_robot_name = args[++i];
+            }
+        } else if (a == "-o" || a == "--output") {
+            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], true)) {
+                err << "Error: " << a << " requires a non-empty output path (or '-').\n";
+                return 2;
+            }
+            output_file = args[++i];
+        } else if (a == "--in-place") {
+            in_place = true;
+        } else if (a == "--dry-run") {
+            dry_run = true;
+        } else if (a == "--overwrite") {
+            overwrite = true;
+        } else if (a == "--pose") {
+            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], false)) {
+                err << "Error: --pose requires a non-empty file path.\n";
+                return 2;
+            }
+            pose_file = args[++i];
+        } else if (a == "--xacro-arg") {
+            if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], false)) {
+                err << "Error: --xacro-arg requires a name=value argument.\n";
+                return 2;
+            }
+            std::string k;
+            std::string v;
+            if (!parseKeyValueArg(args[++i], k, v, /*reject_colon=*/true)) {
+                err << "Error: --xacro-arg expects a valid name=value, got '" << args[i] << "'.\n";
+                return 2;
+            }
+            xacro_args.emplace_back(std::move(k), std::move(v));
+        } else if (cmd == "request" && a == "--json") {
+            if (i + 1 >= args.size()) {
+                err << "Error: --json requires a JSON request string.\n";
+                return 2;
+            }
+            raw_request_json = args[++i];
+        } else if (cmd == "request" && (a == "--file" || a == "--stdin")) {
+            if (a == "--stdin") {
+                raw_request_file = "-";
+            } else {
+                if (i + 1 >= args.size()) {
+                    err << "Error: --file requires a path.\n";
+                    return 2;
+                }
+                raw_request_file = args[++i];
+            }
+        } else if (!a.empty() && a[0] == '-' && commandOptionArity(cmd, a) == 1) {
+            // Keep value-taking command flags paired with their operand so the operand is never
+            // mistaken for the positional input URDF file.
+            cmd_tokens.push_back(a);
+            if (i + 1 < args.size()) {
+                cmd_tokens.push_back(args[++i]);
+            }
+        } else if (!a.empty() && a[0] != '-' && input_file.empty() && !create_new) {
+            input_file = a;
+        } else {
+            cmd_tokens.push_back(a);
+        }
+    }
+
+    if (input_file.empty() && !create_new) {
+        err << "Error: missing input URDF/Xacro file (or pass --new [robot_name]).\n";
+        return 2;
+    }
+    if (!input_file.empty() && create_new) {
+        err << "Error: cannot combine an input file with --new.\n";
+        return 2;
+    }
+    if (create_new && !pose_file.empty()) {
+        err << "Error: --pose cannot be combined with --new (a new robot has no joints).\n";
+        return 2;
+    }
+    if (!xacro_args.empty() && (create_new || !editor::isXacroPath(input_file))) {
+        err << "Error: --xacro-arg can only be used with a .xacro input file.\n";
+        return 2;
+    }
+
+    std::string req_json_str;
+    std::string effective_cmd = cmd;
+    bool needs_persistence = isMutatingSubcommand(cmd);
+    std::vector<std::string> extra_input_files;
+    if (!raw_request_file.empty() && raw_request_file != "-") {
+        extra_input_files.push_back(raw_request_file);
+    }
+
+    if (cmd == "request") {
+        if (!cmd_tokens.empty()) {
+            err << "Error: unexpected argument '" << cmd_tokens[0] << "' for 'request'.\n";
+            return 2;
+        }
+        if (!raw_request_file.empty()) {
+            std::string rerr;
+            if (!readTextFromPathOrStdin(raw_request_file, in, raw_request_json, rerr)) {
+                err << "Error: " << rerr << '\n';
+                return 2;
+            }
+        }
+        if (raw_request_json.empty()) {
+            err << "Error: 'request' requires --json <str>, --file <path>, or --stdin.\n";
+            return 2;
+        }
+        req_json_str = raw_request_json;
+        std::string strict_err;
+        if (agent::validateStrictJson(req_json_str, strict_err)) {
+            const json parsed = json::parse(req_json_str, nullptr, /*allow_exceptions=*/false);
+            if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("cmd") &&
+                parsed["cmd"].is_string()) {
+                effective_cmd = parsed["cmd"].get<std::string>();
+                needs_persistence = isMutatingSubcommand(effective_cmd);
+                if ((effective_cmd == "compute-inertia" || effective_cmd == "fit-collision") &&
+                    parsed.contains("args") && parsed["args"].is_object() &&
+                    parsed["args"].contains("apply") && parsed["args"]["apply"].is_boolean() &&
+                    parsed["args"]["apply"].get<bool>()) {
+                    needs_persistence = true;
+                }
+            }
+        }
+    } else {
+        json cmd_args;
+        if (const int rc = parseCommandArgsJson(cmd, cmd_tokens, cmd_args, in, err,
+                                                /*allow_positional_path_for_open_save=*/false,
+                                                &extra_input_files);
+            rc != 0) {
+            return rc;
+        }
+        if ((cmd == "compute-inertia" || cmd == "fit-collision") && cmd_args.contains("apply") &&
+            cmd_args["apply"].is_boolean() && cmd_args["apply"].get<bool>()) {
+            needs_persistence = true;
+        }
+        json envelope = {
+            {"protocol", agent::kProtocolVersion},
+            {"cmd", cmd},
+            {"args", std::move(cmd_args)},
+        };
+        req_json_str = envelope.dump();
+    }
+
+    // Centralized persistence policy checks.
+    if (in_place && !output_file.empty()) {
+        err << "Error: cannot combine --in-place with -o/--output.\n";
+        return 2;
+    }
+    if (in_place && (create_new || !isUrdfOrXmlExtension(input_file))) {
+        err << "Error: --in-place is only allowed for existing .urdf/.xml files (never .xacro, "
+               "other formats, or --new).\n";
+        return 2;
+    }
+    if (!output_file.empty() && output_file != "-" && editor::isXacroPath(output_file)) {
+        err << "Error: refusing to write URDF XML to a .xacro destination '" << output_file
+            << "'.\n";
+        return 2;
+    }
+    if (needs_persistence && !dry_run && !in_place && output_file.empty()) {
+        err << "Error: mutating headless command '" << cmd
+            << "' requires -o <out.urdf>, --in-place, or --dry-run.\n";
+        return 2;
+    }
+    const std::string write_dest = in_place ? input_file : output_file;
+    if (!dry_run && !write_dest.empty() && write_dest != "-") {
+        if (!in_place) {
+            if (!input_file.empty() && pathsResolveToSameFile(input_file, write_dest)) {
+                err << "Error: output path must not overwrite the input file (use --in-place to "
+                       "modify a URDF in place).\n";
+                return 2;
+            }
+            if (!pose_file.empty() && pathsResolveToSameFile(pose_file, write_dest)) {
+                err << "Error: output path must not overwrite the pose file.\n";
+                return 2;
+            }
+            for (const std::string& extra_in : extra_input_files) {
+                if (pathsResolveToSameFile(extra_in, write_dest)) {
+                    err << "Error: output path must not overwrite input file '" << extra_in
+                        << "'.\n";
+                    return 2;
+                }
+            }
+            std::error_code ec;
+            const bool dest_exists = std::filesystem::exists(write_dest, ec);
+            if (ec) {
+                err << "Error: could not inspect output path '" << write_dest
+                    << "': " << ec.message() << '\n';
+                return 2;
+            }
+            if (dest_exists && !overwrite) {
+                err << "Error: output file '" << write_dest
+                    << "' already exists (pass --overwrite to replace it).\n";
+                return 2;
             }
         }
     }
+
+    struct VerbosityGuard {
+        loguru::Verbosity saved;
+        ~VerbosityGuard() { loguru::g_stderr_verbosity = saved; }
+    } verbosity_guard{loguru::g_stderr_verbosity};
+    loguru::g_stderr_verbosity = verbosity.value_or(loguru::Verbosity_WARNING);
+
+    urdf::RobotPtr robot;
+    if (create_new) {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        robot = std::make_shared<urdf::Robot>(root);
+        robot->setName(new_robot_name);
+        std::error_code cwd_ec;
+        const auto cwd = std::filesystem::current_path(cwd_ec);
+        if (!cwd_ec) {
+            robot->setUrdfDir(cwd.string());
+        }
+        robot->forwardKinematics();
+    } else {
+        std::string load_err;
+        robot = loadRobotFromDisk(input_file, xacro_args, load_err);
+        if (!robot) {
+            out << agent::makeErrorResponseJson("", cmd, "load_failed", load_err, "", "", 0, 0,
+                                                /*pretty=*/true)
+                << '\n';
+            return 1;
+        }
+        if (!pose_file.empty()) {
+            std::string pose_err;
+            if (!applyPoseFile(pose_file, *robot, pose_err)) {
+                out << agent::makeErrorResponseJson("", cmd, "pose_failed", pose_err, "", "", 0, 0,
+                                                    /*pretty=*/true)
+                    << '\n';
+                return 1;
+            }
+        } else {
+            robot->forwardKinematics();
+        }
+    }
+
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+    const agent::DispatchResult dr =
+        agent::executeRequest(req_json_str, ctx, agent::ExecutionHooks{}, /*pretty=*/true);
+
+    if (!dr.ok) {
+        out << dr.json << '\n';
+        out.flush();
+        return 1;
+    }
+
+    // Evaluate semantic check outcomes (validate / self-collision, including batch steps)
+    // BEFORE persisting any file or returning stdout early.
+    const json parsed_resp = json::parse(dr.json, nullptr, /*allow_exceptions=*/false);
+    const bool checks_ok = !parsed_resp.is_discarded() && responsePassesSemanticChecks(parsed_resp);
+    if (!checks_ok) {
+        out << dr.json << '\n';
+        out.flush();
+        return 1;
+    }
+
+    if (!dry_run && !write_dest.empty()) {
+        if (write_dest == "-") {
+            out << urdf::exportRobotToString(*robot);
+            return flushOutput(out, err);
+        }
+        bool already_exists = false;
+        if (!urdf::exportRobot(*robot, write_dest, /*allow_replace=*/in_place || overwrite,
+                               &already_exists)) {
+            out << agent::makeErrorResponseJson(
+                       "", cmd, already_exists ? "file_exists" : "write_failed",
+                       already_exists
+                           ? fmt::format("Output file '{}' already exists (pass --overwrite to "
+                                         "replace it).",
+                                         write_dest)
+                           : fmt::format("Failed to write URDF to '{}'.", write_dest),
+                       "", "", history.revision(), robot->poseRevision(), /*pretty=*/true)
+                << '\n';
+            return 1;
+        }
+        if (effective_cmd == "export-urdf") {
+            json exported_resp = {
+                {"protocol", agent::kProtocolVersion},
+                {"ok", true},
+                {"cmd", "export-urdf"},
+                {"changed", false},
+                {"result", {{"exported", write_dest}}},
+            };
+            out << exported_resp.dump(2) << '\n';
+            return flushOutput(out, err);
+        }
+    }
+
+    out << dr.json << '\n';
+    return flushOutput(out, err);
 }
 
 }  // namespace
 
 bool shouldRunHeadless(int argc, char* argv[]) {
+    bool saw_positional = false;
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         const std::string arg(argv[i]);
@@ -446,118 +1383,90 @@ bool shouldRunHeadless(int argc, char* argv[]) {
             }
             continue;
         }
+        if (arg == "--agent-bridge") {
+            continue;
+        }
         if (!arg.empty() && arg[0] == '-') {
             return true;
+        }
+        if (!saw_positional) {
+            saw_positional = true;
+            if (!editor::hasUrdfExtension(arg) && isKnownSubcommand(arg)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
 void printUsage(std::ostream& out, const std::string& prog_name) {
-    out << "Usage: " << prog_name << " [options] <robot.urdf|robot.xacro>\n\n"
-        << "When invoked without headless flags, launches the interactive 3D GUI.\n\n"
-        << "Headless CLI options:\n"
+    out << "Usage:\n"
+        << "  " << prog_name << " [--agent-bridge] [robot.urdf|robot.xacro]   Launch 3D GUI\n"
+        << "  " << prog_name << " <command> <file|--new [name]> [options]     Headless JSON CLI\n"
+        << "  " << prog_name << " live <command> [options]                    Control live GUI\n"
+        << "  " << prog_name << " capabilities | skill show|install           Agent discovery\n\n"
+        << "Global options:\n"
         << "  -h, --help                Show this help message and exit\n"
-        << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n"
-        << "  --validate                Validate URDF structure (exit 1 on errors)\n"
-        << "  --strict                  Treat validation warnings as errors (requires --validate)\n"
-        << "  --stats                   Print link/joint/DOF counts, mass, CoM, and bounds\n"
-        << "  --self-collision          Check non-adjacent links using OBB/sphere SAT bounds\n"
-        << "                            (exit 1 on collisions or unreadable collision meshes)\n"
-        << "  --pose <file.yaml>        Apply joint positions from YAML before checks\n"
+        << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n\n"
+        << "Commands (all emit structured JSON):\n"
+        << "  Inspect:   tree, get-robot, get-link, get-joint, get-materials, get-pose,\n"
+        << "             get-transform, bounds, validate [--strict], stats, self-collision,\n"
+        << "             export-urdf\n"
+        << "  Structure: rename-robot, add-joint, delete-link, delete-joint, reparent-joint,\n"
+        << "             rename-link, rename-joint, clone-subtree, mirror-subtree\n"
+        << "  Edit:      update-link, update-joint, compute-inertia, fit-collision,\n"
+        << "             material-add, material-update, material-rename, material-delete\n"
+        << "  Pose/View: set-pose, select (live), render (live)\n"
+        << "  Session:   live list, live status, live new, live open, live reload,\n"
+        << "             live save, live undo, live redo, batch, request\n\n"
+        << "Headless options:\n"
+        << "  --new [name]              Start from a new empty robot instead of a file\n"
+        << "  --pose <file.yaml>        Apply joint positions from YAML before running\n"
         << "  --xacro-arg <name=value>  Pass a <xacro:arg> override for .xacro inputs\n"
-        << "  --export-urdf <out|->     Export normalized URDF to file (or '-' for stdout)\n"
-        << "  --json                    Format --validate/--stats/--self-collision as JSON\n";
+        << "  -o, --output <out|->      Write resulting URDF to a file (or '-' for raw XML)\n"
+        << "  --in-place                Overwrite the input .urdf/.xml file atomically\n"
+        << "  --overwrite               Allow -o to replace an existing file\n"
+        << "  --dry-run                 Validate & return result JSON without writing\n\n"
+        << "Run '" << prog_name << " live --help' or '" << prog_name
+        << " capabilities' for live IPC and schema details.\n";
 }
 
-int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
-    Options opt;
-    if (const int parse_rc = parseOptions(args, opt, err); parse_rc != 0) {
-        return parse_rc;
-    }
-    if (opt.help) {
-        printUsage(out);
-        out.flush();
-        if (!out.good()) {
-            err << "Error: failed to write output.\n";
-            return 1;
-        }
-        return 0;
-    }
-
-    // Suppress noisy INFO logs in headless mode unless the user explicitly requested verbosity.
-    struct VerbosityGuard {
-        loguru::Verbosity saved;
-        ~VerbosityGuard() { loguru::g_stderr_verbosity = saved; }
-    } verbosity_guard{loguru::g_stderr_verbosity};
-    loguru::g_stderr_verbosity = opt.verbosity.value_or(loguru::Verbosity_WARNING);
-
-    std::string runtime_error;
-    urdf::RobotPtr robot = loadRobotForCli(opt, runtime_error);
-    if (!robot) {
-        reportRuntimeError(opt, runtime_error, out, err);
-        return 1;
-    }
-
-    if (!opt.pose_file.empty()) {
-        if (!applyPoseFile(opt.pose_file, *robot, runtime_error)) {
-            reportRuntimeError(opt, runtime_error, out, err);
-            return 1;
-        }
-    } else {
-        robot->forwardKinematics();
-    }
-
-    bool failed = false;
-    ReportData data;
-    if (opt.validate) {
-        data.validation_msgs = robot->validate();
-        for (const auto& msg : data.validation_msgs) {
-            if (msg.level == urdf::ValidationMessage::kError) {
-                ++data.error_count;
-            } else {
-                ++data.warning_count;
+int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,
+                std::istream* in) {
+    // Peel off optional leading -v [level] flags before the subcommand or --help.
+    std::optional<loguru::Verbosity> leading_verbosity;
+    size_t idx = 0;
+    while (idx < args.size() && args[idx] == "-v") {
+        if (idx + 1 < args.size()) {
+            if (const auto parsed_v = parseVerbosityToken(args[idx + 1])) {
+                leading_verbosity = parsed_v;
+                idx += 2;
+                continue;
             }
         }
-        if (!data.validationOk(opt.strict)) {
-            failed = true;
-        }
-    }
-    if (opt.stats) {
-        data.stats = urdf::computeRobotStats(*robot);
-        data.com = robot->computeCenterOfMass();
-    }
-    if (opt.self_collision) {
-        data.collision_report = urdf::detectSelfCollisionsDetailed(*robot);
-        if (!data.selfCollisionOk()) {
-            failed = true;
-        }
+        leading_verbosity = loguru::Verbosity_INFO;
+        ++idx;
     }
 
-    if (!opt.export_urdf.empty() && !failed) {
-        if (opt.export_urdf == "-") {
-            out << urdf::exportRobotToString(*robot);
-        } else if (!urdf::exportRobot(*robot, opt.export_urdf)) {
-            reportRuntimeError(opt, fmt::format("failed to export URDF to '{}'.", opt.export_urdf),
-                               out, err);
-            return 1;
-        }
+    if (idx >= args.size() || args[idx] == "-h" || args[idx] == "--help") {
+        printUsage(out);
+        return flushOutput(out, err);
     }
 
-    if (opt.validate || opt.stats || opt.self_collision) {
-        if (opt.json) {
-            writeJsonReport(opt, *robot, data, !failed, out);
-        } else {
-            writeTextReport(opt, *robot, data, out);
-        }
+    const std::string& first = args[idx];
+    if (isKnownSubcommand(first)) {
+        std::vector<std::string> sub_args(args.begin() + static_cast<std::ptrdiff_t>(idx),
+                                          args.end());
+        return runHeadlessSubcommand(sub_args, leading_verbosity, out, err, in);
     }
 
-    out.flush();
-    if (!out.good()) {
-        err << "Error: failed to write output.\n";
-        return 1;
+    if (!first.empty() && first[0] == '-') {
+        err << "Error: unknown option '" << first << "'.\n";
+    } else {
+        err << "Error: unknown command '" << first << "'.\n";
     }
-    return failed ? 1 : 0;
+    printUsage(err);
+    return 2;
 }
 
 }  // namespace cli

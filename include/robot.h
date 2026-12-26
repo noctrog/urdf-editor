@@ -61,6 +61,12 @@ struct Origin {
     // Converts this pose to a homogeneous transform.
     Matrix toMatrix(void) const;
 
+    bool operator==(const Origin& other) const {
+        return xyz.x == other.xyz.x && xyz.y == other.xyz.y && xyz.z == other.xyz.z &&
+               rpy.x == other.rpy.x && rpy.y == other.rpy.y && rpy.z == other.rpy.z;
+    }
+    bool operator!=(const Origin& other) const { return !(*this == other); }
+
     Vector3 xyz;
     Vector3 rpy;
 };
@@ -74,6 +80,11 @@ struct Box {
     // Creates a box with the given X, Y, and Z dimensions in meters.
     explicit Box(const Vector3& size);
 
+    bool operator==(const Box& other) const {
+        return size.x == other.size.x && size.y == other.size.y && size.z == other.size.z;
+    }
+    bool operator!=(const Box& other) const { return !(*this == other); }
+
     Vector3 size;
 };
 
@@ -85,6 +96,11 @@ struct Cylinder {
     Cylinder(const char* radius, const char* length);
     // Creates a cylinder with the given radius and length in meters.
     Cylinder(float radius, float length);
+
+    bool operator==(const Cylinder& other) const {
+        return radius == other.radius && length == other.length;
+    }
+    bool operator!=(const Cylinder& other) const { return !(*this == other); }
 
     float radius;
     float length;
@@ -99,6 +115,9 @@ struct Sphere {
     // Creates a sphere with the given radius in meters.
     explicit Sphere(float radius);
 
+    bool operator==(const Sphere& other) const { return radius == other.radius; }
+    bool operator!=(const Sphere& other) const { return !(*this == other); }
+
     float radius;
 };
 
@@ -108,6 +127,12 @@ struct Mesh {
     // Creates a mesh reference with its URDF filename, resolved filesystem path, and scale.
     explicit Mesh(const char* filename, const std::string& resolved_path = "",
                   const Vector3& scale = {1.0f, 1.0f, 1.0f});
+
+    bool operator==(const Mesh& other) const {
+        return filename == other.filename && resolved_path == other.resolved_path &&
+               scale.x == other.scale.x && scale.y == other.scale.y && scale.z == other.scale.z;
+    }
+    bool operator!=(const Mesh& other) const { return !(*this == other); }
 
     std::string filename;
     std::string resolved_path;
@@ -146,6 +171,9 @@ struct Geometry {
     const T* as() const {
         return std::get_if<T>(&shape);
     }
+
+    bool operator==(const Geometry& other) const { return shape == other.shape; }
+    bool operator!=(const Geometry& other) const { return shape != other.shape; }
 };
 
 // Describes a globally named URDF material and its optional appearance data.
@@ -160,6 +188,12 @@ struct Material {
 struct Inertia {
     Inertia(float ixx, float iyy, float izz, float ixy, float ixz, float iyz);
 
+    bool operator==(const Inertia& other) const {
+        return ixx == other.ixx && iyy == other.iyy && izz == other.izz && ixy == other.ixy &&
+               ixz == other.ixz && iyz == other.iyz;
+    }
+    bool operator!=(const Inertia& other) const { return !(*this == other); }
+
     float ixx, iyy, izz, ixy, ixz, iyz;
 };
 
@@ -168,6 +202,11 @@ struct Inertial {
     explicit Inertial(const char* xyz = nullptr, const char* rpy = nullptr, float mass = 0.0F,
                       float ixx = 0.0F, float iyy = 0.0F, float izz = 0.0F, float ixy = 0.0F,
                       float ixz = 0.0F, float iyz = 0.0F);
+
+    bool operator==(const Inertial& other) const {
+        return origin == other.origin && mass == other.mass && inertia == other.inertia;
+    }
+    bool operator!=(const Inertial& other) const { return !(*this == other); }
 
     Origin origin;
     float mass;
@@ -195,6 +234,11 @@ struct Axis {
     explicit Axis(const Vector3& _xyz);
     explicit Axis(const char* s_xyz);
 
+    bool operator==(const Axis& other) const {
+        return xyz.x == other.xyz.x && xyz.y == other.xyz.y && xyz.z == other.xyz.z;
+    }
+    bool operator!=(const Axis& other) const { return !(*this == other); }
+
     Vector3 xyz;
 };
 
@@ -202,6 +246,11 @@ struct Axis {
 struct Dynamics {
     Dynamics();
     Dynamics(float _damping, float _friction);
+
+    bool operator==(const Dynamics& other) const {
+        return damping == other.damping && friction == other.friction;
+    }
+    bool operator!=(const Dynamics& other) const { return !(*this == other); }
 
     float damping;
     float friction;
@@ -211,6 +260,12 @@ struct Dynamics {
 struct Limit {
     Limit(float lower, float upper, float effort, float velocity);
 
+    bool operator==(const Limit& other) const {
+        return lower == other.lower && upper == other.upper && effort == other.effort &&
+               velocity == other.velocity;
+    }
+    bool operator!=(const Limit& other) const { return !(*this == other); }
+
     float lower;
     float upper;
     float effort;
@@ -219,6 +274,11 @@ struct Limit {
 
 // Stores the joint and affine relation used by a mimic joint.
 struct Mimic {
+    bool operator==(const Mimic& other) const {
+        return joint == other.joint && multiplier == other.multiplier && offset == other.offset;
+    }
+    bool operator!=(const Mimic& other) const { return !(*this == other); }
+
     std::string joint;
     float multiplier{1.0f};
     float offset{0.0f};
@@ -226,12 +286,24 @@ struct Mimic {
 
 // Stores optional rising and falling calibration reference positions.
 struct Calibration {
+    bool operator==(const Calibration& other) const {
+        return rising == other.rising && falling == other.falling;
+    }
+    bool operator!=(const Calibration& other) const { return !(*this == other); }
+
     float rising{0.0f};
     float falling{0.0f};
 };
 
 // Stores soft joint-limit controller parameters.
 struct SafetyController {
+    bool operator==(const SafetyController& other) const {
+        return k_velocity == other.k_velocity && k_position == other.k_position &&
+               soft_lower_limit == other.soft_lower_limit &&
+               soft_upper_limit == other.soft_upper_limit;
+    }
+    bool operator!=(const SafetyController& other) const { return !(*this == other); }
+
     float k_velocity{0.0f};
     float k_position{0.0f};
     float soft_lower_limit{0.0f};
@@ -337,15 +409,23 @@ struct LinkNode : TreeNode {
 
     // Appends a visual and its matching render model in lockstep.
     void appendVisual(Visual visual, OwnedModel model = {});
+    // Appends a visual without creating or resizing GPU render-model slots (headless-safe).
+    void appendVisualData(Visual visual);
     // Inserts a visual and its matching render model at index i (bounds-checked) in lockstep.
     void insertVisual(size_t i, Visual visual, OwnedModel model = {});
+    // Inserts a visual without creating or resizing GPU render-model slots (headless-safe).
+    void insertVisualData(size_t i, Visual visual);
     // Removes a visual and its matching render model (bounds-checked for headless links).
     void deleteVisual(int i);
 
     // Appends a collision and its matching render model in lockstep.
     void appendCollision(Collision collision, OwnedModel model = {});
+    // Appends a collision without creating or resizing GPU render-model slots (headless-safe).
+    void appendCollisionData(Collision collision);
     // Inserts a collision and its matching render model at index i (bounds-checked) in lockstep.
     void insertCollision(size_t i, Collision collision, OwnedModel model = {});
+    // Inserts a collision without creating or resizing GPU render-model slots (headless-safe).
+    void insertCollisionData(size_t i, Collision collision);
     // Removes a collision and its matching render model (bounds-checked for headless links).
     void deleteCollision(int i);
 
@@ -410,6 +490,8 @@ class Robot {
                               const Shader* shader_override = nullptr);
     // Applies the link's material references to its generated visual models.
     void updateMaterial(const LinkNodePtr& link);
+    // Refreshes every link that has a visual referencing material_name.
+    void refreshMaterialUsers(const std::string& material_name);
     // Refreshes material and texture bindings across subtree_root and all its descendants.
     void updateSubtreeMaterials(const LinkNodePtr& subtree_root);
     // Recursively clears all visual and collision GPU models rooted at subtree_root.
@@ -420,6 +502,8 @@ class Robot {
 
     // Sets the shader used by generated visual models.
     void setShader(const Shader& shader);
+    // Returns true when edits should synchronize render models (GPU enabled or test factory set).
+    bool shouldSyncGpu() const;
 
     using DrawOptions = urdf::DrawOptions;
 
@@ -504,6 +588,7 @@ class Robot {
     std::vector<std::string> extra_xml_;
     std::string urdf_dir_;
     uint64_t pose_revision_ = 0;
+    bool gpu_enabled_ = false;
 };
 
 using RobotPtr = std::shared_ptr<Robot>;
@@ -562,7 +647,22 @@ struct RobotStats {
     Vector3 bounds_max{};
     Vector3 bounds_size{};
     bool has_bounds = false;
+    size_t skipped_geometries = 0;
 };
+
+// Axis-aligned bounding box in a geometry's local coordinate frame.
+struct LocalBounds {
+    bool valid = false;
+    Vector3 min_pt{};
+    Vector3 max_pt{};
+};
+
+// Computes the local axis-aligned bounding box for any URDF primitive or mesh geometry.
+LocalBounds computeGeometryLocalBounds(const Geometry& geometry,
+                                       const Model* loaded_model = nullptr);
+
+// Validates that resolved_path exists on disk and parses into at least one non-empty CPU mesh.
+bool validateCpuMeshFile(const std::string& resolved_path);
 
 // Computes link/joint/DOF counts, total mass, and overall world-space bounding box.
 RobotStats computeRobotStats(const Robot& robot);
@@ -573,10 +673,15 @@ struct SelfCollisionPair {
     LinkNodePtr link_b;
 };
 
-// Detailed self-collision result including any collision geometries that could not be evaluated.
+// Detailed self-collision result including coverage metrics and any skipped collision geometries.
 struct SelfCollisionReport {
     std::vector<SelfCollisionPair> pairs;
     std::vector<std::string> skipped_geometries;
+    size_t links_with_collision = 0;
+    size_t collision_geometries = 0;
+    size_t candidate_pairs = 0;
+    size_t tested_pairs = 0;
+    size_t excluded_adjacent_pairs = 0;
 };
 
 // Detects overlapping collision geometries between non-adjacent links and reports skipped shapes.
@@ -606,6 +711,13 @@ using GeometryModelFactory = std::function<OwnedModel(const Geometry&, bool is_v
 // primitive/Assimp builders). Returns an empty OwnedModel when geom cannot be generated.
 OwnedModel generateGeometryModel(const Geometry& geom, bool is_visual = true);
 
+// Returns true if a thread-local ScopedGeometryModelFactory override is currently active.
+bool hasGeometryModelFactory();
+
+// Returns true if setting joint_name's mimic target to candidate_target would create a mimic cycle.
+bool hasMimicCycle(const Robot& robot, const std::string& joint_name,
+                   const std::string& candidate_target);
+
 // Overrides the model generator for the current scope (used by headless unit tests without GL)
 // and restores the previous factory on destruction.
 class ScopedGeometryModelFactory {
@@ -618,6 +730,17 @@ class ScopedGeometryModelFactory {
    private:
     GeometryModelFactory previous_;
 };
+
+// Output of cloning or mirroring a subtree, including source-to-created name mappings.
+struct SubtreeCloneResult {
+    JointNodePtr joint;
+    std::map<std::string, std::string> link_map;
+    std::map<std::string, std::string> joint_map;
+};
+
+// Clones source and every descendant, returning the new root joint and old->new name mappings.
+SubtreeCloneResult cloneSubtreeDetailed(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
+                                        const RobotPtr& robot);
 
 // Clones source and every descendant, attaching the clone below attach_parent.
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
@@ -648,6 +771,11 @@ std::string applyMirrorName(const std::string& name, const std::string& find_str
 // Computes the deduplicated mirrored name for orig given the existing name set.
 std::string uniqueMirrorName(const std::string& orig, const std::string& find_str,
                              const std::string& replace_str, const std::set<std::string>& existing);
+// Deep-clones and mirrors source and every descendant across the given plane, returning the new
+// root joint and old->new link and joint name mappings.
+SubtreeCloneResult mirrorSubtreeDetailed(const LinkNodePtr& source,
+                                         const LinkNodePtr& attach_parent, const RobotPtr& robot,
+                                         const MirrorOptions& options = {});
 // Deep-clones and mirrors source and every descendant across the given plane, attaching below
 // attach_parent. Returns nullptr if source is a root link or inputs are invalid.
 JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
@@ -684,7 +812,10 @@ ParseResult<RobotPtr> buildRobotFromString(const std::string& xml,
 // (defaults to robot.getUrdfDir() when target_dir is empty).
 std::string exportRobotToString(const Robot& robot, const std::string& target_dir = "");
 
-// Serializes a robot to a URDF file. Returns true if the file was written successfully.
-bool exportRobot(const Robot& robot, const std::string& out_filename);
+// Serializes a robot to a URDF file atomically.
+// When allow_replace is false, fails without modifying an existing destination and sets
+// *already_exists_out = true if provided.
+bool exportRobot(const Robot& robot, const std::string& out_filename, bool allow_replace = true,
+                 bool* already_exists_out = nullptr);
 
 }  // namespace urdf

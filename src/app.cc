@@ -39,7 +39,7 @@ constexpr const char* kModName = "Cmd";
 constexpr const char* kModName = "Ctrl";
 #endif
 
-App::App(int argc, char* argv[]) : bShowGrid_(true) {
+App::App(int argc, char* argv[]) : bShowGrid_(true), document_id_(ipc::generateRandomId()) {
     loguru::init(argc, argv);
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -47,9 +47,12 @@ App::App(int argc, char* argv[]) : bShowGrid_(true) {
             ++i;  // Skip loguru verbosity value.
             continue;
         }
-        if (!arg.empty() && arg[0] != '-') {
+        if (arg == "--agent-bridge") {
+            start_agent_bridge_ = true;
+            continue;
+        }
+        if (!arg.empty() && arg[0] != '-' && initial_file_path_.empty()) {
             initial_file_path_ = std::move(arg);
-            break;
         }
     }
 }
@@ -137,6 +140,9 @@ void App::setup() {
     if (!initial_file_path_.empty()) {
         loadFile(initial_file_path_);
     }
+    if (start_agent_bridge_) {
+        setAgentBridgeEnabled(true);
+    }
     updateWindowTitle();
 }
 
@@ -157,6 +163,7 @@ void App::update() {
     if (command_buffer_.revision() != rev_before) {
         reconcileSelection();
     }
+    pollAgentBridge();
     updateJointSweep();
     updateWindowTitle();
     analysis_.refresh(robot_, command_buffer_.revision(), bCheckSelfCollisions_);
@@ -253,9 +260,14 @@ void App::drawMenu() {
     drawStatusBar();
     drawActiveModal();
 
+    // Capture ImGui interaction state while the ImGui frame is live so App::update() (which runs
+    // before rlImGuiBegin()) can guard live agent mutations without clobbering active edits.
+    gui_item_active_last_frame_ = ImGui::IsAnyItemActive();
+    gui_popup_open_last_frame_ = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+
     // Seal property-edit command coalescing once no widget, gizmo, or popup is actively editing.
-    if (!ImGui::IsAnyItemActive() && gizmo_.state < RGIZMO_STATE_ACTIVE && !hasOpenModal() &&
-        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+    if (!gui_item_active_last_frame_ && gizmo_.state < RGIZMO_STATE_ACTIVE && !hasOpenModal() &&
+        !gui_popup_open_last_frame_) {
         command_buffer_.breakMerge();
     }
 
@@ -263,6 +275,22 @@ void App::drawMenu() {
 }
 
 void App::draw() {
+    if (IsWindowMinimized()) {
+        // Reconcile any active widget/gizmo edits before clearing cached ImGui flags so
+        // minimizing cannot leave live agent mutations stuck as "busy" or drop in-flight edits.
+        if (gui_item_active_last_frame_ || pending_rename_.active() ||
+            gizmo_.state >= RGIZMO_STATE_ACTIVE) {
+            commitActiveEdits();
+            resetGizmoState();
+        }
+        gui_item_active_last_frame_ = false;
+        gui_popup_open_last_frame_ = false;
+        // Keep the loop responsive for the Agent Bridge while skipping 3D/UI rendering overhead.
+        BeginDrawing();
+        EndDrawing();
+        return;
+    }
+
     // Compute viewport rect (right of side panel, below menu bar)
     const Rectangle viewport = getViewportRect();
     const int vp_w = static_cast<int>(viewport.width);
@@ -402,7 +430,14 @@ void App::newRobot() {
     command_buffer_.reset();
     urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     robot_ = std::make_shared<urdf::Robot>(root);
+    std::error_code cwd_ec;
+    const auto cwd = std::filesystem::current_path(cwd_ec);
+    if (!cwd_ec) {
+        robot_->setUrdfDir(cwd.string());
+    }
     robot_->setShader(shader_);
+    document_id_ = ipc::generateRandomId();
+    doc_meta_revision_ = 0;
     doc_ = {};
     poses_.resetForNewDocument();
 }
@@ -432,15 +467,26 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     command_buffer_.reset();
     poses_.stopSweep();
     robot_ = std::move(new_robot);
+    document_id_ = ipc::generateRandomId();
+    doc_meta_revision_ = 0;
+
+    auto normalizeAbsPath = [](const std::string& p) -> std::string {
+        if (p.empty()) return {};
+        std::error_code abs_ec;
+        const auto abs = std::filesystem::absolute(std::filesystem::path(p), abs_ec);
+        return abs_ec ? p : abs.lexically_normal().string();
+    };
 
     DocumentState next_doc;
-    next_doc.file_path = file_path;
-    next_doc.xacro_source = xacro_source;
+    next_doc.file_path = normalizeAbsPath(file_path);
+    next_doc.xacro_source = normalizeAbsPath(xacro_source);
     if (!xacro_source.empty()) {
         next_doc.xacro_args = std::move(xacro_args);
     }
     const std::string& disk_path = next_doc.activeDiskPath();
-    next_doc.watched_mtime = loaded_mtime ? loaded_mtime : editor::queryFileMtime(disk_path);
+    const auto sync_mtime = loaded_mtime ? loaded_mtime : editor::queryFileMtime(disk_path);
+    next_doc.disk_sync_mtime = sync_mtime;
+    next_doc.watched_mtime = sync_mtime;
     doc_ = std::move(next_doc);
 
     if (doc_.activeDiskPath() != prev_disk_path) {
@@ -453,12 +499,19 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
 
 bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
                                const std::vector<std::pair<std::string, std::string>>& xacro_args,
-                               bool silent_errors, bool record_recent) {
+                               bool silent_errors, bool record_recent, std::string* error_out) {
+    auto handleErr = [&](std::string msg, bool missing_xacro = false) {
+        if (error_out) {
+            *error_out = std::move(msg);
+        } else {
+            reportLoadError(std::move(msg), silent_errors, missing_xacro);
+        }
+    };
     const auto pre_load_mtime = editor::queryFileMtime(path);
     if (is_xacro) {
         const urdf::XacroResult xacro_res = urdf::expandXacroFile(path, xacro_args);
         if (!xacro_res.ok) {
-            reportLoadError(xacro_res.error, silent_errors, xacro_res.executable_not_found);
+            handleErr(xacro_res.error, xacro_res.executable_not_found);
             return false;
         }
         std::error_code dir_ec;
@@ -469,7 +522,7 @@ bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
                                          .string();
         auto res = urdf::buildRobotFromString(xacro_res.xml, urdf_dir);
         if (!res.value) {
-            reportLoadError(res.error, silent_errors);
+            handleErr(res.error);
             return false;
         }
         // Keep current_file_path_ empty so Save prompts for a .urdf path instead of overwriting
@@ -480,7 +533,7 @@ bool App::loadDocumentFromDisk(const std::string& path, bool is_xacro,
 
     auto res = urdf::buildRobot(path.c_str());
     if (!res.value) {
-        reportLoadError(res.error, silent_errors);
+        handleErr(res.error);
         return false;
     }
     activateLoadedRobot(*res.value, path, "", {}, pre_load_mtime, record_recent);
@@ -603,32 +656,44 @@ void App::openFile() {
     }
 }
 
-bool App::writeRobotToPath(const std::string& path) {
+bool App::writeRobotToPathSilent(const std::string& path, bool allow_replace,
+                                 bool* already_exists_out) {
+    if (already_exists_out) *already_exists_out = false;
     if (!robot_) return false;
     commitActiveEdits();
 
     // exportRobot() rebases relative asset paths non-destructively for path's directory, so a
     // failed write leaves robot_ completely untouched and undo/redo history stays intact.
-    if (exportRobot(*robot_, path)) {
+    if (exportRobot(*robot_, path, allow_replace, already_exists_out)) {
         std::error_code dir_ec;
         const std::filesystem::path abs_path = std::filesystem::absolute(path, dir_ec);
-        const std::string target_dir = (!dir_ec ? abs_path : std::filesystem::path(path))
-                                           .parent_path()
-                                           .lexically_normal()
-                                           .string();
+        const std::string normalized_path =
+            (!dir_ec ? abs_path : std::filesystem::path(path)).lexically_normal().string();
+        const std::string target_dir =
+            std::filesystem::path(normalized_path).parent_path().lexically_normal().string();
         if (!target_dir.empty()) {
             robot_->setUrdfDir(target_dir);
         }
         xml_preview_.invalidate();
+        const bool path_changed = (doc_.file_path != normalized_path);
         DocumentState saved_doc;
-        saved_doc.file_path = path;
-        saved_doc.watched_mtime = editor::queryFileMtime(path);
+        saved_doc.file_path = normalized_path;
+        const auto saved_mtime = editor::queryFileMtime(normalized_path);
+        saved_doc.disk_sync_mtime = saved_mtime;
+        saved_doc.watched_mtime = saved_mtime;
         doc_ = std::move(saved_doc);
+        if (path_changed) {
+            ++doc_meta_revision_;
+        }
         command_buffer_.setSavePoint();
-        recordRecentFile(path);
+        recordRecentFile(normalized_path);
         return true;
     }
+    return false;
+}
 
+bool App::writeRobotToPath(const std::string& path) {
+    if (writeRobotToPathSilent(path)) return true;
     openModal(SaveErrorModal{fmt::format("Could not write URDF file '{}'.", path)});
     return false;
 }
@@ -976,6 +1041,24 @@ void App::drawToolbar() {
             ImGui::EndMenu();
         }
 
+        if (ImGui::BeginMenu("Tools")) {
+            bool bridge_on = agent_bridge_ && agent_bridge_->isRunning();
+            if (ImGui::MenuItem("Enable Agent Bridge", nullptr, &bridge_on)) {
+                setAgentBridgeEnabled(bridge_on);
+            }
+            if (bridge_on && agent_bridge_) {
+                ImGui::Separator();
+                ImGui::TextDisabled("PID: %lld", static_cast<long long>(agent_bridge_->pid()));
+                ImGui::TextDisabled("CLI: urdf-editor live status --pid %lld",
+                                    static_cast<long long>(agent_bridge_->pid()));
+            } else if (!agent_bridge_error_.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "%s",
+                                   agent_bridge_error_.c_str());
+            }
+            ImGui::EndMenu();
+        }
+
         if (ImGui::BeginMenu("Help")) {
             if (ImGui::MenuItem("About")) {
                 openModal(AboutModal{});
@@ -1035,6 +1118,8 @@ void App::AnalysisCache::refresh(const urdf::RobotPtr& active_robot, uint64_t co
 }
 
 void App::cleanup() {
+    setAgentBridgeEnabled(false);
+    agent_bridge_.reset();
     // Release commands, modals, cached link handles, and robot GPU resources while the OpenGL
     // context is still alive.
     clearSelection();
@@ -1045,6 +1130,7 @@ void App::cleanup() {
     command_buffer_.reset();
     robot_.reset();
     removePlatformGestures();
+    capture_fb_.reset();
     scene_fb_.reset();
     UnloadShader(shader_);
     UnloadShader(outline_shader_);
