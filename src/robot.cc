@@ -47,15 +47,11 @@ Origin::Origin(const char* xyz_s, const char* rpy_s) {
     xyz.x = xyz.y = xyz.z = 0.0F;
     rpy.x = rpy.y = rpy.z = 0.0F;
 
-    if (!xyz_s || std::strlen(xyz_s) == 0) {
-        LOG_F(WARNING, "Origin xyz is empty");
-    } else if (!tryParseVec3(xyz_s, xyz)) {
+    if (xyz_s && std::strlen(xyz_s) > 0 && !tryParseVec3(xyz_s, xyz)) {
         LOG_F(WARNING, "Invalid origin xyz: '%s'", xyz_s);
     }
 
-    if (!rpy_s || std::strlen(rpy_s) == 0) {
-        LOG_F(WARNING, "Origin rpy is empty");
-    } else if (!tryParseVec3(rpy_s, rpy)) {
+    if (rpy_s && std::strlen(rpy_s) > 0 && !tryParseVec3(rpy_s, rpy)) {
         LOG_F(WARNING, "Invalid origin rpy: '%s'", rpy_s);
     }
 }

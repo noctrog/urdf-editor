@@ -186,6 +186,7 @@ struct Material {
 
 // Stores the six independent elements of a symmetric inertia tensor.
 struct Inertia {
+    Inertia() = default;
     Inertia(float ixx, float iyy, float izz, float ixy, float ixz, float iyz);
 
     bool operator==(const Inertia& other) const {
@@ -194,14 +195,20 @@ struct Inertia {
     }
     bool operator!=(const Inertia& other) const { return !(*this == other); }
 
-    float ixx, iyy, izz, ixy, ixz, iyz;
+    float ixx = 0.0F;
+    float iyy = 0.0F;
+    float izz = 0.0F;
+    float ixy = 0.0F;
+    float ixz = 0.0F;
+    float iyz = 0.0F;
 };
 
 // Stores a link's mass, inertia tensor, and center-of-mass pose.
 struct Inertial {
-    explicit Inertial(const char* xyz = nullptr, const char* rpy = nullptr, float mass = 0.0F,
-                      float ixx = 0.0F, float iyy = 0.0F, float izz = 0.0F, float ixy = 0.0F,
-                      float ixz = 0.0F, float iyz = 0.0F);
+    Inertial() = default;
+    Inertial(const char* xyz, const char* rpy, float mass = 0.0F, float ixx = 0.0F,
+             float iyy = 0.0F, float izz = 0.0F, float ixy = 0.0F, float ixz = 0.0F,
+             float iyz = 0.0F);
 
     bool operator==(const Inertial& other) const {
         return origin == other.origin && mass == other.mass && inertia == other.inertia;
@@ -209,7 +216,7 @@ struct Inertial {
     bool operator!=(const Inertial& other) const { return !(*this == other); }
 
     Origin origin;
-    float mass;
+    float mass = 0.0F;
     Inertia inertia;
 };
 
