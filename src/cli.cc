@@ -6,6 +6,7 @@
 #include <embedded_skill.h>
 #include <fmt/format.h>
 #include <robot.h>
+#include <scene_renderer.h>
 #include <xacro.h>
 
 #include <algorithm>
@@ -68,8 +69,8 @@ bool isKnownSubcommand(const std::string& token) {
         "compute-inertia", "fit-collision",
         "material-add",    "material-update",
         "material-rename", "material-delete",
-        "set-pose",        "batch",
-        "request",
+        "set-pose",        "render",
+        "batch",           "request",
     };
     return kSubcommands.count(token) > 0;
 }
@@ -1084,6 +1085,13 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
                 new_robot_name = args[++i];
             }
         } else if (a == "-o" || a == "--output") {
+            if (cmd == "render") {
+                cmd_tokens.push_back(a);
+                if (i + 1 < args.size()) {
+                    cmd_tokens.push_back(args[++i]);
+                }
+                continue;
+            }
             if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], true)) {
                 err << "Error: " << a << " requires a non-empty output path (or '-').\n";
                 return 2;
@@ -1094,6 +1102,10 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         } else if (a == "--dry-run") {
             dry_run = true;
         } else if (a == "--overwrite") {
+            if (cmd == "render") {
+                cmd_tokens.push_back(a);
+                continue;
+            }
             overwrite = true;
         } else if (a == "--pose") {
             if (i + 1 >= args.size() || isMissingOptionOperand(args[i + 1], false)) {
@@ -1220,6 +1232,11 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         req_json_str = envelope.dump();
     }
 
+    if (cmd == "render" && (in_place || dry_run)) {
+        err << "Error: --in-place and --dry-run do not apply to 'render' (pass -o <out.png>).\n";
+        return 2;
+    }
+
     // Centralized persistence policy checks.
     if (in_place && !output_file.empty()) {
         err << "Error: cannot combine --in-place with -o/--output.\n";
@@ -1280,6 +1297,9 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     } verbosity_guard{loguru::g_stderr_verbosity};
     loguru::g_stderr_verbosity = verbosity.value_or(loguru::Verbosity_WARNING);
 
+    // Declare HeadlessRenderSession BEFORE robot and history so all GPU models and detached undo
+    // resources are released while the hidden OpenGL context (if opened) is still active.
+    render::HeadlessRenderSession render_session;
     urdf::RobotPtr robot;
     if (create_new) {
         auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
@@ -1315,8 +1335,32 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
 
     CommandBuffer history;
     ops::EditContext ctx{robot, &history, Shader{}};
+    agent::ExecutionHooks hooks;
+    hooks.on_render = [&](const agent::RenderSceneArgs& render_args) -> agent::HookResult {
+        auto rejectOverwrite = [](const std::string& msg) {
+            agent::HookResult hr;
+            hr.ok = false;
+            hr.error_code = "invalid_argument";
+            hr.error_field = "output";
+            hr.error_message = msg;
+            return hr;
+        };
+        if (!input_file.empty() && pathsResolveToSameFile(render_args.output, input_file)) {
+            return rejectOverwrite("Refusing to overwrite the input file with a render.");
+        }
+        if (!pose_file.empty() && pathsResolveToSameFile(render_args.output, pose_file)) {
+            return rejectOverwrite("Refusing to overwrite the pose file with a render.");
+        }
+        for (const std::string& extra_in : extra_input_files) {
+            if (pathsResolveToSameFile(render_args.output, extra_in)) {
+                return rejectOverwrite(
+                    fmt::format("Refusing to overwrite input file '{}' with a render.", extra_in));
+            }
+        }
+        return render_session.render(robot, render_args, &ctx.shader);
+    };
     const agent::DispatchResult dr =
-        agent::executeRequest(req_json_str, ctx, agent::ExecutionHooks{}, /*pretty=*/true);
+        agent::executeRequest(req_json_str, ctx, hooks, /*pretty=*/true);
 
     if (!dr.ok) {
         out << dr.json << '\n';
@@ -1374,6 +1418,8 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
 
 bool shouldRunHeadless(int argc, char* argv[]) {
     bool saw_positional = false;
+    bool saw_agent_bridge = false;
+    bool saw_headless = false;
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         const std::string arg(argv[i]);
@@ -1384,6 +1430,11 @@ bool shouldRunHeadless(int argc, char* argv[]) {
             continue;
         }
         if (arg == "--agent-bridge") {
+            saw_agent_bridge = true;
+            continue;
+        }
+        if (arg == "--headless") {
+            saw_headless = true;
             continue;
         }
         if (!arg.empty() && arg[0] == '-') {
@@ -1396,15 +1447,19 @@ bool shouldRunHeadless(int argc, char* argv[]) {
             }
         }
     }
-    return false;
+    return saw_headless && !saw_agent_bridge;
 }
 
 void printUsage(std::ostream& out, const std::string& prog_name) {
     out << "Usage:\n"
-        << "  " << prog_name << " [--agent-bridge] [robot.urdf|robot.xacro]   Launch 3D GUI\n"
-        << "  " << prog_name << " <command> <file|--new [name]> [options]     Headless JSON CLI\n"
-        << "  " << prog_name << " live <command> [options]                    Control live GUI\n"
-        << "  " << prog_name << " capabilities | skill show|install           Agent discovery\n\n"
+        << "  " << prog_name
+        << " [--agent-bridge [--headless]] [robot.urdf|robot.xacro]   Launch GUI / hidden bridge\n"
+        << "  " << prog_name
+        << " <command> <file|--new [name]> [options]                  Headless JSON CLI\n"
+        << "  " << prog_name
+        << " live <command> [options]                                 Control live bridge\n"
+        << "  " << prog_name
+        << " capabilities | skill show|install                        Agent discovery\n\n"
         << "Global options:\n"
         << "  -h, --help                Show this help message and exit\n"
         << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n\n"
@@ -1416,14 +1471,14 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "             rename-link, rename-joint, clone-subtree, mirror-subtree\n"
         << "  Edit:      update-link, update-joint, compute-inertia, fit-collision,\n"
         << "             material-add, material-update, material-rename, material-delete\n"
-        << "  Pose/View: set-pose, select (live), render (live)\n"
+        << "  Pose/View: set-pose, render, select (live)\n"
         << "  Session:   live list, live status, live new, live open, live reload,\n"
         << "             live save, live undo, live redo, batch, request\n\n"
         << "Headless options:\n"
         << "  --new [name]              Start from a new empty robot instead of a file\n"
         << "  --pose <file.yaml>        Apply joint positions from YAML before running\n"
         << "  --xacro-arg <name=value>  Pass a <xacro:arg> override for .xacro inputs\n"
-        << "  -o, --output <out|->      Write resulting URDF to a file (or '-' for raw XML)\n"
+        << "  -o, --output <out|->      Write URDF (or PNG for 'render'); '-' writes raw XML\n"
         << "  --in-place                Overwrite the input .urdf/.xml file atomically\n"
         << "  --overwrite               Allow -o to replace an existing file\n"
         << "  --dry-run                 Validate & return result JSON without writing\n\n"
@@ -1458,6 +1513,12 @@ int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::os
         std::vector<std::string> sub_args(args.begin() + static_cast<std::ptrdiff_t>(idx),
                                           args.end());
         return runHeadlessSubcommand(sub_args, leading_verbosity, out, err, in);
+    }
+
+    if (first == "--headless") {
+        err << "Error: --headless requires --agent-bridge (or run a headless subcommand directly, "
+               "e.g. 'urdf-editor render <file> -o out.png').\n";
+        return 2;
     }
 
     if (!first.empty() && first[0] == '-') {

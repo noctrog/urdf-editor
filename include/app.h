@@ -6,6 +6,7 @@
 #include <raygizmo.h>
 #include <raylib.h>
 #include <robot.h>
+#include <scene_renderer.h>
 #include <xacro.h>
 
 #include <cstdint>
@@ -44,39 +45,15 @@ class App {
     void drawMenu();
     // Draws the robot scene into the supplied viewport rectangle (interactive viewport pass).
     void drawScene(Rectangle viewport);
-    // Parameters for a pure, side-effect-free 3D scene render pass.
-    struct SceneRenderParams {
-        Camera camera{};
-        Rectangle viewport{};
-        bool show_grid = true;
-        bool show_visuals = true;
-        bool xray_visuals = false;
-        bool show_collisions = true;
-        bool show_link_frames = false;
-        bool show_inertials = false;
-        urdf::LinkNodePtr hovered_link;
-        urdf::LinkNodePtr selected_link;
-        urdf::JointNodePtr selected_joint;
-        const std::set<const urdf::LinkNode*>* colliding_links = nullptr;
-        Color background = LIGHTGRAY;
-    };
+    using SceneRenderParams = render::SceneRenderParams;
+    using CameraPreset = render::CameraPreset;
+    using SceneFramebuffer = render::SceneFramebuffer;
     // Pure scene rendering pass with no input reads, gizmo mutations, or framebuffer rebinding.
     void renderSceneOnly(const SceneRenderParams& params);
-    // Renders the active robot into capture_fb_ and exports an atomic PNG without mutating UI
-    // state or user camera/overlays. When allow_replace is false, fails atomically if output_path
-    // already exists and sets *already_exists_out = true.
-    bool renderOffscreenPng(const std::string& output_path, const Camera& cam, int width,
-                            int height, const SceneRenderParams& overlay_opts,
-                            std::string& error_out, bool allow_replace = true,
-                            bool* already_exists_out = nullptr);
     // Draws a stencil-based outline around a selected link.
     void drawSelectionOutline(const std::shared_ptr<urdf::LinkNode>& link, Rectangle viewport);
     // Draws the selected joint's axis and, when applicable, its motion limits.
     void drawJointAxis(const urdf::JointNodePtr& joint);
-    // Draws RGB XYZ coordinate frames at every link's world transform.
-    void drawLinkFrames() const;
-    // Draws per-link centers of mass, principal inertia boxes, and the total robot CoM.
-    void drawInertials() const;
     // Draws the scene texture and handles viewport-specific interactions.
     void drawViewport();
     // Releases graphics and UI resources before the window closes.
@@ -147,11 +124,6 @@ class App {
     // Returns:
     //   A post-edit callback suitable for an undoable property widget.
     std::function<void()> materialUpdateAction(const std::string& material_name);
-
-    // Standard camera viewpoints selectable via menu or numpad shortcuts.
-    enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
-    // Returns the unit viewing direction from target toward camera for preset.
-    static Vector3 cameraPresetDirection(CameraPreset preset);
 
     // Updates camera orbit, pan, zoom, and trackpad gestures from viewport input.
     void updateCamera(const PlatformGestureDelta& gestures);
@@ -261,37 +233,6 @@ class App {
     int outline_loc_center_ = -1;
 
     NFD::Guard nfdguard_;
-
-    // Non-copyable RAII wrapper for the off-screen scene framebuffer and depth-stencil RBO.
-    // Call reset() while the OpenGL context is still active (e.g. in App::cleanup()).
-    class SceneFramebuffer {
-       public:
-        SceneFramebuffer() = default;
-        ~SceneFramebuffer();
-        SceneFramebuffer(const SceneFramebuffer&) = delete;
-        SceneFramebuffer& operator=(const SceneFramebuffer&) = delete;
-
-        // Recreates the framebuffer attachments if width or height differs from the current size.
-        void ensureSize(int width, int height);
-        // Releases existing attachments and allocates fresh color and depth-stencil buffers.
-        void recreate(int width, int height);
-        // Releases all GPU attachments and zeroes handles (safe to call repeatedly).
-        void reset();
-
-        const RenderTexture2D& target() const { return render_texture_; }
-        Texture2D& colorTexture() { return render_texture_.texture; }
-        unsigned int id() const { return render_texture_.id; }
-        int width() const { return render_texture_.texture.width; }
-        int height() const { return render_texture_.texture.height; }
-        bool valid() const {
-            return render_texture_.id != 0 && render_texture_.texture.id != 0 && width() > 0 &&
-                   height() > 0;
-        }
-
-       private:
-        RenderTexture2D render_texture_{};
-        unsigned int depth_stencil_rbo_ = 0;
-    };
 
     SceneFramebuffer scene_fb_;
     SceneFramebuffer capture_fb_;
@@ -520,6 +461,11 @@ class App {
     // Tracks startup CLI path, active document state, user auto-reload preference, and history.
     std::string initial_file_path_;
     bool start_agent_bridge_{false};
+    bool headless_{false};
+    bool window_initialized_{false};
+    bool rlimgui_initialized_{false};
+    bool gizmo_initialized_{false};
+    bool gestures_installed_{false};
     std::unique_ptr<ipc::BridgeServer> agent_bridge_;
     std::string agent_bridge_error_;
     std::string document_id_;

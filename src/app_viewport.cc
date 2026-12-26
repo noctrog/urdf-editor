@@ -31,68 +31,20 @@ const Vector3 kDefaultCameraPosition = {0.0F, 1.5F, 2.5F};
 const Vector3 kDefaultCameraTarget = {0.0F, 0.0F, 0.0F};
 const Vector3 kDefaultCameraUp = {0.0F, 0.0F, 1.0F};
 
-// Grid
-constexpr int kGridSlices = 10;
-constexpr float kGridSpacing = 1.0F;
-constexpr float kGridAxisColor = 0.5F;
-constexpr float kGridLineColor = 0.75F;
-constexpr float kWorldAxesLength = 0.5F;
-
 // Selection outline
 constexpr float kOutlineWidthPx = 5.0F;
 constexpr float kOutlineColor[4] = {1.0F, 0.65F, 0.0F, 1.0F};
 
-// Joint axis & inspection overlays
+// Joint axis overlay
 constexpr float kAxisLength = 0.3F;
 constexpr float kAxisTipLength = 0.04F;
 constexpr float kAxisTipRadius = 0.015F;
 constexpr float kAxisSphereRadius = 0.015F;
-constexpr float kLinkFrameLength = 0.15F;
-constexpr float kLinkComRadius = 0.025F;
-constexpr float kTotalComRadius = 0.04F;
 const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
 
 // Gizmo snapping increments (hold Ctrl or toggle View -> Gizmo Snap)
 constexpr float kGizmoSnapTranslation = 0.05F;
 constexpr float kGizmoSnapRotationRad = 15.0F * DEG2RAD;
-
-// Draws a Z-up ground reference grid on the XY plane centered at the origin.
-void drawGridZUp(int slices, float spacing) {
-    int half_slices = slices / 2;
-
-    rlBegin(RL_LINES);
-    for (int i = -half_slices; i <= half_slices; i++) {
-        if (i == 0) {
-            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
-            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
-            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
-            rlColor3f(kGridAxisColor, kGridAxisColor, kGridAxisColor);
-        } else {
-            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
-            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
-            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
-            rlColor3f(kGridLineColor, kGridLineColor, kGridLineColor);
-        }
-
-        rlVertex3f(static_cast<float>(i) * spacing, static_cast<float>(-half_slices) * spacing,
-                   0.0F);
-        rlVertex3f(static_cast<float>(i) * spacing, static_cast<float>(half_slices) * spacing,
-                   0.0F);
-
-        rlVertex3f(static_cast<float>(-half_slices) * spacing, static_cast<float>(i) * spacing,
-                   0.0F);
-        rlVertex3f(static_cast<float>(half_slices) * spacing, static_cast<float>(i) * spacing,
-                   0.0F);
-    }
-    rlEnd();
-}
-
-// Draws RGB world coordinate axes of the given length from the origin (+X red, +Y green, +Z blue).
-void drawWorldAxes(float length) {
-    DrawLine3D(Vector3Zero(), {length, 0.0F, 0.0F}, RED);
-    DrawLine3D(Vector3Zero(), {0.0F, length, 0.0F}, GREEN);
-    DrawLine3D(Vector3Zero(), {0.0F, 0.0F, length}, BLUE);
-}
 
 // Pans the camera right and up in the camera's screen plane, keeping the target in sync.
 void cameraPan(Camera3D* camera, float dx, float dy) {
@@ -241,35 +193,13 @@ void App::resetCamera() {
     camera_.projection = CAMERA_PERSPECTIVE;
 }
 
-Vector3 App::cameraPresetDirection(CameraPreset preset) {
-    // Slight horizontal offset for top/bottom avoids gimbal lock with Z-up while keeping +X right.
-    constexpr float kPoleEps = 0.001F;
-    switch (preset) {
-        case CameraPreset::kIsometric:
-            return Vector3Normalize({1.0F, -1.0F, 1.0F});
-        case CameraPreset::kFront:
-            return {1.0F, 0.0F, 0.0F};
-        case CameraPreset::kBack:
-            return {-1.0F, 0.0F, 0.0F};
-        case CameraPreset::kRight:
-            return {0.0F, -1.0F, 0.0F};
-        case CameraPreset::kLeft:
-            return {0.0F, 1.0F, 0.0F};
-        case CameraPreset::kTop:
-            return Vector3Normalize({0.0F, -kPoleEps, 1.0F});
-        case CameraPreset::kBottom:
-            return Vector3Normalize({0.0F, -kPoleEps, -1.0F});
-    }
-    return Vector3Normalize({1.0F, -1.0F, 1.0F});
-}
-
 void App::setCameraPreset(CameraPreset preset) {
     float dist = Vector3Distance(camera_.position, camera_.target);
     if (dist < 0.2F) {
         dist = Vector3Distance(kDefaultCameraPosition, kDefaultCameraTarget);
     }
 
-    const Vector3 dir = cameraPresetDirection(preset);
+    const Vector3 dir = render::cameraPresetDirection(preset);
     camera_.position = Vector3Add(camera_.target, Vector3Scale(dir, dist));
     camera_.up = kDefaultCameraUp;
     syncOrthoStandoff(&camera_);
@@ -560,192 +490,15 @@ void App::drawJointAxis(const urdf::JointNodePtr& joint) {
     }
 }
 
-void App::drawLinkFrames() const {
-    if (!robot_) return;
-
-    ScopedNoDepthTest no_depth;
-
-    robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
-        const Vector3 origin = urdf::PosFromMatrix(link->w_T_l);
-        const Vector3 x_end = Vector3Transform({kLinkFrameLength, 0.0F, 0.0F}, link->w_T_l);
-        const Vector3 y_end = Vector3Transform({0.0F, kLinkFrameLength, 0.0F}, link->w_T_l);
-        const Vector3 z_end = Vector3Transform({0.0F, 0.0F, kLinkFrameLength}, link->w_T_l);
-        DrawLine3D(origin, x_end, RED);
-        DrawLine3D(origin, y_end, GREEN);
-        DrawLine3D(origin, z_end, BLUE);
-    });
-}
-
-void App::drawInertials() const {
-    if (!robot_) return;
-
-    ScopedNoDepthTest no_depth;
-
-    static constexpr int kBoxEdges[12][2] = {
-        {0, 1}, {1, 3}, {3, 2}, {2, 0},  // -z face
-        {4, 5}, {5, 7}, {7, 6}, {6, 4},  // +z face
-        {0, 4}, {1, 5}, {2, 6}, {3, 7},  // vertical edges
-    };
-
-    robot_->forEveryLink([](const urdf::LinkNodePtr& link) {
-        if (!link->link.inertial) return;
-        const urdf::Inertial& in = *link->link.inertial;
-        if (!(in.mass > 0.0F) || !std::isfinite(in.mass)) return;
-        const Matrix w_t_c = MatrixMultiply(in.origin.toMatrix(), link->w_T_l);
-        const Vector3 com = urdf::PosFromMatrix(w_t_c);
-
-        DrawSphere(com, kLinkComRadius, MAGENTA);
-
-        const urdf::PrincipalInertiaBox box = urdf::computeInertiaBox(in.mass, in.inertia);
-        if (!box.valid) return;
-
-        const Matrix w_t_box = MatrixMultiply(box.rotation, w_t_c);
-        const float hx = box.dimensions.x * 0.5F;
-        const float hy = box.dimensions.y * 0.5F;
-        const float hz = box.dimensions.z * 0.5F;
-
-        Vector3 corners[8];
-        for (int i = 0; i < 8; ++i) {
-            const float sx = (i & 1) ? hx : -hx;
-            const float sy = (i & 2) ? hy : -hy;
-            const float sz = (i & 4) ? hz : -hz;
-            corners[i] = Vector3Transform({sx, sy, sz}, w_t_box);
-        }
-        for (const auto& edge : kBoxEdges) {
-            DrawLine3D(corners[edge[0]], corners[edge[1]], SKYBLUE);
-        }
-    });
-
-    const urdf::Robot::CenterOfMass total_com = robot_->computeCenterOfMass();
-    if (total_com.total_mass > 0.0F) {
-        DrawSphere(total_com.position, kTotalComRadius, GOLD);
-        const Vector3 ground{total_com.position.x, total_com.position.y, 0.0F};
-        DrawLine3D(total_com.position, ground, GOLD);
-        constexpr float kCrossSize = 0.06F;
-        DrawLine3D({ground.x - kCrossSize, ground.y, 0.0F}, {ground.x + kCrossSize, ground.y, 0.0F},
-                   GOLD);
-        DrawLine3D({ground.x, ground.y - kCrossSize, 0.0F}, {ground.x, ground.y + kCrossSize, 0.0F},
-                   GOLD);
-    }
-}
-
 void App::renderSceneOnly(const SceneRenderParams& params) {
-    ClearBackground(params.background);
-    glClear(GL_STENCIL_BUFFER_BIT);
-
-    float camera_pos[3] = {params.camera.position.x, params.camera.position.y,
-                           params.camera.position.z};
-    SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], camera_pos, SHADER_UNIFORM_VEC3);
-
-    BeginMode3D(params.camera);
-
-    if (params.show_grid) {
-        drawGridZUp(kGridSlices, kGridSpacing);
-        drawWorldAxes(kWorldAxesLength);
-    }
-
-    if (robot_) {
-        urdf::Robot::DrawOptions draw_opts;
-        draw_opts.show_visuals = params.show_visuals;
-        draw_opts.xray_visuals = params.xray_visuals;
-        draw_opts.show_collisions = params.show_collisions;
-        draw_opts.colliding_links = params.colliding_links;
-        robot_->draw(params.hovered_link, params.selected_link, draw_opts);
-    }
-
-    if (params.selected_link && params.show_visuals) {
-        drawSelectionOutline(params.selected_link, params.viewport);
-    }
-
-    if (params.show_link_frames) {
-        drawLinkFrames();
-    }
-
-    if (params.show_inertials) {
-        drawInertials();
-    }
-
-    if (params.selected_joint) {
-        drawJointAxis(params.selected_joint);
-    }
-
-    EndMode3D();
-}
-
-bool App::renderOffscreenPng(const std::string& output_path, const Camera& cam, int width,
-                             int height, const SceneRenderParams& overlay_opts,
-                             std::string& error_out, bool allow_replace, bool* already_exists_out) {
-    if (already_exists_out) *already_exists_out = false;
-    if (width < agent::kMinRenderDim || height < agent::kMinRenderDim ||
-        width > agent::kMaxRenderDim || height > agent::kMaxRenderDim) {
-        error_out = fmt::format("Render dimensions must be between {} and {} pixels.",
-                                agent::kMinRenderDim, agent::kMaxRenderDim);
-        return false;
-    }
-    capture_fb_.ensureSize(width, height);
-    if (!capture_fb_.valid()) {
-        error_out = "Failed to allocate offscreen capture framebuffer.";
-        return false;
-    }
-
-    SceneRenderParams params = overlay_opts;
-    params.camera = cam;
-    params.viewport = {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height)};
-
-    BeginTextureMode(capture_fb_.target());
-    renderSceneOnly(params);
-    EndTextureMode();
-
-    // Restore lighting shader view position to the interactive viewport camera.
-    float restore_pos[3] = {camera_.position.x, camera_.position.y, camera_.position.z};
-    SetShaderValue(shader_, shader_.locs[SHADER_LOC_VECTOR_VIEW], restore_pos, SHADER_UNIFORM_VEC3);
-
-    struct ScopedImage {
-        Image img{};
-        ~ScopedImage() {
-            if (img.data != nullptr) UnloadImage(img);
+    render::renderScene(robot_, shader_, params, [&]() {
+        if (params.selected_link && params.show_visuals) {
+            drawSelectionOutline(params.selected_link, params.viewport);
         }
-    } captured{LoadImageFromTexture(capture_fb_.colorTexture())};
-    if (captured.img.data == nullptr || captured.img.width <= 0 || captured.img.height <= 0) {
-        error_out = "Failed to read pixels from offscreen framebuffer.";
-        return false;
-    }
-    ImageFlipVertical(&captured.img);
-
-    // Encode PNG in memory and write through the checked atomic writer (avoiding raylib's
-    // SaveFileData short-write blind spot while honoring allow_replace).
-    int png_size = 0;
-    struct ScopedMem {
-        unsigned char* ptr = nullptr;
-        ~ScopedMem() {
-            if (ptr != nullptr) MemFree(ptr);
+        if (params.selected_joint) {
+            drawJointAxis(params.selected_joint);
         }
-    } encoded{ExportImageToMemory(captured.img, ".png", &png_size)};
-    if (encoded.ptr == nullptr || png_size <= 0) {
-        error_out = fmt::format("Failed to encode PNG '{}'.", output_path);
-        return false;
-    }
-
-    const std::filesystem::path dest(output_path);
-    std::error_code ec;
-    if (dest.has_parent_path()) {
-        std::filesystem::create_directories(dest.parent_path(), ec);
-        if (ec) {
-            error_out = fmt::format("Failed to create output directory: {}", ec.message());
-            return false;
-        }
-    }
-
-    const std::string png_bytes(reinterpret_cast<const char*>(encoded.ptr),
-                                static_cast<size_t>(png_size));
-    bool already_exists = false;
-    std::string write_err;
-    if (!ipc::writeFileAtomically(dest, png_bytes, allow_replace, already_exists, write_err)) {
-        if (already_exists_out) *already_exists_out = already_exists;
-        error_out = write_err;
-        return false;
-    }
-    return true;
+    });
 }
 
 void App::drawScene(Rectangle viewport) {
@@ -912,75 +665,4 @@ void App::drawScene(Rectangle viewport) {
         rgizmo_draw(gizmo_, camera_, gizmo_target.worldPos(gizmo_target.current_origin), viewport);
         EndMode3D();
     }
-}
-
-App::SceneFramebuffer::~SceneFramebuffer() { reset(); }
-
-void App::SceneFramebuffer::ensureSize(int width, int height) {
-    if (width != this->width() || height != this->height()) {
-        recreate(width, height);
-    }
-}
-
-void App::SceneFramebuffer::reset() {
-    if (render_texture_.texture.id != 0) {
-        rlUnloadTexture(render_texture_.texture.id);
-    }
-    if (render_texture_.id != 0) {
-        // rlUnloadFramebuffer() also deletes attached depth/stencil renderbuffers.
-        rlUnloadFramebuffer(render_texture_.id);
-    } else if (depth_stencil_rbo_ != 0) {
-        glDeleteRenderbuffers(1, &depth_stencil_rbo_);
-    }
-    render_texture_ = {};
-    depth_stencil_rbo_ = 0;
-}
-
-void App::SceneFramebuffer::recreate(int width, int height) {
-    reset();
-    if (width <= 0 || height <= 0) return;
-
-    render_texture_.id = rlLoadFramebuffer();
-    if (render_texture_.id == 0) return;
-
-    rlEnableFramebuffer(render_texture_.id);
-
-    // Color texture
-    render_texture_.texture.id =
-        rlLoadTexture(nullptr, width, height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
-    if (render_texture_.texture.id == 0) {
-        rlDisableFramebuffer();
-        reset();
-        return;
-    }
-    render_texture_.texture.width = width;
-    render_texture_.texture.height = height;
-    render_texture_.texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-    render_texture_.texture.mipmaps = 1;
-
-    // Combined depth-stencil renderbuffer (required for stencil outline pass)
-    glGenRenderbuffers(1, &depth_stencil_rbo_);
-    glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_rbo_);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
-    rlFramebufferAttach(render_texture_.id, render_texture_.texture.id,
-                        RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
-    rlFramebufferAttach(render_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_DEPTH,
-                        RL_ATTACHMENT_RENDERBUFFER, 0);
-    rlFramebufferAttach(render_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_STENCIL,
-                        RL_ATTACHMENT_RENDERBUFFER, 0);
-
-    render_texture_.depth.id = depth_stencil_rbo_;
-    render_texture_.depth.width = width;
-    render_texture_.depth.height = height;
-
-    const bool complete = rlFramebufferComplete(render_texture_.id);
-    rlDisableFramebuffer();
-    if (!complete) {
-        reset();
-        return;
-    }
-
-    SetTextureFilter(render_texture_.texture, TEXTURE_FILTER_BILINEAR);
 }

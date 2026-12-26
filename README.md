@@ -149,12 +149,13 @@ Inspect, edit, validate, or batch-build URDF/Xacro files headlessly with JSON ou
 # Expand a .xacro file with overrides and export standalone URDF
 ./build/urdf-editor export-urdf --xacro-arg prefix=left_ robot.urdf.xacro -o out.urdf
 
-# Headless editing & multi-step batching (--new, -o, --in-place, or --dry-run)
+# Headless editing, batching, and windowless PNG rendering
 ./build/urdf-editor add-joint robot.urdf --parent base_link --name cam_joint --child-link cam_link -o out.urdf
 ./build/urdf-editor batch --new my_bot --file build_robot.json -o my_bot.urdf
+./build/urdf-editor render resources/r2d2.urdf -o /tmp/check.png --view iso --overlays visuals,frames,grid
 
-# Live GUI Agent Bridge (opt-in via flag or Tools -> Enable Agent Bridge)
-./build/urdf-editor --agent-bridge resources/r2d2.urdf
+# Live Agent Bridge (opt-in via flag, --headless for hidden background session, or Tools -> Enable Agent Bridge)
+./build/urdf-editor --agent-bridge [--headless] resources/r2d2.urdf
 ./build/urdf-editor live list
 ./build/urdf-editor live status
 ./build/urdf-editor live render -o /tmp/check.png --view iso --overlays visuals,frames,grid

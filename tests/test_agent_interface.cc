@@ -1408,3 +1408,101 @@ TEST_CASE("Command and IPC invariants: mimic undo, null guards, overflow, compou
         CHECK(res.error_code == "connection_failed");
     }
 }
+
+TEST_CASE("Headless render CLI routing, flag validation, and overwrite guards") {
+    auto shouldHeadless = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return cli::shouldRunHeadless(static_cast<int>(argv.size()), argv.data());
+    };
+
+    // --agent-bridge --headless routes to App (hidden bridge), whereas bare --headless errors in
+    // CLI.
+    CHECK_FALSE(shouldHeadless({"urdf-editor", "--agent-bridge", "--headless", "bot.urdf"}));
+    CHECK(shouldHeadless({"urdf-editor", "--headless", "bot.urdf"}));
+    CHECK(shouldHeadless({"urdf-editor", "render", "bot.urdf", "-o", "out.png"}));
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"--headless"}, out, err) == 2);
+        CHECK(err.str().find("--agent-bridge") != std::string::npos);
+    }
+
+    TempDir dir("urdf_hrender");
+    const std::filesystem::path urdf_path = dir.path / "bot.urdf";
+    const std::filesystem::path pose_path = dir.path / "pose.yaml";
+    const std::filesystem::path existing_png = dir.path / "existing.png";
+    {
+        auto robot = makeSimpleArmRobot();
+        REQUIRE(urdf::exportRobot(*robot, urdf_path.string()));
+        std::ofstream pf(pose_path);
+        pf << "shoulder: 0.25\n";
+        std::ofstream ef(existing_png);
+        ef << "existing png bytes";
+    }
+
+    // --in-place and --dry-run are rejected on standalone render.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"render", urdf_path.string(), "-o", (dir.path / "a.png").string(), "--in-place"},
+                  out, err) == 2);
+        CHECK(cli::runHeadless(
+                  {"render", urdf_path.string(), "-o", (dir.path / "a.png").string(), "--dry-run"},
+                  out, err) == 2);
+    }
+
+    // Refuses to overwrite the input URDF or pose YAML even with --overwrite (pure-CPU check).
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"render", urdf_path.string(), "-o", urdf_path.string(), "--overwrite"}, out,
+                  err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "--pose", pose_path.string(), "-o",
+                                pose_path.string(), "--overwrite"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+
+    // Existing destination without --overwrite and invalid view/overlays/size fail before GL init.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", existing_png.string()}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "file_exists");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--view", "bogus"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--overlays", "bogus"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--size", "16x16"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+}

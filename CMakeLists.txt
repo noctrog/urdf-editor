@@ -164,6 +164,7 @@ add_library(urdf_core STATIC
     src/robot_ops.cc
     src/robot_ops_api.cc
     src/robot_validation.cc
+    src/scene_renderer.cc
     src/urdf_export.cc
     src/urdf_parse.cc
     src/xacro.cc

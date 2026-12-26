@@ -6,15 +6,15 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
 # URDF Editor Agent Workflow
 
 `urdf-editor` has two explicit modes — do not mix them:
-- **Headless CLI** (`urdf-editor <command> ...`): operates on `.urdf`/`.xacro` files on disk (or `--new`) without opening a GUI.
-- **Live GUI Bridge** (`urdf-editor live <command> ...`): drives a running `urdf-editor` window over local IPC with undoable edits and offscreen PNG renders (`render`).
+- **Headless CLI** (`urdf-editor <command> ...`): operates on `.urdf`/`.xacro` files on disk (or `--new`) without opening a visible window, including windowless PNG capture via `render`.
+- **Live GUI Bridge** (`urdf-editor live <command> ...`): drives a running `urdf-editor` instance over local IPC with undoable edits and offscreen PNG renders (supports `--agent-bridge --headless` for a persistent hidden background session).
 
 ## Workflow
 
 1. **Discover capabilities and instances:**
    - Run `urdf-editor capabilities` for supported commands, units (meters, radians, kg, kg*m^2, URDF XYZ fixed-axis / intrinsic ZYX RPY), and protocol version.
    - For an open GUI window, run `urdf-editor live list` to get `pid`, `file`, and `robot_name`. Pass `--pid <pid>` (or set `URDF_EDITOR_PID`) if multiple windows are open.
-   - Launch a GUI with the bridge enabled: `urdf-editor --agent-bridge [path/to/robot.urdf]`.
+   - Launch with the bridge enabled: `urdf-editor --agent-bridge [path/to/robot.urdf]` (add `--headless` for a persistent hidden background session with no visible window).
 
 2. **Inspect before editing:**
    - Live: `live status`, `live tree`, `live get-link --link <name>`, `live get-joint --joint <name>`, `live get-transform --link <name>`, `live bounds`, `live get-pose`.
@@ -30,7 +30,7 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
 4. **Verify numerically and visually:**
    - Run `validate --strict` and `self-collision`. Check `coverage.tested_pairs` on `self-collision` to confirm collision geometry was actually tested.
    - Use `get-transform` and `bounds` to check joint alignment and dimensions.
-   - In live mode, render screenshots with `urdf-editor live render -o /tmp/check.png [--overwrite] --view iso` (views: `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, or `--eye x,y,z --target x,y,z`; `--overlays visuals,collisions,frames,inertials,grid,xray`; `--focus <link>`; `--size WxH` in 64–4096). Rendering leaves the user's camera and overlays unchanged.
+   - Capture offscreen PNG screenshots in headless mode (`urdf-editor render robot.urdf -o /tmp/check.png [--pose pose.yaml] [--overwrite] --view iso`) or live mode (`urdf-editor live render -o /tmp/check.png [--overwrite] --view iso`). Views: `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, or `--eye x,y,z --target x,y,z`; `--overlays visuals,collisions,frames,inertials,grid,xray,self-collisions`; `--focus <link>`; `--size WxH` in 64–4096. Rendering leaves the user's camera and overlays unchanged.
 
 5. **Save only when requested:**
    - Live edits stay unsaved (undoable with `Cmd/Ctrl+Z`) until `urdf-editor live save [path]`.

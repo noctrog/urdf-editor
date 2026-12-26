@@ -7,29 +7,32 @@
 #include <raygizmo.h>
 #include <raymath.h>
 #include <rlImGui.h>
-#define RLIGHTS_IMPLEMENTATION
-#include <rlights.h>
 #include <robot.h>
+#include <scene_renderer.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <functional>
 #include <loguru.hpp>
 #include <map>
 #include <nfd.hpp>
+#include <thread>
+
+namespace {
+volatile std::sig_atomic_t g_headless_stop_requested = 0;
+void handleHeadlessStopSignal(int /*signum*/) { g_headless_stop_requested = 1; }
+}  // namespace
 
 // Window defaults
 constexpr int kDefaultScreenWidth = 1200;
 constexpr int kDefaultScreenHeight = 800;
 constexpr int kTargetFps = 120;
-
-// Lighting & camera
-constexpr float kAmbientLightIntensity = 3.0F;
-const Vector3 kLightDirection = {1.0F, 1.0F, 1.0F};
 constexpr int kSupersamplingScale = 2;
 
 // Platform-aware modifier label for menu shortcuts
@@ -51,6 +54,10 @@ App::App(int argc, char* argv[]) : bShowGrid_(true), document_id_(ipc::generateR
             start_agent_bridge_ = true;
             continue;
         }
+        if (arg == "--headless") {
+            headless_ = true;
+            continue;
+        }
         if (!arg.empty() && arg[0] != '-' && initial_file_path_.empty()) {
             initial_file_path_ = std::move(arg);
         }
@@ -60,11 +67,22 @@ App::App(int argc, char* argv[]) : bShowGrid_(true), document_id_(ipc::generateR
 void App::run() {
     setup();
 
-    while (!bWindowShouldClose_) {
-        update();
-        draw();
-        if (WindowShouldClose()) {
-            guardUnsavedChanges([this]() { bWindowShouldClose_ = true; });
+    if (headless_) {
+        while (!bWindowShouldClose_ && !g_headless_stop_requested) {
+            glfwPollEvents();
+            pollAgentBridge();
+            if (WindowShouldClose()) {
+                bWindowShouldClose_ = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    } else {
+        while (!bWindowShouldClose_) {
+            update();
+            draw();
+            if (WindowShouldClose()) {
+                guardUnsavedChanges([this]() { bWindowShouldClose_ = true; });
+            }
         }
     }
 
@@ -72,6 +90,34 @@ void App::run() {
 }
 
 void App::setup() {
+    if (headless_) {
+        g_headless_stop_requested = 0;
+        std::signal(SIGINT, handleHeadlessStopSignal);
+        std::signal(SIGTERM, handleHeadlessStopSignal);
+        SetTraceLogLevel(LOG_WARNING);
+        SetConfigFlags(FLAG_WINDOW_HIDDEN | FLAG_MSAA_4X_HINT);
+        InitWindow(64, 64, "URDF Editor (Headless)");
+        if (!IsWindowReady()) {
+            LOG_F(ERROR,
+                  "Failed to initialize hidden OpenGL context (on a displayless Linux server, "
+                  "run under xvfb-run).");
+            bWindowShouldClose_ = true;
+            return;
+        }
+        window_initialized_ = true;
+        shader_ = render::createLightingShader();
+        camera_ = {};
+        resetCamera();
+        bWindowShouldClose_ = false;
+        if (!initial_file_path_.empty()) {
+            loadFile(initial_file_path_);
+        }
+        if (start_agent_bridge_) {
+            setAgentBridgeEnabled(true);
+        }
+        return;
+    }
+
 #if defined(__APPLE__)
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI);
 #else
@@ -81,6 +127,7 @@ void App::setup() {
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
 #endif
     InitWindow(kDefaultScreenWidth, kDefaultScreenHeight, "URDF Editor");
+    window_initialized_ = IsWindowReady();
 
     // Flush immediate tiling-WM configure events and sync raylib if the WM resized
     // the window before raylib registered its WindowSizeCallback inside InitWindow().
@@ -99,21 +146,7 @@ void App::setup() {
         }
     }
 
-    shader_ = LoadShaderFromMemory(embedded_shaders::kLightingVertex,
-                                   embedded_shaders::kLightingFragment);
-    shader_.locs[SHADER_LOC_VECTOR_VIEW] = GetShaderLocation(shader_, "viewPos");
-    shader_.locs[SHADER_LOC_COLOR_DIFFUSE] = GetShaderLocation(shader_, "colDiffuse");
-    shader_.locs[SHADER_LOC_COLOR_AMBIENT] = GetShaderLocation(shader_, "ambient");
-
-    SetShaderValue(shader_, shader_.locs[SHADER_LOC_COLOR_AMBIENT],
-                   std::array<float, 4>({kAmbientLightIntensity, kAmbientLightIntensity,
-                                         kAmbientLightIntensity, 1.0F})
-                       .data(),
-                   SHADER_UNIFORM_VEC4);
-
-    // Create lights
-    std::array<Light, MAX_LIGHTS> lights{};
-    lights[0] = CreateLight(LIGHT_DIRECTIONAL, kLightDirection, Vector3Zero(), WHITE, shader_);
+    shader_ = render::createLightingShader();
 
     // Define the camera to look into our 3d world
     camera_ = {};
@@ -128,11 +161,14 @@ void App::setup() {
     outline_loc_center_ = GetShaderLocation(outline_shader_, "objectCenter");
 
     gizmo_ = rgizmo_create();
+    gizmo_initialized_ = true;
 
     SetExitKey(KEY_NULL);
     SetTargetFPS(kTargetFps);
     rlImGuiSetup(true);
+    rlimgui_initialized_ = true;
     installPlatformGestures();
+    gestures_installed_ = true;
 
     recent_files_path_ = editor::defaultRecentFilesPath();
     recent_files_ = editor::loadRecentFiles(recent_files_path_);
@@ -1129,12 +1165,30 @@ void App::cleanup() {
     modal_needs_open_ = false;
     command_buffer_.reset();
     robot_.reset();
-    removePlatformGestures();
+    if (gestures_installed_) {
+        removePlatformGestures();
+        gestures_installed_ = false;
+    }
     capture_fb_.reset();
     scene_fb_.reset();
-    UnloadShader(shader_);
-    UnloadShader(outline_shader_);
-    rgizmo_unload();
-    rlImGuiShutdown();
-    CloseWindow();
+    if (shader_.id != 0) {
+        UnloadShader(shader_);
+        shader_ = {};
+    }
+    if (outline_shader_.id != 0) {
+        UnloadShader(outline_shader_);
+        outline_shader_ = {};
+    }
+    if (gizmo_initialized_) {
+        rgizmo_unload();
+        gizmo_initialized_ = false;
+    }
+    if (rlimgui_initialized_) {
+        rlImGuiShutdown();
+        rlimgui_initialized_ = false;
+    }
+    if (window_initialized_) {
+        CloseWindow();
+        window_initialized_ = false;
+    }
 }
