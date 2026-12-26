@@ -1,3 +1,4 @@
+#include <assimp/scene.h>
 #include <doctest/doctest.h>
 #include <import_mesh.h>
 

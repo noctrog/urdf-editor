@@ -53,10 +53,6 @@ class App {
     void drawInertials() const;
     // Draws the scene texture and handles viewport-specific interactions.
     void drawViewport();
-    // Recreates the off-screen color and depth-stencil attachments at the given size.
-    void recreateSceneTexture(int width, int height);
-    // Releases the off-screen scene color texture, framebuffer, and depth-stencil renderbuffer.
-    void unloadSceneTexture();
     // Releases graphics and UI resources before the window closes.
     void cleanup();
 
@@ -81,12 +77,20 @@ class App {
                              bool full_width = false);
     // Draws a read-only floating window displaying live exported URDF XML.
     void drawXmlPreviewPanel();
+    // Identifies which entity a validated rename InputText targets without allocating callbacks.
+    using RenameTarget =
+        std::variant<std::monostate, urdf::LinkNodePtr, urdf::JointNodePtr, std::string>;
+
+    // Validates candidate for target, updates rename error state, and queues a Rename*Command.
+    void applyRename(const RenameTarget& target, const std::string& candidate);
+    // Draws a validated std::string rename InputText that commits on Enter, blur, or unmount.
+    void drawValidatedRenameInput(const char* label, RenameTarget target,
+                                  bool show_inline_error = true);
+    // Validates and commits any in-progress rename draft before a selection/document/unmount
+    // change.
+    void flushPendingRename();
     // Draws the bottom robot summary and mode status bar.
     void drawStatusBar();
-    // Refreshes cached robot stats and (when enabled) self-collision pairs when state changes.
-    void refreshAnalysisCaches();
-    // Clears cached robot stats, self-collision pairs, and colliding link handles.
-    void clearAnalysisCaches();
     // Draws whichever modal dialog is currently held by active_modal_.
     void drawActiveModal();
     // Returns true if a modal dialog is active or queued to open.
@@ -228,8 +232,38 @@ class App {
 
     NFD::Guard nfdguard_;
 
-    RenderTexture2D scene_texture_{};
-    unsigned int depth_stencil_rbo_ = 0;
+    // Non-copyable RAII wrapper for the off-screen scene framebuffer and depth-stencil RBO.
+    // Call reset() while the OpenGL context is still active (e.g. in App::cleanup()).
+    class SceneFramebuffer {
+       public:
+        SceneFramebuffer() = default;
+        ~SceneFramebuffer();
+        SceneFramebuffer(const SceneFramebuffer&) = delete;
+        SceneFramebuffer& operator=(const SceneFramebuffer&) = delete;
+
+        // Recreates the framebuffer attachments if width or height differs from the current size.
+        void ensureSize(int width, int height);
+        // Releases existing attachments and allocates fresh color and depth-stencil buffers.
+        void recreate(int width, int height);
+        // Releases all GPU attachments and zeroes handles (safe to call repeatedly).
+        void reset();
+
+        const RenderTexture2D& target() const { return render_texture_; }
+        Texture2D& colorTexture() { return render_texture_.texture; }
+        unsigned int id() const { return render_texture_.id; }
+        int width() const { return render_texture_.texture.width; }
+        int height() const { return render_texture_.texture.height; }
+        bool valid() const {
+            return render_texture_.id != 0 && render_texture_.texture.id != 0 && width() > 0 &&
+                   height() > 0;
+        }
+
+       private:
+        RenderTexture2D render_texture_{};
+        unsigned int depth_stencil_rbo_ = 0;
+    };
+
+    SceneFramebuffer scene_fb_;
     bool viewport_hovered_{false};
     bool camera_mmb_dragging_{false};
     Rectangle viewport_hud_rect_{};
@@ -253,6 +287,24 @@ class App {
     std::string rename_error_;
     std::string material_rename_error_;
     std::string inertial_error_;
+
+    // Tracks an active rename InputText draft so unmounting it (clicking another tree node,
+    // clicking the 3D viewport, collapsing a material header, or saving/closing) still commits.
+    struct PendingRename {
+        uint32_t widget_id = 0;
+        RenameTarget target;
+        std::string draft;
+        bool seen_this_frame = false;
+
+        bool active() const { return widget_id != 0; }
+        void clear() {
+            widget_id = 0;
+            target.emplace<std::monostate>();
+            draft.clear();
+            seen_this_frame = false;
+        }
+    };
+    PendingRename pending_rename_;
 
     char tree_filter_[128] = {};
 
@@ -313,31 +365,71 @@ class App {
     ModalState active_modal_;
     bool modal_needs_open_ = false;
 
-    // Cached live URDF XML preview state.
-    std::string xml_preview_cache_;
-    const urdf::Robot* xml_preview_robot_ = nullptr;
-    uint64_t xml_preview_revision_ = 0;
-    size_t xml_preview_lines_ = 0;
-    double xml_copied_until_ = 0.0;
+    // Cached live URDF XML preview state invalidated on robot/revision/Save-As changes.
+    struct XmlPreviewCache {
+        std::string xml;
+        const urdf::Robot* robot = nullptr;
+        uint64_t revision = 0;
+        size_t line_count = 0;
+        double copied_until = 0.0;
 
-    // Cached robot summary statistics and self-collision results.
-    urdf::RobotStats robot_stats_;
-    std::vector<urdf::SelfCollisionPair> self_collisions_;
-    std::vector<std::string> skipped_collision_geometries_;
-    std::set<const urdf::LinkNode*> colliding_links_;
-    const urdf::Robot* analysis_robot_ = nullptr;
-    uint64_t analysis_cmd_rev_ = 0;
-    uint64_t analysis_pose_rev_ = 0;
-    bool analysis_checked_collisions_ = false;
+        // Re-exports XML and recounts lines immediately for active_robot at command_revision.
+        void refresh(const urdf::Robot& active_robot, uint64_t command_revision);
+        // Re-exports only when active_robot or command_revision differs from the cached snapshot.
+        void refreshIfNeeded(const urdf::Robot& active_robot, uint64_t command_revision);
+        // Drops cached XML so the next draw re-exports from scratch.
+        void invalidate();
+    };
 
-    // Joint motion sweep & named pose presets state.
-    bool bJointSweepActive_ = false;
-    float joint_sweep_phase_ = 0.0F;
-    float joint_sweep_speed_ = 1.0F;
-    std::map<std::string, std::map<std::string, float>> saved_poses_;
-    std::string new_pose_name_;
-    std::string pose_feedback_msg_;
-    double pose_feedback_until_ = 0.0;
+    // Cached robot summary statistics and self-collision results keyed by robot and revisions.
+    struct AnalysisCache {
+        urdf::RobotStats stats;
+        std::vector<urdf::SelfCollisionPair> self_collisions;
+        std::vector<std::string> skipped_collision_geometries;
+        std::set<const urdf::LinkNode*> colliding_links;
+        const urdf::Robot* robot = nullptr;
+        uint64_t cmd_rev = 0;
+        uint64_t pose_rev = 0;
+        bool checked_collisions = false;
+
+        // Clears cached stats, self-collision pairs, and colliding link handles.
+        void clear();
+        // Recomputes stats and (when enabled) self-collisions if robot or revisions changed.
+        void refresh(const urdf::RobotPtr& active_robot, uint64_t command_revision,
+                     bool check_self_collisions);
+    };
+
+    // Joint sweep animation and named pose presets state for the active document.
+    struct PoseSessionState {
+        bool sweep_active = false;
+        float sweep_phase = 0.0F;
+        float sweep_speed = 1.0F;
+        std::map<std::string, std::map<std::string, float>> saved_poses;
+        std::string new_pose_name;
+        std::string feedback_msg;
+        double feedback_until = 0.0;
+
+        void stopSweep() { sweep_active = false; }
+        void resetForNewDocument() {
+            sweep_active = false;
+            sweep_phase = 0.0F;
+            saved_poses.clear();
+            new_pose_name.clear();
+            feedback_msg.clear();
+            feedback_until = 0.0;
+        }
+        void setFeedback(std::string msg, double now, double duration_sec = 2.0) {
+            feedback_msg = std::move(msg);
+            feedback_until = now + duration_sec;
+        }
+        bool hasVisibleFeedback(double now) const {
+            return !feedback_msg.empty() && now < feedback_until;
+        }
+    };
+
+    XmlPreviewCache xml_preview_;
+    AnalysisCache analysis_;
+    PoseSessionState poses_;
 
     // Active document paths, xacro origin, file-watch state, and reload status grouped so
     // document transitions (New / Open / Reload / Save As) reset or update state atomically.

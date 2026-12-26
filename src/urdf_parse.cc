@@ -1,6 +1,6 @@
 #include <fmt/format.h>
 #include <raylib.h>
-#include <robot.h>
+#include <urdf_xml.h>
 
 #include <cctype>
 #include <cmath>
@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <locale>
 #include <loguru.hpp>
 #include <map>
 #include <set>
@@ -21,7 +22,8 @@ using std::string;
 
 bool tryParseFloat(const char* s, float& f) {
     if (!s) return false;
-    std::stringstream iss(s);
+    std::istringstream iss(s);
+    iss.imbue(std::locale::classic());
     float tmp = 0.0F;
     iss >> tmp;
     if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp)) {
@@ -33,7 +35,8 @@ bool tryParseFloat(const char* s, float& f) {
 
 bool tryParseVec3(const char* s, Vector3& vec) {
     if (!s) return false;
-    std::stringstream iss(s);
+    std::istringstream iss(s);
+    iss.imbue(std::locale::classic());
     Vector3 tmp{};
     iss >> tmp.x >> tmp.y >> tmp.z;
     if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp.x) || !std::isfinite(tmp.y) ||
@@ -46,7 +49,8 @@ bool tryParseVec3(const char* s, Vector3& vec) {
 
 bool tryParseVec4(const char* s, Vector4& vec) {
     if (!s) return false;
-    std::stringstream iss(s);
+    std::istringstream iss(s);
+    iss.imbue(std::locale::classic());
     Vector4 tmp{};
     iss >> tmp.x >> tmp.y >> tmp.z >> tmp.w;
     if (!iss || !(iss >> std::ws).eof() || !std::isfinite(tmp.x) || !std::isfinite(tmp.y) ||
@@ -761,7 +765,7 @@ ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::
         if (!tryParseVec3(size_attr.as_string(), size)) {
             return {std::nullopt, fmt::format("Invalid <box> size '{}'", size_attr.as_string())};
         }
-        geom.type = std::make_shared<Box>(size);
+        geom = Geometry(Box(size));
     } else if (auto cyl_node = geom_node.child("cylinder")) {
         pugi::xml_attribute radius_attr = cyl_node.attribute("radius");
         pugi::xml_attribute length_attr = cyl_node.attribute("length");
@@ -778,10 +782,7 @@ ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::
             return {std::nullopt,
                     fmt::format("Invalid <cylinder> length '{}'", length_attr.as_string())};
         }
-        auto cyl = std::make_shared<Cylinder>();
-        cyl->radius = radius;
-        cyl->length = length;
-        geom.type = cyl;
+        geom = Geometry(Cylinder(radius, length));
     } else if (auto sph_node = geom_node.child("sphere")) {
         pugi::xml_attribute radius_attr = sph_node.attribute("radius");
         if (!radius_attr) {
@@ -792,7 +793,7 @@ ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::
             return {std::nullopt,
                     fmt::format("Invalid <sphere> radius '{}'", radius_attr.as_string())};
         }
-        geom.type = std::make_shared<Sphere>(radius);
+        geom = Geometry(Sphere(radius));
     } else if (auto mesh_node = geom_node.child("mesh")) {
         pugi::xml_attribute fn_attr = mesh_node.attribute("filename");
         if (!fn_attr || std::strlen(fn_attr.as_string()) == 0) {
@@ -808,7 +809,7 @@ ParseResult<Geometry> parseGeometry(const pugi::xml_node& geom_node, const std::
                         fmt::format("Invalid <mesh> scale '{}'", scale_attr.as_string())};
             }
         }
-        geom.type = std::make_shared<Mesh>(filename.c_str(), resolved, scale);
+        geom = Geometry(Mesh(filename.c_str(), resolved, scale));
     } else {
         return {std::nullopt,
                 "<geometry> has unknown or missing shape tag (expected box, cylinder, sphere, or "
@@ -859,60 +860,6 @@ ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& mat_nod
     }
 
     return {std::optional<Material>{mat}, ""};
-}
-
-Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir) {
-    auto res = parseLink(xml_node, urdf_dir);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToLink failed: %s", res.error.c_str());
-        return Link{};
-    }
-    return *res.value;
-}
-
-Joint xmlNodeToJoint(const pugi::xml_node& xml_node) {
-    auto res = parseJoint(xml_node);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToJoint failed: %s", res.error.c_str());
-        return Joint("", "", "", "fixed");
-    }
-    return *res.value;
-}
-
-std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node) {
-    auto res = parseOrigin(xml_node);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToOrigin failed: %s", res.error.c_str());
-        return std::nullopt;
-    }
-    return *res.value;
-}
-
-std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node) {
-    auto res = parseInertial(xml_node);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToInertial failed: %s", res.error.c_str());
-        return std::nullopt;
-    }
-    return *res.value;
-}
-
-Geometry xmlNodeToGeometry(const pugi::xml_node& geom_node, const std::string& urdf_dir) {
-    auto res = parseGeometry(geom_node, urdf_dir);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToGeometry failed: %s", res.error.c_str());
-        return Geometry{};
-    }
-    return *res.value;
-}
-
-std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& mat_node) {
-    auto res = parseMaterial(mat_node);
-    if (!res.value) {
-        LOG_F(WARNING, "xmlNodeToMaterial failed: %s", res.error.c_str());
-        return std::nullopt;
-    }
-    return *res.value;
 }
 
 }  // namespace urdf

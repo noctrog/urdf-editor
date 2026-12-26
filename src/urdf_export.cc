@@ -1,6 +1,6 @@
 #include <fmt/format.h>
 #include <raylib.h>
-#include <robot.h>
+#include <urdf_xml.h>
 
 #include <atomic>
 #include <chrono>
@@ -10,6 +10,7 @@
 #include <loguru.hpp>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace urdf {
@@ -22,34 +23,46 @@ struct AssetExportContext {
     std::string target_dir;
 };
 
+// Appends a C-locale dot-formatted float attribute so decimal dots never become commas under
+// LC_NUMERIC.
+void setFloatAttr(pugi::xml_node& node, const char* name, float value) {
+    node.append_attribute(name) = fmt::format("{}", value).c_str();
+}
+
 // Serializes a Geometry into xml_node, formatting relative mesh paths against ctx when present.
 void geometryToXmlNodeImpl(pugi::xml_node& xml_node, const Geometry& geometry,
                            const AssetExportContext& ctx) {
     xml_node.set_name("geometry");
 
-    if (auto box = std::dynamic_pointer_cast<Box>(geometry.type)) {
-        pugi::xml_node box_node = xml_node.append_child("box");
-        box_node.append_attribute("size") =
-            fmt::format("{} {} {}", box->size.x, box->size.y, box->size.z).c_str();
-    } else if (auto cylinder = std::dynamic_pointer_cast<Cylinder>(geometry.type)) {
-        pugi::xml_node cylinder_node = xml_node.append_child("cylinder");
-        cylinder_node.append_attribute("radius") = fmt::format("{}", cylinder->radius).c_str();
-        cylinder_node.append_attribute("length") = fmt::format("{}", cylinder->length).c_str();
-    } else if (auto sphere = std::dynamic_pointer_cast<Sphere>(geometry.type)) {
-        pugi::xml_node sphere_node = xml_node.append_child("sphere");
-        sphere_node.append_attribute("radius") = fmt::format("{}", sphere->radius).c_str();
-    } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geometry.type)) {
-        pugi::xml_node mesh_node = xml_node.append_child("mesh");
-        const std::string exported_filename = formatAssetPathForDir(
-            mesh->filename, mesh->resolved_path, ctx.urdf_dir, ctx.target_dir);
-        mesh_node.append_attribute("filename") = exported_filename.c_str();
-        if (mesh->scale.x != 1.0f || mesh->scale.y != 1.0f || mesh->scale.z != 1.0f) {
-            mesh_node.append_attribute("scale") =
-                fmt::format("{} {} {}", mesh->scale.x, mesh->scale.y, mesh->scale.z).c_str();
-        }
-    } else {
-        LOG_F(WARNING, "Geometry type not implemented yet");
-    }
+    std::visit(
+        [&]([[maybe_unused]] const auto& shape) {
+            using T = std::decay_t<decltype(shape)>;
+            if constexpr (std::is_same_v<T, Box>) {
+                pugi::xml_node box_node = xml_node.append_child("box");
+                box_node.append_attribute("size") =
+                    fmt::format("{} {} {}", shape.size.x, shape.size.y, shape.size.z).c_str();
+            } else if constexpr (std::is_same_v<T, Cylinder>) {
+                pugi::xml_node cylinder_node = xml_node.append_child("cylinder");
+                setFloatAttr(cylinder_node, "radius", shape.radius);
+                setFloatAttr(cylinder_node, "length", shape.length);
+            } else if constexpr (std::is_same_v<T, Sphere>) {
+                pugi::xml_node sphere_node = xml_node.append_child("sphere");
+                setFloatAttr(sphere_node, "radius", shape.radius);
+            } else if constexpr (std::is_same_v<T, Mesh>) {
+                pugi::xml_node mesh_node = xml_node.append_child("mesh");
+                const std::string exported_filename = formatAssetPathForDir(
+                    shape.filename, shape.resolved_path, ctx.urdf_dir, ctx.target_dir);
+                mesh_node.append_attribute("filename") = exported_filename.c_str();
+                if (shape.scale.x != 1.0f || shape.scale.y != 1.0f || shape.scale.z != 1.0f) {
+                    mesh_node.append_attribute("scale") =
+                        fmt::format("{} {} {}", shape.scale.x, shape.scale.y, shape.scale.z)
+                            .c_str();
+                }
+            } else {
+                LOG_F(WARNING, "Geometry is empty");
+            }
+        },
+        geometry.shape);
 }
 
 // Serializes a Link into xml_node, formatting relative mesh paths against ctx when present.
@@ -331,37 +344,37 @@ void jointToXmlNode(pugi::xml_node& joint_node, const Joint& joint) {
 
     if (joint.dynamics) {
         pugi::xml_node dynamics_node = joint_node.append_child("dynamics");
-        dynamics_node.append_attribute("damping") = joint.dynamics->damping;
-        dynamics_node.append_attribute("friction") = joint.dynamics->friction;
+        setFloatAttr(dynamics_node, "damping", joint.dynamics->damping);
+        setFloatAttr(dynamics_node, "friction", joint.dynamics->friction);
     }
 
     if (joint.limit) {
         pugi::xml_node limit_node = joint_node.append_child("limit");
-        limit_node.append_attribute("lower") = joint.limit->lower;
-        limit_node.append_attribute("upper") = joint.limit->upper;
-        limit_node.append_attribute("effort") = joint.limit->effort;
-        limit_node.append_attribute("velocity") = joint.limit->velocity;
+        setFloatAttr(limit_node, "lower", joint.limit->lower);
+        setFloatAttr(limit_node, "upper", joint.limit->upper);
+        setFloatAttr(limit_node, "effort", joint.limit->effort);
+        setFloatAttr(limit_node, "velocity", joint.limit->velocity);
     }
 
     if (joint.mimic) {
         pugi::xml_node mimic_node = joint_node.append_child("mimic");
         mimic_node.append_attribute("joint") = joint.mimic->joint.c_str();
-        mimic_node.append_attribute("multiplier") = joint.mimic->multiplier;
-        mimic_node.append_attribute("offset") = joint.mimic->offset;
+        setFloatAttr(mimic_node, "multiplier", joint.mimic->multiplier);
+        setFloatAttr(mimic_node, "offset", joint.mimic->offset);
     }
 
     if (joint.calibration) {
         pugi::xml_node cal_node = joint_node.append_child("calibration");
-        cal_node.append_attribute("rising") = joint.calibration->rising;
-        cal_node.append_attribute("falling") = joint.calibration->falling;
+        setFloatAttr(cal_node, "rising", joint.calibration->rising);
+        setFloatAttr(cal_node, "falling", joint.calibration->falling);
     }
 
     if (joint.safety_controller) {
         pugi::xml_node sc_node = joint_node.append_child("safety_controller");
-        sc_node.append_attribute("k_velocity") = joint.safety_controller->k_velocity;
-        sc_node.append_attribute("k_position") = joint.safety_controller->k_position;
-        sc_node.append_attribute("soft_lower_limit") = joint.safety_controller->soft_lower_limit;
-        sc_node.append_attribute("soft_upper_limit") = joint.safety_controller->soft_upper_limit;
+        setFloatAttr(sc_node, "k_velocity", joint.safety_controller->k_velocity);
+        setFloatAttr(sc_node, "k_position", joint.safety_controller->k_position);
+        setFloatAttr(sc_node, "soft_lower_limit", joint.safety_controller->soft_lower_limit);
+        setFloatAttr(sc_node, "soft_upper_limit", joint.safety_controller->soft_upper_limit);
     }
 }
 
@@ -369,15 +382,15 @@ void inertialToXmlNode(pugi::xml_node& xml_node, const Inertial& inertial) {
     xml_node.set_name("inertial");
 
     pugi::xml_node mass_node = xml_node.append_child("mass");
-    mass_node.append_attribute("value") = inertial.mass;
+    setFloatAttr(mass_node, "value", inertial.mass);
 
     pugi::xml_node inertia_node = xml_node.append_child("inertia");
-    inertia_node.append_attribute("ixx") = inertial.inertia.ixx;
-    inertia_node.append_attribute("iyy") = inertial.inertia.iyy;
-    inertia_node.append_attribute("izz") = inertial.inertia.izz;
-    inertia_node.append_attribute("ixy") = inertial.inertia.ixy;
-    inertia_node.append_attribute("ixz") = inertial.inertia.ixz;
-    inertia_node.append_attribute("iyz") = inertial.inertia.iyz;
+    setFloatAttr(inertia_node, "ixx", inertial.inertia.ixx);
+    setFloatAttr(inertia_node, "iyy", inertial.inertia.iyy);
+    setFloatAttr(inertia_node, "izz", inertial.inertia.izz);
+    setFloatAttr(inertia_node, "ixy", inertial.inertia.ixy);
+    setFloatAttr(inertia_node, "ixz", inertial.inertia.ixz);
+    setFloatAttr(inertia_node, "iyz", inertial.inertia.iyz);
 
     pugi::xml_node origin_node = xml_node.append_child("origin");
     originToXmlNode(origin_node, inertial.origin);

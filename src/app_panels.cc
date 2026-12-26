@@ -71,7 +71,7 @@ void App::drawJointPoseSlider(const urdf::JointNodePtr& joint, const char* label
     const float display_max = editor::radiansToDisplayAngle(range.max, use_deg);
     if (ImGui::SliderFloat(label, &display_q, display_min, display_max,
                            jointValueFormat(joint->joint, bDisplayDegrees_))) {
-        bJointSweepActive_ = false;
+        poses_.stopSweep();
         joint->q = editor::displayAngleToRadians(display_q, use_deg);
         robot_->forwardKinematics();
     }
@@ -96,41 +96,52 @@ void App::drawValidationPanel() {
     ImGui::End();
 }
 
+void App::XmlPreviewCache::refresh(const urdf::Robot& active_robot, uint64_t command_revision) {
+    xml = urdf::exportRobotToString(active_robot);
+    robot = &active_robot;
+    revision = command_revision;
+    line_count = static_cast<size_t>(std::count(xml.begin(), xml.end(), '\n')) +
+                 (!xml.empty() && xml.back() != '\n' ? 1 : 0);
+}
+
+void App::XmlPreviewCache::refreshIfNeeded(const urdf::Robot& active_robot,
+                                           uint64_t command_revision) {
+    if (robot != &active_robot || revision != command_revision) {
+        refresh(active_robot, command_revision);
+    }
+}
+
+void App::XmlPreviewCache::invalidate() {
+    xml.clear();
+    robot = nullptr;
+    revision = 0;
+    line_count = 0;
+    copied_until = 0.0;
+}
+
 void App::drawXmlPreviewPanel() {
     if (!bShowXmlPreview_ || !robot_) return;
 
     const uint64_t rev = command_buffer_.revision();
-    auto refreshXml = [&]() {
-        xml_preview_cache_ = urdf::exportRobotToString(*robot_);
-        xml_preview_robot_ = robot_.get();
-        xml_preview_revision_ = rev;
-        xml_preview_lines_ =
-            static_cast<size_t>(
-                std::count(xml_preview_cache_.begin(), xml_preview_cache_.end(), '\n')) +
-            (!xml_preview_cache_.empty() && xml_preview_cache_.back() != '\n' ? 1 : 0);
-    };
-
-    if (xml_preview_robot_ != robot_.get() || xml_preview_revision_ != rev) {
-        refreshXml();
-    }
+    xml_preview_.refreshIfNeeded(*robot_, rev);
 
     ImGui::SetNextWindowSize(ImVec2(560, 460), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("URDF XML Preview", &bShowXmlPreview_)) {
         if (ImGui::Button("Copy XML")) {
-            ImGui::SetClipboardText(xml_preview_cache_.c_str());
-            xml_copied_until_ = GetTime() + 1.5;
+            ImGui::SetClipboardText(xml_preview_.xml.c_str());
+            xml_preview_.copied_until = GetTime() + 1.5;
         }
         ImGui::SameLine();
         if (ImGui::Button("Refresh")) {
-            refreshXml();
+            xml_preview_.refresh(*robot_, rev);
         }
-        if (GetTime() < xml_copied_until_) {
+        if (GetTime() < xml_preview_.copied_until) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.25F, 0.9F, 0.35F, 1.0F), "Copied!");
         }
         const std::string stats =
-            fmt::format("{} lines  |  {:.1f} KB", xml_preview_lines_,
-                        static_cast<double>(xml_preview_cache_.size()) / 1024.0);
+            fmt::format("{} lines  |  {:.1f} KB", xml_preview_.line_count,
+                        static_cast<double>(xml_preview_.xml.size()) / 1024.0);
         const float stats_w = ImGui::CalcTextSize(stats.c_str()).x;
         const float left_edge = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float start_x = ImGui::GetWindowContentRegionMax().x - stats_w;
@@ -140,8 +151,8 @@ void App::drawXmlPreviewPanel() {
         }
 
         ImGui::Separator();
-        ImGui::InputTextMultiline("##UrdfXmlPreview", xml_preview_cache_.data(),
-                                  xml_preview_cache_.size() + 1, ImVec2(-1.0F, -1.0F),
+        ImGui::InputTextMultiline("##UrdfXmlPreview", xml_preview_.xml.data(),
+                                  xml_preview_.xml.size() + 1, ImVec2(-1.0F, -1.0F),
                                   ImGuiInputTextFlags_ReadOnly);
     }
     ImGui::End();
@@ -163,12 +174,12 @@ void App::drawStatusBar() {
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNavFocus)) {
         if (robot_) {
             std::string summary = fmt::format(
-                "Links: {}  |  Joints: {} ({} DOF)  |  Mass: {:.2f} kg", robot_stats_.link_count,
-                robot_stats_.joint_count, robot_stats_.dof_count, robot_stats_.total_mass);
-            if (robot_stats_.has_bounds) {
+                "Links: {}  |  Joints: {} ({} DOF)  |  Mass: {:.2f} kg", analysis_.stats.link_count,
+                analysis_.stats.joint_count, analysis_.stats.dof_count, analysis_.stats.total_mass);
+            if (analysis_.stats.has_bounds) {
                 summary += fmt::format("  |  Bounds: {:.2f} x {:.2f} x {:.2f} m",
-                                       robot_stats_.bounds_size.x, robot_stats_.bounds_size.y,
-                                       robot_stats_.bounds_size.z);
+                                       analysis_.stats.bounds_size.x, analysis_.stats.bounds_size.y,
+                                       analysis_.stats.bounds_size.z);
             }
             ImGui::TextUnformatted(summary.c_str());
             const float left_edge = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
@@ -177,13 +188,13 @@ void App::drawStatusBar() {
             const char* proj_str = (camera_.projection == CAMERA_ORTHOGRAPHIC) ? "Ortho" : "Persp";
             const char* unit_str = bDisplayDegrees_ ? "Deg" : "Rad";
             std::string col_str;
-            const bool col_incomplete = !skipped_collision_geometries_.empty();
+            const bool col_incomplete = !analysis_.skipped_collision_geometries.empty();
             if (bCheckSelfCollisions_) {
-                if (self_collisions_.empty()) {
+                if (analysis_.self_collisions.empty()) {
                     col_str = col_incomplete ? "0 collisions (incomplete)" : "0 collisions";
                 } else {
-                    col_str = fmt::format("{} self-collision{}{}", self_collisions_.size(),
-                                          self_collisions_.size() == 1 ? "" : "s",
+                    col_str = fmt::format("{} self-collision{}{}", analysis_.self_collisions.size(),
+                                          analysis_.self_collisions.size() == 1 ? "" : "s",
                                           col_incomplete ? " (incomplete)" : "");
                 }
             }
@@ -225,7 +236,7 @@ void App::drawStatusBar() {
                     ImGui::SameLine();
                 }
                 if (bCheckSelfCollisions_) {
-                    const ImVec4 col = !self_collisions_.empty()
+                    const ImVec4 col = !analysis_.self_collisions.empty()
                                            ? ImVec4(1.0F, 0.3F, 0.35F, 1.0F)
                                            : (col_incomplete ? ImVec4(1.0F, 0.78F, 0.25F, 1.0F)
                                                              : ImVec4(0.25F, 0.85F, 0.35F, 1.0F));
@@ -236,7 +247,7 @@ void App::drawStatusBar() {
                     ImGui::PopStyleColor();
                     if (col_incomplete && ImGui::IsItemHovered()) {
                         const std::string tip =
-                            formatSkippedCollisionTooltip(skipped_collision_geometries_);
+                            formatSkippedCollisionTooltip(analysis_.skipped_collision_geometries);
                         ImGui::SetTooltip("%s", tip.c_str());
                     }
                     ImGui::SameLine();
@@ -270,21 +281,21 @@ void App::drawStatusBar() {
 }
 
 void App::updateJointSweep() {
-    if (!bJointSweepActive_ || !robot_) return;
+    if (!poses_.sweep_active || !robot_) return;
     const float dt = std::min(GetFrameTime(), 0.1F);
-    joint_sweep_phase_ = std::fmod(joint_sweep_phase_ + dt * joint_sweep_speed_ * 1.5F, 2.0F * PI);
+    poses_.sweep_phase = std::fmod(poses_.sweep_phase + dt * poses_.sweep_speed * 1.5F, 2.0F * PI);
 
     bool moved = false;
     robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
         if (!j->joint.isArticulated() || j->joint.isMimic()) return;
         const editor::JointRange range = editor::jointMotionRange(j->joint, kPrismaticDefaultRange);
-        j->q = editor::evaluateJointSweepPosition(range.min, range.max, joint_sweep_phase_);
+        j->q = editor::evaluateJointSweepPosition(range.min, range.max, poses_.sweep_phase);
         moved = true;
     });
     if (moved) {
         robot_->forwardKinematics();
     } else {
-        bJointSweepActive_ = false;
+        poses_.stopSweep();
     }
 }
 
@@ -299,11 +310,11 @@ void App::drawJointStatesPanel() {
         });
 
         if (ImGui::Checkbox("Check self-collisions", &bCheckSelfCollisions_)) {
-            refreshAnalysisCaches();
+            analysis_.refresh(robot_, command_buffer_.revision(), bCheckSelfCollisions_);
         }
         if (bCheckSelfCollisions_) {
-            const bool col_incomplete = !skipped_collision_geometries_.empty();
-            if (self_collisions_.empty()) {
+            const bool col_incomplete = !analysis_.skipped_collision_geometries.empty();
+            if (analysis_.self_collisions.empty()) {
                 if (col_incomplete) {
                     ImGui::TextColored(ImVec4(1.0F, 0.78F, 0.25F, 1.0F),
                                        "No self-collisions (incomplete)");
@@ -311,15 +322,16 @@ void App::drawJointStatesPanel() {
                     ImGui::TextColored(ImVec4(0.25F, 0.85F, 0.35F, 1.0F), "No self-collisions");
                 }
             } else {
-                ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.35F, 1.0F),
-                                   "%zu self-collision%s detected:", self_collisions_.size(),
-                                   self_collisions_.size() == 1 ? "" : "s");
+                ImGui::TextColored(
+                    ImVec4(1.0F, 0.3F, 0.35F, 1.0F),
+                    "%zu self-collision%s detected:", analysis_.self_collisions.size(),
+                    analysis_.self_collisions.size() == 1 ? "" : "s");
                 const float list_h =
-                    std::min(110.0F, static_cast<float>(self_collisions_.size()) *
+                    std::min(110.0F, static_cast<float>(analysis_.self_collisions.size()) *
                                              ImGui::GetTextLineHeightWithSpacing() +
                                          6.0F);
                 if (ImGui::BeginChild("##SelfCollisionList", ImVec2(0.0F, list_h))) {
-                    for (const auto& pair : self_collisions_) {
+                    for (const auto& pair : analysis_.self_collisions) {
                         if (!pair.link_a || !pair.link_b) continue;
                         ImGui::PushID(pair.link_a.get());
                         ImGui::PushID(pair.link_b.get());
@@ -340,13 +352,14 @@ void App::drawJointStatesPanel() {
                 ImGui::EndChild();
             }
             if (col_incomplete) {
-                ImGui::TextColored(ImVec4(1.0F, 0.78F, 0.25F, 1.0F),
-                                   "Warning: %zu collision geometr%s could not be checked",
-                                   skipped_collision_geometries_.size(),
-                                   skipped_collision_geometries_.size() == 1 ? "y" : "ies");
+                ImGui::TextColored(
+                    ImVec4(1.0F, 0.78F, 0.25F, 1.0F),
+                    "Warning: %zu collision geometr%s could not be checked",
+                    analysis_.skipped_collision_geometries.size(),
+                    analysis_.skipped_collision_geometries.size() == 1 ? "y" : "ies");
                 if (ImGui::IsItemHovered()) {
                     const std::string tip =
-                        formatSkippedCollisionTooltip(skipped_collision_geometries_);
+                        formatSkippedCollisionTooltip(analysis_.skipped_collision_geometries);
                     ImGui::SetTooltip("%s", tip.c_str());
                 }
             }
@@ -361,7 +374,7 @@ void App::drawJointStatesPanel() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Randomize")) {
-                bJointSweepActive_ = false;
+                poses_.stopSweep();
                 static std::mt19937 rng{std::random_device{}()};
                 for (const auto& j : joints) {
                     if (j->joint.isMimic()) continue;
@@ -377,18 +390,18 @@ void App::drawJointStatesPanel() {
                 robot_->forwardKinematics();
             }
             ImGui::SameLine();
-            if (bJointSweepActive_) {
+            if (poses_.sweep_active) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18F, 0.55F, 0.28F, 1.0F));
                 if (ImGui::Button("Stop Sweep")) {
-                    bJointSweepActive_ = false;
+                    poses_.stopSweep();
                 }
                 ImGui::PopStyleColor();
             } else if (ImGui::Button("Sweep")) {
-                bJointSweepActive_ = true;
+                poses_.sweep_active = true;
             }
-            if (bJointSweepActive_) {
+            if (poses_.sweep_active) {
                 ImGui::SetNextItemWidth(-1.0F);
-                ImGui::SliderFloat("##SweepSpeed", &joint_sweep_speed_, 0.2F, 3.0F, "Speed: %.1fx",
+                ImGui::SliderFloat("##SweepSpeed", &poses_.sweep_speed, 0.2F, 3.0F, "Speed: %.1fx",
                                    ImGuiSliderFlags_AlwaysClamp);
             }
 
@@ -397,27 +410,27 @@ void App::drawJointStatesPanel() {
                     const std::string yaml =
                         editor::formatJointPositionsYaml(editor::captureJointPositions(*robot_));
                     ImGui::SetClipboardText(yaml.c_str());
-                    pose_feedback_msg_ = "Copied pose YAML";
-                    pose_feedback_until_ = GetTime() + 2.0;
+                    poses_.setFeedback("Copied pose YAML", GetTime(), 2.0);
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Paste YAML")) {
                     const char* clip = ImGui::GetClipboardText();
                     const auto parsed = editor::parseJointPositionsYaml(clip ? clip : "");
                     if (parsed.empty()) {
-                        pose_feedback_msg_ = "Clipboard has no valid 'joint: value' lines";
+                        poses_.setFeedback("Clipboard has no valid 'joint: value' lines", GetTime(),
+                                           2.5);
                     } else {
-                        bJointSweepActive_ = false;
+                        poses_.stopSweep();
                         const size_t n = editor::applyJointPositions(*robot_, parsed, true);
-                        pose_feedback_msg_ =
+                        poses_.setFeedback(
                             n > 0 ? fmt::format("Applied {} joint{}", n, n == 1 ? "" : "s")
-                                  : "No matching joint names found";
+                                  : "No matching joint names found",
+                            GetTime(), 2.5);
                     }
-                    pose_feedback_until_ = GetTime() + 2.5;
                 }
-                if (!pose_feedback_msg_.empty() && GetTime() < pose_feedback_until_) {
+                if (poses_.hasVisibleFeedback(GetTime())) {
                     ImGui::SameLine();
-                    ImGui::TextDisabled("%s", pose_feedback_msg_.c_str());
+                    ImGui::TextDisabled("%s", poses_.feedback_msg.c_str());
                 }
 
                 const float save_btn_w =
@@ -426,25 +439,24 @@ void App::drawJointStatesPanel() {
                                                             save_btn_w -
                                                             ImGui::GetStyle().ItemSpacing.x));
                 const bool enter_save =
-                    ImGui::InputTextWithHint("##PoseName", "Pose name...", &new_pose_name_,
+                    ImGui::InputTextWithHint("##PoseName", "Pose name...", &poses_.new_pose_name,
                                              ImGuiInputTextFlags_EnterReturnsTrue);
                 ImGui::SameLine();
-                const std::string trimmed_pose = editor::trimWhitespace(new_pose_name_);
+                const std::string trimmed_pose = editor::trimWhitespace(poses_.new_pose_name);
                 const bool can_save = !trimmed_pose.empty();
                 if (!can_save) ImGui::BeginDisabled();
                 if ((ImGui::Button("Save") || enter_save) && can_save) {
-                    saved_poses_[trimmed_pose] = editor::captureJointPositions(*robot_);
-                    pose_feedback_msg_ = fmt::format("Saved '{}'", trimmed_pose);
-                    pose_feedback_until_ = GetTime() + 2.0;
-                    new_pose_name_.clear();
+                    poses_.saved_poses[trimmed_pose] = editor::captureJointPositions(*robot_);
+                    poses_.setFeedback(fmt::format("Saved '{}'", trimmed_pose), GetTime(), 2.0);
+                    poses_.new_pose_name.clear();
                 }
                 if (!can_save) ImGui::EndDisabled();
 
                 std::string pose_to_delete;
-                for (const auto& [pose_name, pose_vals] : saved_poses_) {
+                for (const auto& [pose_name, pose_vals] : poses_.saved_poses) {
                     ImGui::PushID(pose_name.c_str());
                     if (ImGui::SmallButton("Apply")) {
-                        bJointSweepActive_ = false;
+                        poses_.stopSweep();
                         editor::applyJointPositions(*robot_, pose_vals, true);
                     }
                     ImGui::SameLine();
@@ -456,7 +468,7 @@ void App::drawJointStatesPanel() {
                     ImGui::PopID();
                 }
                 if (!pose_to_delete.empty()) {
-                    saved_poses_.erase(pose_to_delete);
+                    poses_.saved_poses.erase(pose_to_delete);
                 }
                 ImGui::TreePop();
             }

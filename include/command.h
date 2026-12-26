@@ -81,7 +81,7 @@ struct ModelTarget {
 
 // Rebuilds a visual or collision primitive model while preserving visual shader and material state.
 void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
-                           const urdf::GeometryTypePtr& geom, urdf::Robot* robot = nullptr);
+                           urdf::Robot* robot = nullptr);
 
 // Changes one value and optionally refreshes dependent state after each change.
 //
@@ -239,17 +239,17 @@ class DeleteJointCommand : public Command {
 // Replaces a visual or collision geometry and regenerates its render model.
 class ChangeGeometryCommand : public Command {
    public:
-    ChangeGeometryCommand(urdf::GeometryTypePtr old_geometry, urdf::GeometryTypePtr new_geometry,
+    ChangeGeometryCommand(urdf::Geometry old_geometry, urdf::Geometry new_geometry,
                           ModelTarget target, urdf::RobotPtr robot, Shader shader = {});
     void execute() override;
     void undo() override;
 
    private:
     // Generates and swaps the render model for geom, refreshing materials and FK.
-    void applyGeometry(const urdf::GeometryTypePtr& geom);
+    void applyGeometry(const urdf::Geometry& geom);
 
-    urdf::GeometryTypePtr old_geometry_;
-    urdf::GeometryTypePtr new_geometry_;
+    urdf::Geometry old_geometry_;
+    urdf::Geometry new_geometry_;
     ModelTarget target_;
     urdf::RobotPtr robot_;
     Shader shader_;
@@ -288,28 +288,30 @@ class DeleteVisualCommand : public Command {
 // Appends a collision element to a link (default unit Box when initial_collision is omitted).
 class AddCollisionCommand : public Command {
    public:
-    explicit AddCollisionCommand(urdf::LinkNodePtr link,
-                                 std::optional<urdf::Collision> initial_collision = std::nullopt);
+    AddCollisionCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
+                        std::optional<urdf::Collision> initial_collision = std::nullopt);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
+    urdf::RobotPtr robot_;
     std::optional<urdf::Collision> initial_collision_;
-    // Retained across undo/redo so geometry object identity and edits survive replay.
+    // Retained across undo/redo so geometry value and edits survive replay.
     std::optional<urdf::Collision> saved_collision_;
 };
 
 // Removes a collision element while retaining its data for undo.
 class DeleteCollisionCommand : public Command {
    public:
-    DeleteCollisionCommand(urdf::LinkNodePtr link, int i);
+    DeleteCollisionCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot);
     void execute() override;
     void undo() override;
 
    private:
     urdf::LinkNodePtr link_;
     int i_;
+    urdf::RobotPtr robot_;
     urdf::Collision old_collision_;
 };
 
@@ -474,8 +476,8 @@ class UpdateGeometryMeshCommand : public Command {
     using ModelLoader =
         std::function<OwnedModel(const std::string& resolved_path, const Vector3& scale)>;
 
-    UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh> mesh, const std::string& new_filename,
-                              ModelTarget target, urdf::RobotPtr robot, const Shader& shader,
+    UpdateGeometryMeshCommand(const std::string& new_filename, ModelTarget target,
+                              urdf::RobotPtr robot, const Shader& shader,
                               ModelLoader loader = nullptr);
     void execute() override;
     void undo() override;
@@ -492,7 +494,6 @@ class UpdateGeometryMeshCommand : public Command {
     std::string new_resolved_path_;
     std::string old_filename_;
     std::string old_resolved_path_;
-    std::shared_ptr<urdf::Mesh> mesh_;
     ModelTarget target_;
     urdf::RobotPtr robot_;
     Shader shader_;

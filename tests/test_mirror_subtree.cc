@@ -166,8 +166,7 @@ TEST_CASE("mirrorSubtree: mirrors multi-level kinematic chain, mimics, inertia, 
     urdf::Visual thigh_vis;
     thigh_vis.name = "left_thigh_vis";
     thigh_vis.origin = urdf::Origin({0.0F, 0.05F, -0.15F}, {0.2F, 0.0F, 0.1F});
-    thigh_vis.geometry.type =
-        std::make_shared<urdf::Mesh>("leg.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+    thigh_vis.geometry = urdf::Geometry(urdf::Mesh("leg.stl", "", Vector3{1.0F, 1.0F, 1.0F}));
     thigh.visual.push_back(thigh_vis);
 
     urdf::Joint hip("left_hip_joint", "base_link", "left_thigh", "revolute");
@@ -226,8 +225,7 @@ TEST_CASE("mirrorSubtree: mirrors multi-level kinematic chain, mimics, inertia, 
     REQUIRE(right_hip->child->link.visual.size() == 1);
     REQUIRE(right_hip->child->link.visual[0].name.has_value());
     CHECK(*right_hip->child->link.visual[0].name == "right_thigh_vis");
-    auto right_mesh =
-        std::dynamic_pointer_cast<urdf::Mesh>(right_hip->child->link.visual[0].geometry.type);
+    const auto* right_mesh = right_hip->child->link.visual[0].geometry.as<urdf::Mesh>();
     REQUIRE(right_mesh != nullptr);
     CHECK(right_mesh->scale.x == doctest::Approx(1.0F));
     CHECK(right_mesh->scale.y == doctest::Approx(-1.0F));
@@ -256,7 +254,7 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
 
     urdf::Link arm("left_arm");
     urdf::Visual vis;
-    vis.geometry.type = std::make_shared<urdf::Mesh>("arm.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+    vis.geometry = urdf::Geometry(urdf::Mesh("arm.stl", "", Vector3{1.0F, 1.0F, 1.0F}));
     arm.visual.push_back(vis);
 
     urdf::Joint j("left_shoulder", "base_link", "left_arm", "fixed");
@@ -284,8 +282,7 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
     REQUIRE(root->children.size() == 2);
     CHECK(root->children[1]->joint.name == "right_shoulder");
     CHECK(root->children[1]->child->link.name == "right_arm");
-    auto mesh = std::dynamic_pointer_cast<urdf::Mesh>(
-        root->children[1]->child->link.visual[0].geometry.type);
+    const auto* mesh = root->children[1]->child->link.visual[0].geometry.as<urdf::Mesh>();
     REQUIRE(mesh != nullptr);
     CHECK(mesh->scale.y == doctest::Approx(1.0F));  // Unchanged when mirror_mesh_scale == false.
 

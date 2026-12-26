@@ -1,12 +1,13 @@
 #ifndef IMPORT_MESH_H
 #define IMPORT_MESH_H
 
-#include <assimp/scene.h>
 #include <raylib.h>
 
 #include <string>
 #include <utility>
 #include <vector>
+
+struct aiMesh;
 
 // RAII wrapper for a raylib Model that explicitly owns any Assimp-imported GPU textures and
 // retains its original embedded diffuse MaterialMaps (if any) without mutating shared shaders

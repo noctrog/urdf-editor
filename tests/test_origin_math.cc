@@ -95,7 +95,8 @@ TEST_CASE("Forward kinematics updates root visual transform") {
     root->link.visual.push_back(visual);
     root->visual_models.emplace_back();
 
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
 
     CHECK(root->visual_models[0]->transform.m12 == doctest::Approx(1.25f));
     CHECK(root->visual_models[0]->transform.m13 == doctest::Approx(2.5f));
@@ -108,21 +109,20 @@ TEST_CASE("Forward kinematics preserves root mesh scale") {
 
     urdf::Visual visual;
     visual.origin = urdf::Origin(Vector3{0.25f, 0.5f, 0.75f}, Vector3{0.0f, 0.0f, PI / 2.0f});
-    visual.geometry.type =
-        std::make_shared<urdf::Mesh>("visual.stl", "", Vector3{2.0f, 3.0f, 4.0f});
+    visual.geometry = urdf::Geometry(urdf::Mesh("visual.stl", "", Vector3{2.0f, 3.0f, 4.0f}));
     root->link.visual.push_back(visual);
     root->visual_models.emplace_back();
 
     urdf::Collision collision;
     collision.origin = urdf::Origin(Vector3{-0.25f, -0.5f, -0.75f}, Vector3{0.0f, PI / 2.0f, 0.0f});
-    collision.geometry.type =
-        std::make_shared<urdf::Mesh>("collision.stl", "", Vector3{5.0f, 6.0f, 7.0f});
+    collision.geometry = urdf::Geometry(urdf::Mesh("collision.stl", "", Vector3{5.0f, 6.0f, 7.0f}));
     root->link.collision.push_back(collision);
     root->collision_models.emplace_back();
 
     // Repeated updates must rebuild the model transforms without accumulating scale.
-    urdf::Robot::forwardKinematics(root);
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
+    robot.forwardKinematics();
 
     const Matrix& visual_transform = root->visual_models[0]->transform;
     CHECK(Vector3Length({visual_transform.m0, visual_transform.m1, visual_transform.m2}) ==
@@ -212,7 +212,8 @@ TEST_CASE("Forward kinematics keeps Diablo wheel assemblies on correct sides") {
     right_wheel->parent = right_j3;
     right_leg2->children.push_back(right_j3);
 
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
 
     CHECK(left_wheel->w_T_l.m12 == doctest::Approx(0.0f).epsilon(1e-4));
     CHECK(left_wheel->w_T_l.m13 == doctest::Approx(0.2412f).epsilon(1e-4));
@@ -270,7 +271,8 @@ TEST_CASE("Forward kinematics uses URDF default (1, 0, 0) axis when omitted") {
     rev_joint->q = PI / 2.0f;
     root->children.push_back(rev_joint);
 
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
 
     CHECK(prism_child->w_T_l.m12 == doctest::Approx(2.5f));
     CHECK(prism_child->w_T_l.m13 == doctest::Approx(0.0f));
@@ -292,7 +294,8 @@ TEST_CASE("Forward kinematics guards zero-length axis against matrix collapse") 
     joint_node->q = PI / 2.0f;
     root->children.push_back(joint_node);
 
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
 
     CHECK(matrixApproxEqual(child->w_T_l, MatrixIdentity()));
 }
@@ -326,7 +329,8 @@ TEST_CASE("Forward kinematics drives sibling, chained, and cyclic mimic joints s
     tip->parent = jn_tip;
     right->children.push_back(jn_tip);
 
-    urdf::Robot::forwardKinematics(root);
+    urdf::Robot robot(root);
+    robot.forwardKinematics();
 
     CHECK(left->w_T_l.m12 == doctest::Approx(0.5f));
     CHECK(jn_right->q == doctest::Approx(-0.75f));
@@ -337,7 +341,7 @@ TEST_CASE("Forward kinematics drives sibling, chained, and cyclic mimic joints s
 
     // Cyclic mimic must not recurse infinitely.
     jn_left->joint.mimic = urdf::Mimic{"j_right", 1.0f, 0.0f};
-    urdf::Robot::forwardKinematics(root);
+    robot.forwardKinematics();
     CHECK(std::isfinite(left->w_T_l.m12));
     CHECK(std::isfinite(right->w_T_l.m13));
 }

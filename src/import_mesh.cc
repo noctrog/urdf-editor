@@ -1,5 +1,6 @@
 #include <assimp/config.h>
 #include <assimp/postprocess.h>
+#include <assimp/scene.h>
 #include <external/par_shapes.h>
 #include <import_mesh.h>
 #include <raymath.h>

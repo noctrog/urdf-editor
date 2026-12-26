@@ -12,8 +12,6 @@
 
 namespace urdf {
 
-GeometryTypePtr cloneGeometry(const GeometryTypePtr& src) { return src ? src->clone() : nullptr; }
-
 // Returns base or a uniquely numbered suffix variant not present in existing.
 static std::string deduplicateName(const std::string& base, const std::set<std::string>& existing,
                                    const std::string& suffix = "_copy") {
@@ -102,16 +100,15 @@ JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& atta
     std::map<std::string, std::string> joint_name_map;
     std::vector<JointNodePtr> created_joints;
 
-    auto cloneOrMirrorGeom = [&](const GeometryTypePtr& src_geom) -> GeometryTypePtr {
-        GeometryTypePtr cloned = cloneGeometry(src_geom);
+    auto mirrorGeom = [&](Geometry geom) -> Geometry {
         if (mirror_opts && mirror_opts->mirror_mesh_scale) {
-            if (auto mesh = std::dynamic_pointer_cast<Mesh>(cloned)) {
+            if (auto* mesh = geom.as<Mesh>()) {
                 mesh->scale.x = cleanZero(mesh->scale.x * s.x);
                 mesh->scale.y = cleanZero(mesh->scale.y * s.y);
                 mesh->scale.z = cleanZero(mesh->scale.z * s.z);
             }
         }
-        return cloned;
+        return geom;
     };
 
     auto nextName = [&](const std::string& orig, std::set<std::string>& used) -> std::string {
@@ -151,7 +148,7 @@ JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& atta
                     new_vis.origin = mirrorOrigin(*new_vis.origin, mirror_opts->axis);
                 }
             }
-            new_vis.geometry.type = cloneOrMirrorGeom(vis.geometry.type);
+            new_vis.geometry = mirrorGeom(vis.geometry);
             new_link.visual.push_back(std::move(new_vis));
         }
 
@@ -168,7 +165,7 @@ JointNodePtr cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& atta
                     new_col.origin = mirrorOrigin(*new_col.origin, mirror_opts->axis);
                 }
             }
-            new_col.geometry.type = cloneOrMirrorGeom(col.geometry.type);
+            new_col.geometry = mirrorGeom(col.geometry);
             new_link.collision.push_back(std::move(new_col));
         }
 

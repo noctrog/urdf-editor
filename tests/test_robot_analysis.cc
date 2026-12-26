@@ -14,7 +14,7 @@ urdf::Link makeBoxLink(const std::string& name, Vector3 size, float mass = 1.0F,
     urdf::Link link(name);
     urdf::Collision col;
     col.origin = col_origin;
-    col.geometry.type = std::make_shared<urdf::Box>(size);
+    col.geometry = urdf::Geometry(urdf::Box(size));
     link.collision.push_back(col);
 
     urdf::Inertial in;
@@ -26,7 +26,7 @@ urdf::Link makeBoxLink(const std::string& name, Vector3 size, float mass = 1.0F,
 urdf::Link makeSphereLink(const std::string& name, float radius) {
     urdf::Link link(name);
     urdf::Collision col;
-    col.geometry.type = std::make_shared<urdf::Sphere>(radius);
+    col.geometry = urdf::Geometry(urdf::Sphere(radius));
     link.collision.push_back(col);
     return link;
 }
@@ -188,7 +188,7 @@ TEST_CASE("computeRobotStats: handles rotated visuals and mesh-only links") {
     urdf::Link base("base");
     urdf::Visual vis;
     vis.origin = urdf::Origin({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, PI * 0.5F});
-    vis.geometry.type = std::make_shared<urdf::Box>(Vector3{4.0F, 1.0F, 2.0F});
+    vis.geometry = urdf::Geometry(urdf::Box(Vector3{4.0F, 1.0F, 2.0F}));
     base.visual.push_back(vis);
 
     auto root = std::make_shared<urdf::LinkNode>(base, nullptr);
@@ -210,10 +210,7 @@ TEST_CASE("detectSelfCollisions: handles cylinder and bundled mesh collisions") 
     // Cylinder link at origin (radius 0.1, length 0.2).
     urdf::Link cyl_link("cyl");
     urdf::Collision cyl_col;
-    auto cyl_geom = std::make_shared<urdf::Cylinder>();
-    cyl_geom->radius = 0.1F;
-    cyl_geom->length = 0.2F;
-    cyl_col.geometry.type = cyl_geom;
+    cyl_col.geometry = urdf::Geometry(urdf::Cylinder(0.1F, 0.2F));
     cyl_link.collision.push_back(cyl_col);
 
     urdf::Joint j1("j_cyl", "base", "cyl", "fixed");
@@ -228,8 +225,8 @@ TEST_CASE("detectSelfCollisions: handles cylinder and bundled mesh collisions") 
             .string();
     urdf::Link mesh_link("finger");
     urdf::Collision mesh_col;
-    mesh_col.geometry.type =
-        std::make_shared<urdf::Mesh>("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F});
+    mesh_col.geometry =
+        urdf::Geometry(urdf::Mesh("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F}));
     mesh_link.collision.push_back(mesh_col);
 
     urdf::Joint j2("j_mesh", "base", "finger", "prismatic");

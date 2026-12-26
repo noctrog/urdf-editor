@@ -4,17 +4,11 @@
 #include <robot.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <loguru.hpp>
 #include <set>
 #include <utility>
-
-// Generates a visual or collision OwnedModel for geom, returning an empty OwnedModel if
-// unavailable.
-static OwnedModel generateModelSafely(const urdf::GeometryTypePtr& geom, bool is_visual = true) {
-    if (!urdf::canGenerateGeometry(geom.get())) return OwnedModel{};
-    return is_visual ? geom->generateGeometry() : geom->generateCollisionGeometry();
-}
 
 // Assigns shader to every material slot on model when shader is valid (id != 0).
 static void applyShaderToModel(Model& model, const Shader& shader) {
@@ -24,8 +18,8 @@ static void applyShaderToModel(Model& model, const Shader& shader) {
     }
 }
 
-void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
-                           const urdf::GeometryTypePtr& geom, urdf::Robot* robot) {
+void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader, urdf::Robot* robot) {
+    urdf::Geometry* geom = target.geometry();
     OwnedModel* slot = target.model();
     if (!slot || !geom) return;
     // Preserve diffuse color only when no owning Robot is provided (never copy a freed texture ID).
@@ -36,7 +30,7 @@ void rebuildPrimitiveModel(const ModelTarget& target, const Shader& shader,
         preserve_color ? (*slot)->materials[0].maps[MATERIAL_MAP_DIFFUSE].color : WHITE;
     const Matrix t = (*slot)->transform;
 
-    OwnedModel replacement = generateModelSafely(geom, target.is_visual);
+    OwnedModel replacement = urdf::generateGeometryModel(*geom, target.is_visual);
     *slot = std::move(replacement);
 
     if ((*slot)->materialCount > 0 && (*slot)->materials != nullptr && target.is_visual) {
@@ -320,8 +314,8 @@ void DeleteJointCommand::undo() {
     }
 }
 
-ChangeGeometryCommand::ChangeGeometryCommand(urdf::GeometryTypePtr old_geometry,
-                                             urdf::GeometryTypePtr new_geometry, ModelTarget target,
+ChangeGeometryCommand::ChangeGeometryCommand(urdf::Geometry old_geometry,
+                                             urdf::Geometry new_geometry, ModelTarget target,
                                              urdf::RobotPtr robot, Shader shader)
     : old_geometry_(std::move(old_geometry)),
       new_geometry_(std::move(new_geometry)),
@@ -329,18 +323,18 @@ ChangeGeometryCommand::ChangeGeometryCommand(urdf::GeometryTypePtr old_geometry,
       robot_(std::move(robot)),
       shader_(shader) {}
 
-void ChangeGeometryCommand::applyGeometry(const urdf::GeometryTypePtr& geom) {
+void ChangeGeometryCommand::applyGeometry(const urdf::Geometry& geom) {
     urdf::Geometry* geom_target = target_.geometry();
     OwnedModel* slot = target_.model();
     if (!geom_target || !slot) return;
 
     // Generate replacement before releasing the old model so an exception leaves state intact.
-    OwnedModel replacement = generateModelSafely(geom, target_.is_visual);
+    OwnedModel replacement = urdf::generateGeometryModel(geom, target_.is_visual);
     if (target_.is_visual) {
         applyShaderToModel(replacement.raw(), shader_);
     }
 
-    geom_target->type = geom;
+    *geom_target = geom;
     *slot = std::move(replacement);
 
     if (target_.is_visual && robot_) {
@@ -362,13 +356,12 @@ CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr link, urdf::RobotPtr 
 void CreateVisualCommand::execute() {
     if (!link_) return;
     if (!saved_visual_) {
-        saved_visual_ = urdf::Visual{std::nullopt, std::nullopt,
-                                     urdf::Geometry{std::make_shared<urdf::Box>()}, std::nullopt};
+        saved_visual_ =
+            urdf::Visual{std::nullopt, std::nullopt, urdf::Geometry{urdf::Box{}}, std::nullopt};
     }
-    link_->link.visual.push_back(*saved_visual_);
-    OwnedModel model = generateModelSafely(saved_visual_->geometry.type);
+    OwnedModel model = urdf::generateGeometryModel(saved_visual_->geometry, /*is_visual=*/true);
     applyShaderToModel(model.raw(), shader_);
-    link_->visual_models.push_back(std::move(model));
+    link_->appendVisual(*saved_visual_, std::move(model));
     if (robot_) {
         robot_->updateMaterial(link_);
         robot_->forwardKinematics();
@@ -388,48 +381,45 @@ DeleteVisualCommand::DeleteVisualCommand(urdf::LinkNodePtr link, int i, urdf::Ro
 void DeleteVisualCommand::execute() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.visual.size()) return;
     old_visual_ = link_->link.visual[i_];
-    if (shader_.id == 0 && static_cast<size_t>(i_) < link_->visual_models.size() &&
-        link_->visual_models[i_]->materialCount > 0 &&
-        link_->visual_models[i_]->materials != nullptr) {
-        shader_ = link_->visual_models[i_]->materials[0].shader;
+    if (shader_.id == 0) {
+        if (const Model* existing = link_->visualModel(static_cast<size_t>(i_));
+            existing && existing->materialCount > 0 && existing->materials != nullptr) {
+            shader_ = existing->materials[0].shader;
+        }
     }
     link_->deleteVisual(i_);
 }
 
 void DeleteVisualCommand::undo() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.visual.size()) return;
-    link_->link.visual.insert(link_->link.visual.begin() + i_, old_visual_);
-    OwnedModel model = generateModelSafely(old_visual_.geometry.type);
+    OwnedModel model = urdf::generateGeometryModel(old_visual_.geometry, /*is_visual=*/true);
     applyShaderToModel(model.raw(), shader_);
-    link_->visual_models.insert(link_->visual_models.begin() + i_, std::move(model));
+    link_->insertVisual(static_cast<size_t>(i_), old_visual_, std::move(model));
     if (robot_) {
         robot_->forwardKinematics();
         robot_->updateMaterial(link_);
     }
 }
 
-AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr link,
+AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
                                          std::optional<urdf::Collision> initial_collision)
-    : link_(std::move(link)), initial_collision_(std::move(initial_collision)) {}
+    : link_(std::move(link)),
+      robot_(std::move(robot)),
+      initial_collision_(std::move(initial_collision)) {}
 
 void AddCollisionCommand::execute() {
     if (!link_) return;
     if (!saved_collision_) {
         if (initial_collision_) {
-            urdf::Collision col = *initial_collision_;
-            if (col.geometry.type) {
-                col.geometry.type = urdf::cloneGeometry(col.geometry.type);
-            }
-            saved_collision_ = std::move(col);
+            saved_collision_ = *initial_collision_;
         } else {
-            saved_collision_ = urdf::Collision{std::nullopt, std::nullopt,
-                                               urdf::Geometry{std::make_shared<urdf::Box>()}};
+            saved_collision_ =
+                urdf::Collision{std::nullopt, std::nullopt, urdf::Geometry{urdf::Box{}}};
         }
     }
-    link_->link.collision.push_back(*saved_collision_);
-    link_->collision_models.push_back(
-        generateModelSafely(saved_collision_->geometry.type, /*is_visual=*/false));
-    urdf::Robot::forwardKinematics(link_);
+    link_->appendCollision(*saved_collision_, urdf::generateGeometryModel(
+                                                  saved_collision_->geometry, /*is_visual=*/false));
+    if (robot_) robot_->forwardKinematics();
 }
 
 void AddCollisionCommand::undo() {
@@ -438,8 +428,8 @@ void AddCollisionCommand::undo() {
     link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
 }
 
-DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr link, int i)
-    : link_(std::move(link)), i_(i) {}
+DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot)
+    : link_(std::move(link)), i_(i), robot_(std::move(robot)) {}
 
 void DeleteCollisionCommand::execute() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) >= link_->link.collision.size()) return;
@@ -449,11 +439,10 @@ void DeleteCollisionCommand::execute() {
 
 void DeleteCollisionCommand::undo() {
     if (!link_ || i_ < 0 || static_cast<size_t>(i_) > link_->link.collision.size()) return;
-    link_->link.collision.insert(link_->link.collision.begin() + i_, old_collision_);
-    link_->collision_models.insert(
-        link_->collision_models.begin() + i_,
-        generateModelSafely(old_collision_.geometry.type, /*is_visual=*/false));
-    urdf::Robot::forwardKinematics(link_);
+    link_->insertCollision(
+        static_cast<size_t>(i_), old_collision_,
+        urdf::generateGeometryModel(old_collision_.geometry, /*is_visual=*/false));
+    if (robot_) robot_->forwardKinematics();
 }
 
 AddMaterialCommand::AddMaterialCommand(urdf::RobotPtr robot, urdf::Material material)
@@ -671,23 +660,28 @@ urdf::JointNodePtr MirrorSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& s
     return urdf::mirrorSubtree(source, attach_parent, robot, options_);
 }
 
-UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(std::shared_ptr<urdf::Mesh> mesh,
-                                                     const std::string& new_filename,
+UpdateGeometryMeshCommand::UpdateGeometryMeshCommand(const std::string& new_filename,
                                                      ModelTarget target, urdf::RobotPtr robot,
                                                      const Shader& shader, ModelLoader loader)
     : new_filename_(new_filename),
-      old_filename_(mesh ? mesh->filename : ""),
-      old_resolved_path_(mesh ? mesh->resolved_path : ""),
-      mesh_(std::move(mesh)),
       target_(std::move(target)),
       robot_(std::move(robot)),
       shader_(shader),
-      loader_(std::move(loader)) {}
+      loader_(std::move(loader)) {
+    if (const urdf::Geometry* geom = target_.geometry()) {
+        if (const auto* mesh = geom->as<urdf::Mesh>()) {
+            old_filename_ = mesh->filename;
+            old_resolved_path_ = mesh->resolved_path;
+        }
+    }
+}
 
 bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
                                             const std::string& resolved_path) {
+    urdf::Geometry* geom = target_.geometry();
+    urdf::Mesh* mesh = geom ? geom->as<urdf::Mesh>() : nullptr;
     OwnedModel* slot = target_.model();
-    if (!slot || !mesh_) return false;
+    if (!slot || !mesh) return false;
 
     std::error_code ec;
     if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec)) {
@@ -697,11 +691,10 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
 
     OwnedModel replacement;
     if (loader_) {
-        replacement = loader_(resolved_path, mesh_->scale);
+        replacement = loader_(resolved_path, mesh->scale);
     } else {
-        urdf::Mesh candidate(filename.c_str(), resolved_path, mesh_->scale);
-        replacement = target_.is_visual ? candidate.generateGeometry()
-                                        : candidate.generateCollisionGeometry();
+        urdf::Geometry candidate(urdf::Mesh(filename.c_str(), resolved_path, mesh->scale));
+        replacement = urdf::generateGeometryModel(candidate, target_.is_visual);
     }
 
     bool has_geometry = false;
@@ -727,8 +720,8 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
     replacement->transform = transform;
 
     *slot = std::move(replacement);
-    mesh_->filename = filename;
-    mesh_->resolved_path = resolved_path;
+    mesh->filename = filename;
+    mesh->resolved_path = resolved_path;
 
     if (target_.is_visual && robot_) {
         robot_->updateMaterial(target_.link);
@@ -741,11 +734,13 @@ bool UpdateGeometryMeshCommand::replaceMesh(const std::string& filename,
 
 void UpdateGeometryMeshCommand::restoreMetadataAndClearModel(const std::string& filename,
                                                              const std::string& resolved_path) {
+    urdf::Geometry* geom = target_.geometry();
+    urdf::Mesh* mesh = geom ? geom->as<urdf::Mesh>() : nullptr;
     OwnedModel* slot = target_.model();
-    if (!slot || !mesh_) return;
+    if (!slot || !mesh) return;
     slot->reset();
-    mesh_->filename = filename;
-    mesh_->resolved_path = resolved_path;
+    mesh->filename = filename;
+    mesh->resolved_path = resolved_path;
     if (robot_) robot_->forwardKinematics();
 }
 

@@ -1,4 +1,3 @@
-#include <external/par_shapes.h>
 #include <import_mesh.h>
 #include <raylib.h>
 #include <raymath.h>
@@ -6,15 +5,17 @@
 #include <robot.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <loguru.hpp>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 #include "urdf_parse_utils.h"
@@ -34,7 +35,7 @@ static inline Matrix MatMul(const Matrix& left, const Matrix& right) {
 
 // Returns the local scale transform for a Mesh geometry, or identity for primitives.
 static Matrix geometryLocalTransform(const Geometry& geometry) {
-    const auto mesh = std::dynamic_pointer_cast<Mesh>(geometry.type);
+    const auto* mesh = geometry.as<Mesh>();
     if (!mesh) return MatrixIdentity();
 
     return MatrixScale(mesh->scale.x, mesh->scale.y, mesh->scale.z);
@@ -78,13 +79,6 @@ Box::Box(const char* _size) {
 
 Box::Box(const Vector3& size_in) : size(size_in) {}
 
-OwnedModel Box::generateGeometry() {
-    ::Mesh mesh = GenMeshCube(size.x, size.y, size.z);
-    return OwnedModel(LoadModelFromMesh(mesh));
-}
-
-std::shared_ptr<GeometryType> Box::clone() const { return std::make_shared<Box>(size); }
-
 Cylinder::Cylinder() { radius = length = kDefaultGeometrySize; }
 
 Cylinder::Cylinder(const char* _radius, const char* _length) {
@@ -97,17 +91,7 @@ Cylinder::Cylinder(const char* _radius, const char* _length) {
     }
 }
 
-OwnedModel Cylinder::generateGeometry() {
-    ::Mesh mesh = GenMeshCenteredCylinder(radius, length, kMeshSubdivisions);
-    return OwnedModel(LoadModelFromMesh(mesh));
-}
-
-std::shared_ptr<GeometryType> Cylinder::clone() const {
-    auto c = std::make_shared<Cylinder>();
-    c->radius = radius;
-    c->length = length;
-    return c;
-}
+Cylinder::Cylinder(float radius_in, float length_in) : radius(radius_in), length(length_in) {}
 
 Sphere::Sphere() { radius = kDefaultGeometrySize; }
 
@@ -120,33 +104,10 @@ Sphere::Sphere(const char* _radius) {
 
 Sphere::Sphere(float _radius) : radius(_radius) {}
 
-OwnedModel Sphere::generateGeometry() {
-    ::Mesh mesh = GenMeshSphere(radius, kMeshSubdivisions, kMeshSubdivisions);
-    return OwnedModel(LoadModelFromMesh(mesh));
-}
-
-std::shared_ptr<GeometryType> Sphere::clone() const { return std::make_shared<Sphere>(radius); }
-
 Mesh::Mesh(const char* filename_in, const std::string& resolved_path_in, const Vector3& scale_in)
     : filename(filename_in ? filename_in : ""),
       resolved_path(resolved_path_in.empty() ? (filename_in ? filename_in : "") : resolved_path_in),
       scale(scale_in) {}
-
-OwnedModel Mesh::generateGeometry() {
-    OwnedModel model = LoadModelFromFile(resolved_path, /*load_materials=*/true);
-    model->transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model->transform);
-    return model;
-}
-
-OwnedModel Mesh::generateCollisionGeometry() {
-    OwnedModel model = LoadModelFromFile(resolved_path, /*load_materials=*/false);
-    model->transform = MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), model->transform);
-    return model;
-}
-
-std::shared_ptr<GeometryType> Mesh::clone() const {
-    return std::make_shared<Mesh>(filename.c_str(), resolved_path, scale);
-}
 
 Inertia::Inertia(float ixx_in, float iyy_in, float izz_in, float ixy_in, float ixz_in, float iyz_in)
     : ixx(ixx_in), iyy(iyy_in), izz(izz_in), ixy(ixy_in), ixz(ixz_in), iyz(iyz_in) {}
@@ -202,6 +163,23 @@ LinkNode::LinkNode() : link("New link"), w_T_l(MatrixIdentity()) {}
 LinkNode::LinkNode(Link link_in, const JointNodePtr& parent_joint)
     : link(std::move(link_in)), parent(parent_joint), w_T_l(MatrixIdentity()) {}
 
+void LinkNode::appendVisual(Visual visual, OwnedModel model) {
+    if (visual_models.size() != link.visual.size()) {
+        visual_models.resize(link.visual.size());
+    }
+    link.visual.push_back(std::move(visual));
+    visual_models.push_back(std::move(model));
+}
+
+void LinkNode::insertVisual(size_t i, Visual visual, OwnedModel model) {
+    if (i > link.visual.size()) return;
+    if (visual_models.size() != link.visual.size()) {
+        visual_models.resize(link.visual.size());
+    }
+    link.visual.insert(link.visual.begin() + static_cast<std::ptrdiff_t>(i), std::move(visual));
+    visual_models.insert(visual_models.begin() + static_cast<std::ptrdiff_t>(i), std::move(model));
+}
+
 void LinkNode::deleteVisual(int i) {
     if (i < 0) return;
     const auto idx = static_cast<size_t>(i);
@@ -213,6 +191,25 @@ void LinkNode::deleteVisual(int i) {
     }
 }
 
+void LinkNode::appendCollision(Collision collision, OwnedModel model) {
+    if (collision_models.size() != link.collision.size()) {
+        collision_models.resize(link.collision.size());
+    }
+    link.collision.push_back(std::move(collision));
+    collision_models.push_back(std::move(model));
+}
+
+void LinkNode::insertCollision(size_t i, Collision collision, OwnedModel model) {
+    if (i > link.collision.size()) return;
+    if (collision_models.size() != link.collision.size()) {
+        collision_models.resize(link.collision.size());
+    }
+    link.collision.insert(link.collision.begin() + static_cast<std::ptrdiff_t>(i),
+                          std::move(collision));
+    collision_models.insert(collision_models.begin() + static_cast<std::ptrdiff_t>(i),
+                            std::move(model));
+}
+
 void LinkNode::deleteCollision(int i) {
     if (i < 0) return;
     const auto idx = static_cast<size_t>(i);
@@ -222,6 +219,14 @@ void LinkNode::deleteCollision(int i) {
     if (idx < collision_models.size()) {
         collision_models.erase(collision_models.begin() + i);
     }
+}
+
+const Model* LinkNode::visualModel(size_t i) const {
+    return i < visual_models.size() ? &visual_models[i].raw() : nullptr;
+}
+
+const Model* LinkNode::collisionModel(size_t i) const {
+    return i < collision_models.size() ? &collision_models[i].raw() : nullptr;
 }
 
 JointNode::JointNode(Joint joint_in, const LinkNodePtr& parent_in, LinkNodePtr child_in)
@@ -287,34 +292,19 @@ void Robot::unloadSubtreeModels(const LinkNodePtr& subtree_root) {
     }
 }
 
-void Robot::forwardKinematics() {
-    forwardKinematics(root_);
-    ++pose_revision_;
-}
-
 uint64_t Robot::poseRevision() const { return pose_revision_; }
 
-// Recursively computes forward kinematics from link.
+// Recursively computes forward kinematics from root_ and increments pose_revision_.
 //
 // For each child joint, w_T_child = w_T_parent * p_T_joint * j_T_child,
 // where p_T_joint is the joint origin and j_T_child is the joint motion.
 // Visual and collision origins are then composed in the child-link frame.
-void Robot::forwardKinematics(LinkNodePtr& link) {
-    if (!link) return;
-
-    // Walk up to the tree root so mimic targets in sibling branches can be resolved.
-    LinkNodePtr tree_root = link;
-    while (tree_root) {
-        auto p_joint = tree_root->parent.lock();
-        if (!p_joint) break;
-        auto p_link = p_joint->parent.lock();
-        if (!p_link) break;
-        tree_root = p_link;
-    }
+void Robot::forwardKinematics() {
+    if (!root_) return;
 
     std::map<std::string, JointNodePtr> joints_by_name;
     {
-        std::deque<LinkNodePtr> deq{tree_root};
+        std::deque<LinkNodePtr> deq{root_};
         while (!deq.empty()) {
             auto cur = deq.front();
             deq.pop_front();
@@ -357,7 +347,7 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
         }
     };
 
-    update_link_models(link);
+    update_link_models(root_);
 
     std::function<void(LinkNodePtr&)> recursion = [&](LinkNodePtr& node) {
         const Matrix& w_t_p = node->w_T_l;
@@ -397,21 +387,66 @@ void Robot::forwardKinematics(LinkNodePtr& link) {
         }
     };
 
-    recursion(link);
+    recursion(root_);
+    ++pose_revision_;
 }
 
 Matrix Robot::originToMatrix(const std::optional<Origin>& origin) {
     return origin ? origin->toMatrix() : MatrixIdentity();
 }
 
-bool canGenerateGeometry(const GeometryType* geom) {
-    if (!geom) return false;
-    if (const auto* mesh = dynamic_cast<const Mesh*>(geom)) {
+namespace {
+
+thread_local GeometryModelFactory g_geometry_model_factory;
+
+}  // namespace
+
+ScopedGeometryModelFactory::ScopedGeometryModelFactory(GeometryModelFactory factory)
+    : previous_(std::move(g_geometry_model_factory)) {
+    g_geometry_model_factory = std::move(factory);
+}
+
+ScopedGeometryModelFactory::~ScopedGeometryModelFactory() {
+    g_geometry_model_factory = std::move(previous_);
+}
+
+bool canGenerateGeometry(const Geometry& geom) {
+    if (!geom.hasShape()) return false;
+    if (const auto* mesh = geom.as<Mesh>()) {
         std::error_code ec;
         return !mesh->resolved_path.empty() &&
                std::filesystem::is_regular_file(mesh->resolved_path, ec);
     }
     return true;
+}
+
+OwnedModel generateGeometryModel(const Geometry& geom, bool is_visual) {
+    if (!canGenerateGeometry(geom)) return OwnedModel{};
+    if (g_geometry_model_factory) {
+        return g_geometry_model_factory(geom, is_visual);
+    }
+    return std::visit(
+        [is_visual]([[maybe_unused]] const auto& shape) -> OwnedModel {
+            using T = std::decay_t<decltype(shape)>;
+            if constexpr (std::is_same_v<T, Box>) {
+                return OwnedModel(
+                    LoadModelFromMesh(GenMeshCube(shape.size.x, shape.size.y, shape.size.z)));
+            } else if constexpr (std::is_same_v<T, Cylinder>) {
+                return OwnedModel(LoadModelFromMesh(
+                    GenMeshCenteredCylinder(shape.radius, shape.length, kMeshSubdivisions)));
+            } else if constexpr (std::is_same_v<T, Sphere>) {
+                return OwnedModel(LoadModelFromMesh(
+                    GenMeshSphere(shape.radius, kMeshSubdivisions, kMeshSubdivisions)));
+            } else if constexpr (std::is_same_v<T, Mesh>) {
+                OwnedModel model = LoadModelFromFile(shape.resolved_path, is_visual);
+                model->transform = MatrixMultiply(
+                    MatrixScale(shape.scale.x, shape.scale.y, shape.scale.z), model->transform);
+                return model;
+            } else {
+                return OwnedModel{};
+            }
+        },
+        geom.shape);
 }
 
 void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* shader_override) {
@@ -423,17 +458,20 @@ void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* 
         auto link = deq.front();
         deq.pop_front();
 
+        // Replace any previously built models so buildSubtreeGeometry() is idempotent.
+        link->visual_models.clear();
+        link->collision_models.clear();
+
         // Visuals use the common shader and any referenced material.
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
-            const auto& geom = link->link.visual[i].geometry.type;
-            if (!geom) {
-                LOG_F(WARNING, "Link '%s': visual %zu has null geometry", link->link.name.c_str(),
+            const Geometry& geom = link->link.visual[i].geometry;
+            if (!geom.hasShape()) {
+                LOG_F(WARNING, "Link '%s': visual %zu has empty geometry", link->link.name.c_str(),
                       i);
                 link->visual_models.emplace_back();
                 continue;
             }
-            OwnedModel model =
-                canGenerateGeometry(geom.get()) ? geom->generateGeometry() : OwnedModel{};
+            OwnedModel model = generateGeometryModel(geom, /*is_visual=*/true);
             if (model->materials != nullptr) {
                 for (int m = 0; m < model->materialCount; ++m) {
                     model->materials[m].shader = active_shader;
@@ -445,15 +483,14 @@ void Robot::buildSubtreeGeometry(const LinkNodePtr& subtree_root, const Shader* 
 
         // Collision models deliberately keep raylib's default material (geometry-only load).
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
-            const auto& geom = link->link.collision[i].geometry.type;
-            if (!geom) {
-                LOG_F(WARNING, "Link '%s': collision %zu has null geometry",
+            const Geometry& geom = link->link.collision[i].geometry;
+            if (!geom.hasShape()) {
+                LOG_F(WARNING, "Link '%s': collision %zu has empty geometry",
                       link->link.name.c_str(), i);
                 link->collision_models.emplace_back();
                 continue;
             }
-            link->collision_models.push_back(
-                canGenerateGeometry(geom.get()) ? geom->generateCollisionGeometry() : OwnedModel{});
+            link->collision_models.push_back(generateGeometryModel(geom, /*is_visual=*/false));
         }
 
         for (const auto& j : link->children) {
@@ -518,13 +555,15 @@ void Robot::renameTexture(const std::string& old_name, const std::string& new_na
 }
 
 void Robot::loadTextureForMaterial(const std::string& name, const Material& mat) {
+    unloadTexture(name);
     if (!mat.texture_file || mat.texture_file->empty()) return;
 
     const std::string path = (mat.resolved_texture_file && !mat.resolved_texture_file->empty())
                                  ? *mat.resolved_texture_file
                                  : resolveFilePath(*mat.texture_file, urdf_dir_);
 
-    if (!std::filesystem::exists(path)) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
         LOG_F(WARNING, "Texture file not found for material '%s': %s", name.c_str(), path.c_str());
         return;
     }

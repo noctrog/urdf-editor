@@ -1,12 +1,11 @@
 #include <command.h>
 #include <doctest/doctest.h>
 #include <raylib.h>
-#include <robot.h>
+#include <urdf_xml.h>
 
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <pugixml.hpp>
 #include <string>
 
 namespace {
@@ -453,7 +452,7 @@ TEST_CASE("Robot::validate reports errors for unloadable empty mesh filenames an
     root->children.push_back(jn);
 
     urdf::Visual vis;
-    vis.geometry.type = std::make_shared<urdf::Mesh>("");
+    vis.geometry = urdf::Geometry(urdf::Mesh(""));
     root->link.visual.push_back(vis);
 
     urdf::Robot robot(root);
@@ -498,14 +497,14 @@ TEST_CASE("exportRobot writes atomically and rebases relative assets non-destruc
 
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
     urdf::Visual rel_vis;
-    rel_vis.geometry.type =
-        std::make_shared<urdf::Mesh>("meshes/part.stl", mesh_file.string(), Vector3{1, 1, 1});
+    rel_vis.geometry =
+        urdf::Geometry(urdf::Mesh("meshes/part.stl", mesh_file.string(), Vector3{1, 1, 1}));
     urdf::Visual pkg_vis;
-    pkg_vis.geometry.type = std::make_shared<urdf::Mesh>("package://my_pkg/meshes/part.stl",
-                                                         mesh_file.string(), Vector3{1, 1, 1});
+    pkg_vis.geometry = urdf::Geometry(
+        urdf::Mesh("package://my_pkg/meshes/part.stl", mesh_file.string(), Vector3{1, 1, 1}));
     urdf::Visual abs_vis;
-    abs_vis.geometry.type = std::make_shared<urdf::Mesh>(mesh_file.string().c_str(),
-                                                         mesh_file.string(), Vector3{1, 1, 1});
+    abs_vis.geometry = urdf::Geometry(
+        urdf::Mesh(mesh_file.string().c_str(), mesh_file.string(), Vector3{1, 1, 1}));
     root->link.visual = {rel_vis, pkg_vis, abs_vis};
 
     urdf::Material mat;
@@ -529,12 +528,9 @@ TEST_CASE("exportRobot writes atomically and rebases relative assets non-destruc
     REQUIRE(reloaded.ok());
     const auto reloaded_root = (*reloaded.value)->getRoot();
     REQUIRE(reloaded_root->link.visual.size() == 3);
-    auto rel_mesh =
-        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[0].geometry.type);
-    auto pkg_mesh =
-        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[1].geometry.type);
-    auto abs_mesh =
-        std::dynamic_pointer_cast<urdf::Mesh>(reloaded_root->link.visual[2].geometry.type);
+    const auto* rel_mesh = reloaded_root->link.visual[0].geometry.as<urdf::Mesh>();
+    const auto* pkg_mesh = reloaded_root->link.visual[1].geometry.as<urdf::Mesh>();
+    const auto* abs_mesh = reloaded_root->link.visual[2].geometry.as<urdf::Mesh>();
     REQUIRE(rel_mesh);
     REQUIRE(pkg_mesh);
     REQUIRE(abs_mesh);
@@ -570,19 +566,19 @@ TEST_CASE("exportRobot writes atomically and rebases relative assets non-destruc
     CHECK(cross_drive == "C:/orig/meshes/part.stl");
 #endif
 
-    // Virtual clone() produces independent deep copies for all 4 concrete geometry types.
-    auto box_copy = std::dynamic_pointer_cast<urdf::Box>(urdf::Box(Vector3{1, 2, 3}).clone());
-    REQUIRE(box_copy);
-    CHECK(box_copy->size.y == doctest::Approx(2.0F));
-    auto cyl_copy = std::dynamic_pointer_cast<urdf::Cylinder>(urdf::Cylinder("0.5", "2.0").clone());
-    REQUIRE(cyl_copy);
-    CHECK(cyl_copy->length == doctest::Approx(2.0F));
-    auto sph_copy = std::dynamic_pointer_cast<urdf::Sphere>(urdf::Sphere(0.75F).clone());
-    REQUIRE(sph_copy);
-    CHECK(sph_copy->radius == doctest::Approx(0.75F));
-    auto mesh_copy = std::dynamic_pointer_cast<urdf::Mesh>(rel_mesh->clone());
-    REQUIRE(mesh_copy);
-    CHECK(mesh_copy->filename == rel_mesh->filename);
+    // Value-copy semantics produce independent copies for all 4 concrete geometry types.
+    const urdf::Geometry box_copy(urdf::Box(Vector3{1, 2, 3}));
+    REQUIRE(box_copy.as<urdf::Box>() != nullptr);
+    CHECK(box_copy.as<urdf::Box>()->size.y == doctest::Approx(2.0F));
+    const urdf::Geometry cyl_copy(urdf::Cylinder("0.5", "2.0"));
+    REQUIRE(cyl_copy.as<urdf::Cylinder>() != nullptr);
+    CHECK(cyl_copy.as<urdf::Cylinder>()->length == doctest::Approx(2.0F));
+    const urdf::Geometry sph_copy(urdf::Sphere(0.75F));
+    REQUIRE(sph_copy.as<urdf::Sphere>() != nullptr);
+    CHECK(sph_copy.as<urdf::Sphere>()->radius == doctest::Approx(0.75F));
+    const urdf::Geometry mesh_copy(*rel_mesh);
+    REQUIRE(mesh_copy.as<urdf::Mesh>() != nullptr);
+    CHECK(mesh_copy.as<urdf::Mesh>()->filename == rel_mesh->filename);
 
     fs::remove_all(base_dir, ec);
 }

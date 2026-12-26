@@ -21,6 +21,7 @@
 #include <set>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace {
 
@@ -530,7 +531,7 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
         const bool mass_ok = std::isfinite(inertial->mass) && inertial->mass > 0.0F;
 
         auto applyComputedInertial = [&](const urdf::Inertial& cur_inertial,
-                                         const urdf::GeometryTypePtr& geom,
+                                         const urdf::Geometry& geom,
                                          const std::optional<urdf::Origin>& geom_origin,
                                          const Model* loaded_model, const char* source_label) {
             const urdf::ComputedInertial computed =
@@ -555,21 +556,18 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
 
         if (!has_collision || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from collision")) {
-            const Model* mod = !link_node->collision_models.empty()
-                                   ? &link_node->collision_models[0].raw()
-                                   : nullptr;
-            applyComputedInertial(*inertial, link_node->link.collision[0].geometry.type,
-                                  link_node->link.collision[0].origin, mod, "collision");
+            applyComputedInertial(*inertial, link_node->link.collision[0].geometry,
+                                  link_node->link.collision[0].origin, link_node->collisionModel(0),
+                                  "collision");
         }
         if (!has_collision || !mass_ok) ImGui::EndDisabled();
 
         ImGui::SameLine();
         if (!has_visual || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from visual")) {
-            const Model* mod =
-                !link_node->visual_models.empty() ? &link_node->visual_models[0].raw() : nullptr;
-            applyComputedInertial(*inertial, link_node->link.visual[0].geometry.type,
-                                  link_node->link.visual[0].origin, mod, "visual");
+            applyComputedInertial(*inertial, link_node->link.visual[0].geometry,
+                                  link_node->link.visual[0].origin, link_node->visualModel(0),
+                                  "visual");
         }
         if (!has_visual || !mass_ok) ImGui::EndDisabled();
 
@@ -640,6 +638,130 @@ void App::menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i) {
     menuGeometry(ModelTarget{link_node, false, idx});
 }
 
+void App::applyRename(const RenameTarget& target, const std::string& candidate) {
+    if (!robot_) return;
+    std::visit(
+        [&]([[maybe_unused]] const auto& item) {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, urdf::LinkNodePtr>) {
+                if (!item || !editor::robotContainsNode(*robot_, item)) return;
+                if (candidate == item->link.name) {
+                    rename_error_.clear();
+                    return;
+                }
+                if (candidate.empty()) {
+                    rename_error_ = "Link name cannot be empty.";
+                    return;
+                }
+                bool duplicate = false;
+                robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
+                    if (l != item && l->link.name == candidate) duplicate = true;
+                });
+                if (duplicate) {
+                    rename_error_ = fmt::format("Link '{}' already exists.", candidate);
+                    return;
+                }
+                rename_error_.clear();
+                command_buffer_.add(
+                    std::make_shared<RenameLinkCommand>(robot_, item, item->link.name, candidate));
+            } else if constexpr (std::is_same_v<T, urdf::JointNodePtr>) {
+                if (!item || !editor::robotContainsNode(*robot_, item)) return;
+                if (candidate == item->joint.name) {
+                    rename_error_.clear();
+                    return;
+                }
+                if (candidate.empty()) {
+                    rename_error_ = "Joint name cannot be empty.";
+                    return;
+                }
+                bool duplicate = false;
+                robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                    if (j != item && j->joint.name == candidate) duplicate = true;
+                });
+                if (duplicate) {
+                    rename_error_ = fmt::format("Joint '{}' already exists.", candidate);
+                    return;
+                }
+                rename_error_.clear();
+                command_buffer_.add(std::make_shared<RenameJointCommand>(
+                    robot_, item, item->joint.name, candidate));
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                if (robot_->getMaterials().count(item) == 0) return;
+                if (candidate == item) {
+                    material_rename_error_.clear();
+                    return;
+                }
+                if (candidate.empty()) {
+                    material_rename_error_ = "Material name cannot be empty.";
+                    return;
+                }
+                if (robot_->getMaterials().count(candidate) > 0) {
+                    material_rename_error_ =
+                        fmt::format("Material '{}' already exists.", candidate);
+                    return;
+                }
+                material_rename_error_.clear();
+                command_buffer_.add(
+                    std::make_shared<RenameMaterialCommand>(robot_, item, candidate));
+            }
+        },
+        target);
+}
+
+void App::drawValidatedRenameInput(const char* label, RenameTarget target, bool show_inline_error) {
+    const bool is_material = std::holds_alternative<std::string>(target);
+    const std::string current_name = std::visit(
+        []([[maybe_unused]] const auto& item) -> std::string {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, urdf::LinkNodePtr>) {
+                return item ? item->link.name : std::string{};
+            } else if constexpr (std::is_same_v<T, urdf::JointNodePtr>) {
+                return item ? item->joint.name : std::string{};
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                return item;
+            } else {
+                return {};
+            }
+        },
+        target);
+
+    std::string draft = current_name;
+    const bool enter_pressed =
+        ImGui::InputText(label, &draft, ImGuiInputTextFlags_EnterReturnsTrue);
+    const uint32_t id = static_cast<uint32_t>(ImGui::GetItemID());
+    const bool is_active = ImGui::IsItemActive();
+    const bool deactivated = ImGui::IsItemDeactivated();
+    const bool deactivated_after_edit = ImGui::IsItemDeactivatedAfterEdit();
+
+    if (enter_pressed || deactivated_after_edit) {
+        if (pending_rename_.widget_id == id) {
+            pending_rename_.clear();
+        }
+        applyRename(target, draft);
+    } else if (deactivated) {
+        // Cancelled (e.g. Escape) or blurred without edits: drop any tracked draft cleanly.
+        if (pending_rename_.widget_id == id) {
+            pending_rename_.clear();
+        }
+    } else if (is_active) {
+        if (draft != current_name) {
+            pending_rename_.widget_id = id;
+            pending_rename_.target = std::move(target);
+            pending_rename_.draft = draft;
+            pending_rename_.seen_this_frame = true;
+        } else if (pending_rename_.widget_id == id) {
+            pending_rename_.clear();
+        }
+    }
+
+    if (show_inline_error) {
+        const std::string& error = is_material ? material_rename_error_ : rename_error_;
+        if (!error.empty()) {
+            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", error.c_str());
+        }
+    }
+}
+
 void App::drawNodeProperties() {
     if (!selected_node_ || !robot_) return;
     // Scope all property widget IDs to the selected node so ImGui never carries active input
@@ -648,33 +770,7 @@ void App::drawNodeProperties() {
 
     if (auto link_node = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
         // Link name (with rename command that cascades to joints)
-        static char link_name_buf[256];
-        strncpy(link_name_buf, link_node->link.name.c_str(), sizeof(link_name_buf) - 1);
-        link_name_buf[sizeof(link_name_buf) - 1] = '\0';
-        if (ImGui::InputText("Name##link", link_name_buf, sizeof(link_name_buf),
-                             ImGuiInputTextFlags_EnterReturnsTrue)) {
-            std::string new_name(link_name_buf);
-            if (new_name.empty()) {
-                rename_error_ = "Link name cannot be empty.";
-            } else if (new_name != link_node->link.name) {
-                bool duplicate = false;
-                robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
-                    if (l != link_node && l->link.name == new_name) duplicate = true;
-                });
-                if (duplicate) {
-                    rename_error_ = fmt::format("Link '{}' already exists.", new_name);
-                } else {
-                    rename_error_.clear();
-                    command_buffer_.add(std::make_shared<RenameLinkCommand>(
-                        robot_, link_node, link_node->link.name, new_name));
-                }
-            } else {
-                rename_error_.clear();
-            }
-        }
-        if (!rename_error_.empty()) {
-            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", rename_error_.c_str());
-        }
+        drawValidatedRenameInput("Name##link", link_node);
 
         if (ImGui::BeginTabBar("PropertiesBar",
                                ImGuiTabBarFlags_FittingPolicyScroll |
@@ -695,7 +791,7 @@ void App::drawNodeProperties() {
                         std::make_shared<CreateVisualCommand>(link_node, robot_, shader_));
                 }
                 if (ImGui::MenuItem("Add Collision")) {
-                    command_buffer_.add(std::make_shared<AddCollisionCommand>(link_node));
+                    command_buffer_.add(std::make_shared<AddCollisionCommand>(link_node, robot_));
                 }
                 ImGui::EndPopup();
             }
@@ -730,18 +826,16 @@ void App::drawNodeProperties() {
                     menuMaterial(link_node, idx);
 
                     // Fit or copy this visual into a new collision element.
-                    if (vis.geometry.type) {
+                    if (vis.geometry.hasShape()) {
                         ImGui::Spacing();
-                        const Model* vis_mod = idx < link_node->visual_models.size()
-                                                   ? &link_node->visual_models[idx].raw()
-                                                   : nullptr;
+                        const Model* vis_mod = link_node->visualModel(idx);
                         auto addFittedCollision = [&](urdf::FitCollisionShape shape) {
                             if (auto fitted = urdf::fitCollisionFromVisual(vis, shape, vis_mod)) {
                                 const int new_col_tab =
                                     num_visuals +
                                     static_cast<int>(link_node->link.collision.size());
                                 command_buffer_.add(std::make_shared<AddCollisionCommand>(
-                                    link_node, std::move(*fitted)));
+                                    link_node, robot_, std::move(*fitted)));
                                 pending_tab_ = new_col_tab;
                             }
                         };
@@ -789,7 +883,8 @@ void App::drawNodeProperties() {
                 }
 
                 if (!open) {
-                    command_buffer_.add(std::make_shared<DeleteCollisionCommand>(link_node, i));
+                    command_buffer_.add(
+                        std::make_shared<DeleteCollisionCommand>(link_node, i, robot_));
                 }
             }
 
@@ -812,33 +907,7 @@ void App::drawNodeProperties() {
             }
         }
     } else if (auto joint_node = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-        static char joint_name_buf[256];
-        strncpy(joint_name_buf, joint_node->joint.name.c_str(), sizeof(joint_name_buf) - 1);
-        joint_name_buf[sizeof(joint_name_buf) - 1] = '\0';
-        if (ImGui::InputText("Name##joint", joint_name_buf, sizeof(joint_name_buf),
-                             ImGuiInputTextFlags_EnterReturnsTrue)) {
-            std::string new_name(joint_name_buf);
-            if (new_name.empty()) {
-                rename_error_ = "Joint name cannot be empty.";
-            } else if (new_name != joint_node->joint.name) {
-                bool duplicate = false;
-                robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
-                    if (j != joint_node && j->joint.name == new_name) duplicate = true;
-                });
-                if (duplicate) {
-                    rename_error_ = fmt::format("Joint '{}' already exists.", new_name);
-                } else {
-                    rename_error_.clear();
-                    command_buffer_.add(std::make_shared<RenameJointCommand>(
-                        robot_, joint_node, joint_node->joint.name, new_name));
-                }
-            } else {
-                rename_error_.clear();
-            }
-        }
-        if (!rename_error_.empty()) {
-            ImGui::TextColored(ImVec4(1.0F, 0.3F, 0.3F, 1.0F), "%s", rename_error_.c_str());
-        }
+        drawValidatedRenameInput("Name##joint", joint_node);
 
         auto fk_action = [robot = robot_]() {
             if (robot) robot->forwardKinematics();
@@ -1087,146 +1156,151 @@ void App::menuGeometry(const ModelTarget& target) {
     urdf::Geometry& geometry = *geom_ptr;
 
     if (ImGui::TreeNode("Geometry")) {
-        if (urdf::GeometryTypePtr& type = geometry.type) {
+        if (geometry.hasShape()) {
             static const char* geom_types[] = {"Box", "Cylinder", "Sphere", "Mesh"};
 
-            int choice = 0;
-            if (std::dynamic_pointer_cast<urdf::Box>(type)) {
-                choice = 0;
-            } else if (std::dynamic_pointer_cast<urdf::Cylinder>(type)) {
-                choice = 1;
-            } else if (std::dynamic_pointer_cast<urdf::Sphere>(type)) {
-                choice = 2;
-            } else if (std::dynamic_pointer_cast<urdf::Mesh>(type)) {
-                choice = 3;
+            int current_choice = 0;
+            if (geometry.is<urdf::Box>()) {
+                current_choice = 0;
+            } else if (geometry.is<urdf::Cylinder>()) {
+                current_choice = 1;
+            } else if (geometry.is<urdf::Sphere>()) {
+                current_choice = 2;
+            } else if (geometry.is<urdf::Mesh>()) {
+                current_choice = 3;
             }
+            int choice = current_choice;
 
-            if (ImGui::Combo("Shape", &choice, geom_types, IM_ARRAYSIZE(geom_types), 4)) {
+            if (ImGui::Combo("Shape", &choice, geom_types, IM_ARRAYSIZE(geom_types), 4) &&
+                choice != current_choice) {
                 switch (choice) {
                     case 0:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Box>(), target, robot_, shader_));
+                            geometry, urdf::Geometry{urdf::Box{}}, target, robot_, shader_));
                         break;
                     case 1:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Cylinder>(), target, robot_, shader_));
+                            geometry, urdf::Geometry{urdf::Cylinder{}}, target, robot_, shader_));
                         break;
                     case 2:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Sphere>(), target, robot_, shader_));
+                            geometry, urdf::Geometry{urdf::Sphere{}}, target, robot_, shader_));
                         break;
                     case 3:
                         command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                            type, std::make_shared<urdf::Mesh>(""), target, robot_, shader_));
+                            geometry, urdf::Geometry{urdf::Mesh{""}}, target, robot_, shader_));
                         break;
                     default:
                         LOG_F(ERROR, "Invalid geometry type");
                 }
             }
 
-            auto rebuild = [type, target, shader = shader_, robot = robot_]() {
-                rebuildPrimitiveModel(target, shader, type, robot.get());
+            auto rebuild = [target, shader = shader_, robot = robot_]() {
+                rebuildPrimitiveModel(target, shader, robot.get());
             };
             auto clamp_dim = [](float& v) { v = std::max(v, kMinGeometryDim); };
-            switch (choice) {
-                case 0:
-                    if (auto box = std::dynamic_pointer_cast<urdf::Box>(type)) {
-                        editUndoable<Vector3>(
-                            command_buffer_, widgetMergeId("Size"), box->size,
-                            [box]() { return &box->size; },
-                            [&]() { return ImGui::InputFloat3("Size", &box->size.x, "%.3f"); },
-                            rebuild,
-                            [](Vector3& s) {
-                                s.x = std::max(s.x, kMinGeometryDim);
-                                s.y = std::max(s.y, kMinGeometryDim);
-                                s.z = std::max(s.z, kMinGeometryDim);
-                            });
-                    }
-                    break;
-                case 1:
-                    if (auto cylinder = std::dynamic_pointer_cast<urdf::Cylinder>(type)) {
-                        editUndoable<float>(
-                            command_buffer_, widgetMergeId("Radius"), cylinder->radius,
-                            [cylinder]() { return &cylinder->radius; },
-                            [&]() {
-                                return ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F,
-                                                         "%.3f");
-                            },
-                            rebuild, clamp_dim);
-                        editUndoable<float>(
-                            command_buffer_, widgetMergeId("Length"), cylinder->length,
-                            [cylinder]() { return &cylinder->length; },
-                            [&]() {
-                                return ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F,
-                                                         "%.3f");
-                            },
-                            rebuild, clamp_dim);
-                    }
-                    break;
-                case 2:
-                    if (auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(type)) {
-                        editUndoable<float>(
-                            command_buffer_, widgetMergeId("Radius"), sphere->radius,
-                            [sphere]() { return &sphere->radius; },
-                            [&]() {
-                                return ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F,
-                                                         "%.3f");
-                            },
-                            rebuild, clamp_dim);
-                    }
-                    break;
-                case 3:
-                    if (auto gmesh = std::dynamic_pointer_cast<urdf::Mesh>(type)) {
-                        ImGui::Text("Filename: %s", gmesh->filename.c_str());
-                        ImGui::SameLine();
-                        if (ImGui::Button("...")) {
-                            NFD::UniquePath out_path;
 
-                            // prepare filters for the dialog
-                            nfdfilteritem_t filter_item[1] = {{"Mesh filename", "dae,stl,obj"}};
+            if (auto* box = geometry.as<urdf::Box>()) {
+                editUndoable<Vector3>(
+                    command_buffer_, widgetMergeId("Size"), box->size,
+                    [target]() -> Vector3* {
+                        auto* g = target.geometry();
+                        auto* b = g ? g->as<urdf::Box>() : nullptr;
+                        return b ? &b->size : nullptr;
+                    },
+                    [&]() { return ImGui::InputFloat3("Size", &box->size.x, "%.3f"); }, rebuild,
+                    [](Vector3& s) {
+                        s.x = std::max(s.x, kMinGeometryDim);
+                        s.y = std::max(s.y, kMinGeometryDim);
+                        s.z = std::max(s.z, kMinGeometryDim);
+                    });
+            } else if (auto* cylinder = geometry.as<urdf::Cylinder>()) {
+                editUndoable<float>(
+                    command_buffer_, widgetMergeId("Radius"), cylinder->radius,
+                    [target]() -> float* {
+                        auto* g = target.geometry();
+                        auto* c = g ? g->as<urdf::Cylinder>() : nullptr;
+                        return c ? &c->radius : nullptr;
+                    },
+                    [&]() {
+                        return ImGui::InputFloat("Radius", &cylinder->radius, 0.01F, 0.1F, "%.3f");
+                    },
+                    rebuild, clamp_dim);
+                editUndoable<float>(
+                    command_buffer_, widgetMergeId("Length"), cylinder->length,
+                    [target]() -> float* {
+                        auto* g = target.geometry();
+                        auto* c = g ? g->as<urdf::Cylinder>() : nullptr;
+                        return c ? &c->length : nullptr;
+                    },
+                    [&]() {
+                        return ImGui::InputFloat("Length", &cylinder->length, 0.01F, 0.1F, "%.3f");
+                    },
+                    rebuild, clamp_dim);
+            } else if (auto* sphere = geometry.as<urdf::Sphere>()) {
+                editUndoable<float>(
+                    command_buffer_, widgetMergeId("Radius"), sphere->radius,
+                    [target]() -> float* {
+                        auto* g = target.geometry();
+                        auto* s = g ? g->as<urdf::Sphere>() : nullptr;
+                        return s ? &s->radius : nullptr;
+                    },
+                    [&]() {
+                        return ImGui::InputFloat("Radius", &sphere->radius, 0.01F, 0.1F, "%.3f");
+                    },
+                    rebuild, clamp_dim);
+            } else if (auto* gmesh = geometry.as<urdf::Mesh>()) {
+                ImGui::Text("Filename: %s", gmesh->filename.c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("...")) {
+                    NFD::UniquePath out_path;
 
-                            // show the dialog
-                            nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
-                            if (result == NFD_OKAY) {
-                                command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
-                                    gmesh, out_path.get(), target, robot_, shader_));
-                            } else if (result == NFD_CANCEL) {
-                                LOG_F(INFO, "User pressed cancel.");
-                            } else {
-                                LOG_F(WARNING, "Warn: %s", NFD::GetError());
-                            }
-                        }
-                        {
-                            // Edit into a local draft so disk loading runs only on Enter or blur
-                            // without mutating gmesh->filename out-of-band.
-                            std::string filename_buf = gmesh->filename;
-                            if (ImGui::InputText("Filename", &filename_buf,
-                                                 ImGuiInputTextFlags_EnterReturnsTrue) ||
-                                ImGui::IsItemDeactivatedAfterEdit()) {
-                                if (filename_buf != gmesh->filename) {
-                                    command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
-                                        gmesh, filename_buf, target, robot_, shader_));
-                                }
-                            }
-                        }
-                        auto update_scale = [robot = robot_]() {
-                            if (robot) {
-                                robot->forwardKinematics();
-                            }
-                        };
-                        InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
-                        ctx.inputFloat3(
-                            "Scale", gmesh->scale, [gmesh]() { return &gmesh->scale; }, "%.3f",
-                            update_scale);
+                    // prepare filters for the dialog
+                    nfdfilteritem_t filter_item[1] = {{"Mesh filename", "dae,stl,obj"}};
+
+                    // show the dialog
+                    nfdresult_t result = NFD::OpenDialog(out_path, filter_item, 1);
+                    if (result == NFD_OKAY) {
+                        command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
+                            out_path.get(), target, robot_, shader_));
+                    } else if (result == NFD_CANCEL) {
+                        LOG_F(INFO, "User pressed cancel.");
+                    } else {
+                        LOG_F(WARNING, "Warn: %s", NFD::GetError());
                     }
-                    break;
-                default:
-                    LOG_F(ERROR, "Invalid geometry type");
+                }
+                {
+                    // Edit into a local draft so disk loading runs only on Enter or blur
+                    // without mutating gmesh->filename out-of-band.
+                    std::string filename_buf = gmesh->filename;
+                    if (ImGui::InputText("Filename", &filename_buf,
+                                         ImGuiInputTextFlags_EnterReturnsTrue) ||
+                        ImGui::IsItemDeactivatedAfterEdit()) {
+                        if (filename_buf != gmesh->filename) {
+                            command_buffer_.add(std::make_shared<UpdateGeometryMeshCommand>(
+                                filename_buf, target, robot_, shader_));
+                        }
+                    }
+                }
+                auto update_scale = [robot = robot_]() {
+                    if (robot) {
+                        robot->forwardKinematics();
+                    }
+                };
+                InspectorContext ctx{command_buffer_, robot_, bDisplayDegrees_};
+                ctx.inputFloat3(
+                    "Scale", gmesh->scale,
+                    [target]() -> Vector3* {
+                        auto* g = target.geometry();
+                        auto* m = g ? g->as<urdf::Mesh>() : nullptr;
+                        return m ? &m->scale : nullptr;
+                    },
+                    "%.3f", update_scale);
             }
         } else {
             if (ImGui::Button("Create geometry")) {
                 command_buffer_.add(std::make_shared<ChangeGeometryCommand>(
-                    nullptr, std::make_shared<urdf::Box>(), target, robot_, shader_));
+                    urdf::Geometry{}, urdf::Geometry{urdf::Box{}}, target, robot_, shader_));
             }
         }
         ImGui::TreePop();

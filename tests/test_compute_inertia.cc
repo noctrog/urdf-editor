@@ -13,7 +13,7 @@ TEST_CASE("computeInertia: box, cylinder, and sphere analytical formulas") {
     // Box (3 x 4 x 5), mass 2: Ixx = m/12*(y^2+z^2), etc.
     const float box_m = 2.0F;
     const urdf::Inertia box_i =
-        urdf::computeInertia(box_m, std::make_shared<urdf::Box>(Vector3{3.0F, 4.0F, 5.0F}));
+        urdf::computeInertia(box_m, urdf::Geometry(urdf::Box(Vector3{3.0F, 4.0F, 5.0F})));
     const float k = box_m / 12.0F;
     CHECK(box_i.ixx == doctest::Approx(k * (16.0F + 25.0F)));
     CHECK(box_i.iyy == doctest::Approx(k * (9.0F + 25.0F)));
@@ -23,17 +23,15 @@ TEST_CASE("computeInertia: box, cylinder, and sphere analytical formulas") {
     CHECK(box_i.iyz == doctest::Approx(0.0F));
 
     // Cylinder (r=0.5, l=2.0), mass 3: Ixx=Iyy=m/12*(3r^2+h^2), Izz=m*r^2/2.
-    auto cyl = std::make_shared<urdf::Cylinder>();
-    cyl->radius = 0.5F;
-    cyl->length = 2.0F;
-    const urdf::Inertia cyl_i = urdf::computeInertia(3.0F, cyl);
+    const urdf::Inertia cyl_i =
+        urdf::computeInertia(3.0F, urdf::Geometry(urdf::Cylinder(0.5F, 2.0F)));
     CHECK(cyl_i.ixx == doctest::Approx(3.0F / 12.0F * (3.0F * 0.25F + 4.0F)));
     CHECK(cyl_i.iyy == doctest::Approx(cyl_i.ixx));
     CHECK(cyl_i.izz == doctest::Approx(3.0F * 0.25F / 2.0F));
     CHECK(cyl_i.ixy == doctest::Approx(0.0F));
 
     // Sphere (r=2.0), mass 5: I = 2/5*m*r^2 = 8.
-    const urdf::Inertia sph_i = urdf::computeInertia(5.0F, std::make_shared<urdf::Sphere>(2.0F));
+    const urdf::Inertia sph_i = urdf::computeInertia(5.0F, urdf::Geometry(urdf::Sphere(2.0F)));
     CHECK(sph_i.ixx == doctest::Approx(8.0F));
     CHECK(sph_i.iyy == doctest::Approx(8.0F));
     CHECK(sph_i.izz == doctest::Approx(8.0F));
@@ -42,13 +40,13 @@ TEST_CASE("computeInertia: box, cylinder, and sphere analytical formulas") {
 
 TEST_CASE("computeInertia: zero mass and mesh return zeros") {
     const urdf::Inertia zero_m =
-        urdf::computeInertia(0.0F, std::make_shared<urdf::Box>(Vector3{1.0F, 2.0F, 3.0F}));
+        urdf::computeInertia(0.0F, urdf::Geometry(urdf::Box(Vector3{1.0F, 2.0F, 3.0F})));
     CHECK(zero_m.ixx == doctest::Approx(0.0F));
     CHECK(zero_m.iyy == doctest::Approx(0.0F));
     CHECK(zero_m.izz == doctest::Approx(0.0F));
 
     const urdf::Inertia mesh_i =
-        urdf::computeInertia(10.0F, std::make_shared<urdf::Mesh>("robot.stl"));
+        urdf::computeInertia(10.0F, urdf::Geometry(urdf::Mesh("robot.stl")));
     CHECK(mesh_i.ixx == doctest::Approx(0.0F));
     CHECK(mesh_i.iyy == doctest::Approx(0.0F));
     CHECK(mesh_i.izz == doctest::Approx(0.0F));
@@ -60,7 +58,7 @@ TEST_CASE("computeInertia: zero mass and mesh return zeros") {
 TEST_CASE("computeInertiaBox: recovers axis-aligned box dimensions") {
     const float mass = 2.5f;
     const Vector3 dims{0.4f, 0.8f, 1.2f};
-    const urdf::Inertia inertia = urdf::computeInertia(mass, std::make_shared<urdf::Box>(dims));
+    const urdf::Inertia inertia = urdf::computeInertia(mass, urdf::Geometry(urdf::Box(dims)));
 
     const urdf::PrincipalInertiaBox box = urdf::computeInertiaBox(mass, inertia);
     REQUIRE(box.valid);
@@ -92,7 +90,7 @@ TEST_CASE("computeInertiaBox: recovers rotated box principal inertia tensor") {
 
     const float mass = 4.0f;
     const Vector3 dims{0.3f, 0.7f, 1.5f};
-    const urdf::Inertia diag = urdf::computeInertia(mass, std::make_shared<urdf::Box>(dims));
+    const urdf::Inertia diag = urdf::computeInertia(mass, urdf::Geometry(urdf::Box(dims)));
 
     // Rotate diagonal inertia tensor I' = R * I * R^T by a nontrivial Euler rotation.
     const Matrix rot = MatrixRotateXYZ({0.4f, -0.7f, 1.1f});
@@ -116,7 +114,7 @@ TEST_CASE("computeInertiaBox: recovers rotated box principal inertia tensor") {
     // reconstructs the original rotated inertia tensor I' = R_box * I_local * R_box^T.
     CHECK(MatrixDeterminant(box.rotation) == doctest::Approx(1.0f).epsilon(1e-4));
     const urdf::Inertia local_box =
-        urdf::computeInertia(mass, std::make_shared<urdf::Box>(box.dimensions));
+        urdf::computeInertia(mass, urdf::Geometry(urdf::Box(box.dimensions)));
     const float db[3] = {local_box.ixx, local_box.iyy, local_box.izz};
     float recon[3][3] = {};
     rotateDiagonal(box.rotation, db, recon);
@@ -135,7 +133,7 @@ TEST_CASE("computeInertiaBox: scale-relative Jacobi handles small tensors accura
     // Valid tiny rotated box (e.g. micro-sensor / gripper tip).
     const float mass = 1e-5f;
     const Vector3 dims{0.002f, 0.005f, 0.01f};
-    const urdf::Inertia diag = urdf::computeInertia(mass, std::make_shared<urdf::Box>(dims));
+    const urdf::Inertia diag = urdf::computeInertia(mass, urdf::Geometry(urdf::Box(dims)));
     const Matrix rot = MatrixRotateXYZ({0.5f, 0.3f, -0.8f});
     const float r[3][3] = {
         {rot.m0, rot.m4, rot.m8},
@@ -320,7 +318,7 @@ TEST_CASE("computeMeshInertia: exact volume, CoM, and inertia for offset/scaled/
     CHECK(res.center_of_mass.z == doctest::Approx(0.0F));
 
     const urdf::Inertia expected =
-        urdf::computeInertia(mass, std::make_shared<urdf::Box>(Vector3{2.0F, 1.0F, 4.0F}));
+        urdf::computeInertia(mass, urdf::Geometry(urdf::Box(Vector3{2.0F, 1.0F, 4.0F})));
     CHECK(res.inertia.ixx == doctest::Approx(expected.ixx));
     CHECK(res.inertia.iyy == doctest::Approx(expected.iyy));
     CHECK(res.inertia.izz == doctest::Approx(expected.izz));
@@ -338,7 +336,7 @@ TEST_CASE("computeMeshInertia: exact volume, CoM, and inertia for offset/scaled/
     CHECK(res_mirrored.center_of_mass.y == doctest::Approx(-1.5F));
     CHECK(res_mirrored.center_of_mass.z == doctest::Approx(0.5F));
     const urdf::Inertia exp_m =
-        urdf::computeInertia(6.0F, std::make_shared<urdf::Box>(Vector3{2.0F, 3.0F, 1.0F}));
+        urdf::computeInertia(6.0F, urdf::Geometry(urdf::Box(Vector3{2.0F, 3.0F, 1.0F})));
     CHECK(res_mirrored.inertia.ixx == doctest::Approx(exp_m.ixx));
     CHECK(res_mirrored.inertia.iyy == doctest::Approx(exp_m.iyy));
     CHECK(res_mirrored.inertia.izz == doctest::Approx(exp_m.izz));
@@ -346,7 +344,7 @@ TEST_CASE("computeMeshInertia: exact volume, CoM, and inertia for offset/scaled/
 
 TEST_CASE("computeGeometryInertial: transforms rotated primitive and loads bundled DAE mesh") {
     // Box (2, 1, 1) rotated 90 deg around Z -> long axis lies along Y.
-    auto box = std::make_shared<urdf::Box>(Vector3{2.0F, 1.0F, 1.0F});
+    const urdf::Geometry box(urdf::Box(Vector3{2.0F, 1.0F, 1.0F}));
     const urdf::Origin ori({1.0F, 2.0F, 3.0F}, {0.0F, 0.0F, PI * 0.5F});
     const auto res = urdf::computeGeometryInertial(12.0F, box, ori);
     REQUIRE(res.valid);
@@ -362,7 +360,7 @@ TEST_CASE("computeGeometryInertial: transforms rotated primitive and loads bundl
     const std::string dae_path =
         (std::filesystem::path(URDF_EDITOR_SOURCE_DIR) / "resources" / "meshes" / "l_finger.dae")
             .string();
-    auto mesh = std::make_shared<urdf::Mesh>("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F});
+    const urdf::Geometry mesh(urdf::Mesh("l_finger.dae", dae_path, Vector3{1.0F, 1.0F, 1.0F}));
     const auto mesh_res = urdf::computeGeometryInertial(1.0F, mesh);
     REQUIRE(mesh_res.valid);
     CHECK(mesh_res.volume > 0.0F);
@@ -379,18 +377,18 @@ TEST_CASE("fitCollisionFromVisual: copies and fits Box/Cylinder/Sphere around vi
 
     urdf::Visual vis;
     vis.origin = urdf::Origin({0.5F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
-    vis.geometry.type = std::make_shared<urdf::Mesh>("part.stl", "", Vector3{1.0F, 1.0F, 1.0F});
+    vis.geometry = urdf::Geometry(urdf::Mesh("part.stl", "", Vector3{1.0F, 1.0F, 1.0F}));
 
     const auto copied =
         urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kCopyVisual, &fake_model);
     REQUIRE(copied.has_value());
-    REQUIRE(std::dynamic_pointer_cast<urdf::Mesh>(copied->geometry.type) != nullptr);
-    CHECK(copied->geometry.type.get() != vis.geometry.type.get());
+    REQUIRE(copied->geometry.as<urdf::Mesh>() != nullptr);
+    CHECK(copied->geometry.as<urdf::Mesh>()->filename == "part.stl");
 
     const auto box_col =
         urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingBox, &fake_model);
     REQUIRE(box_col.has_value());
-    auto box = std::dynamic_pointer_cast<urdf::Box>(box_col->geometry.type);
+    const auto* box = box_col->geometry.as<urdf::Box>();
     REQUIRE(box != nullptr);
     CHECK(box->size.x == doctest::Approx(2.0F));
     CHECK(box->size.y == doctest::Approx(2.0F));
@@ -403,7 +401,7 @@ TEST_CASE("fitCollisionFromVisual: copies and fits Box/Cylinder/Sphere around vi
     const auto cyl_col =
         urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingCylinder, &fake_model);
     REQUIRE(cyl_col.has_value());
-    auto cyl = std::dynamic_pointer_cast<urdf::Cylinder>(cyl_col->geometry.type);
+    const auto* cyl = cyl_col->geometry.as<urdf::Cylinder>();
     REQUIRE(cyl != nullptr);
     CHECK(cyl->radius == doctest::Approx(std::sqrt(2.0F)));
     CHECK(cyl->length == doctest::Approx(4.0F));
@@ -411,15 +409,14 @@ TEST_CASE("fitCollisionFromVisual: copies and fits Box/Cylinder/Sphere around vi
     const auto sph_col =
         urdf::fitCollisionFromVisual(vis, urdf::FitCollisionShape::kBoundingSphere, &fake_model);
     REQUIRE(sph_col.has_value());
-    auto sph = std::dynamic_pointer_cast<urdf::Sphere>(sph_col->geometry.type);
+    const auto* sph = sph_col->geometry.as<urdf::Sphere>();
     REQUIRE(sph != nullptr);
     CHECK(sph->radius == doctest::Approx(std::sqrt(6.0F)));
 
     // Rotated visual origin + negative mesh scale transforms fitted center accurately.
     urdf::Visual rot_vis;
     rot_vis.origin = urdf::Origin({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, PI * 0.5F});
-    rot_vis.geometry.type =
-        std::make_shared<urdf::Mesh>("part.stl", "", Vector3{-1.0F, 1.0F, 1.0F});
+    rot_vis.geometry = urdf::Geometry(urdf::Mesh("part.stl", "", Vector3{-1.0F, 1.0F, 1.0F}));
     const auto rot_box =
         urdf::fitCollisionFromVisual(rot_vis, urdf::FitCollisionShape::kBoundingBox, &fake_model);
     REQUIRE(rot_box.has_value());

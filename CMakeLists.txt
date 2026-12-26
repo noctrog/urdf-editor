@@ -152,7 +152,10 @@ target_include_directories(urdf_core
 target_include_directories(urdf_core SYSTEM PRIVATE
     ${raylib_SOURCE_DIR}/src/external
 )
-target_link_libraries(urdf_core PUBLIC raylib raygizmo pugixml_headers loguru fmt assimp)
+target_link_libraries(urdf_core
+    PUBLIC raylib raygizmo loguru fmt
+    PRIVATE pugixml_headers assimp
+)
 target_compile_options(urdf_core PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
 if(MSVC)
     target_compile_definitions(urdf_core PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -226,7 +229,7 @@ if(BUILD_TESTING)
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    target_link_libraries(unit_tests PRIVATE urdf_core doctest::doctest)
+    target_link_libraries(unit_tests PRIVATE urdf_core pugixml_headers assimp doctest::doctest)
     target_compile_options(unit_tests PRIVATE ${FIRST_PARTY_WARNING_FLAGS})
     if(URDF_EDITOR_COVERAGE AND NOT MSVC)
         target_compile_options(urdf_core PRIVATE --coverage -O0)

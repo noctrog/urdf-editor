@@ -10,10 +10,10 @@
 #include <memory>
 #include <optional>
 #include <ostream>
-#include <pugixml.hpp>
 #include <set>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace urdf {
@@ -65,95 +65,87 @@ struct Origin {
     Vector3 rpy;
 };
 
-// Defines the common interface for renderable URDF geometry primitives.
-struct GeometryType {
-    virtual ~GeometryType() = default;
-    // Generates the GPU-backed raylib render model for this geometry.
-    virtual OwnedModel generateGeometry() = 0;
-    // Generates geometry suitable for collision wireframes (skips embedded visual materials).
-    virtual OwnedModel generateCollisionGeometry() { return generateGeometry(); }
-    // Returns a deep copy of this geometry, or nullptr when cloning is delegated to
-    // cloneGeometry().
-    virtual std::shared_ptr<GeometryType> clone() const { return nullptr; }
-};
-
 // Represents a URDF box with dimensions along the local X, Y, and Z axes.
-struct Box : public GeometryType {
+struct Box {
     // Creates a unit cube (1 x 1 x 1 m).
     Box();
     // Parses space-separated "x y z" box dimensions in meters.
-    Box(const char* size);
+    explicit Box(const char* size);
     // Creates a box with the given X, Y, and Z dimensions in meters.
-    Box(const Vector3& size);
-    virtual ~Box() = default;
+    explicit Box(const Vector3& size);
 
     Vector3 size;
-
-    // Generates a raylib cube model with this box's dimensions.
-    OwnedModel generateGeometry() override;
-    // Returns a deep copy of this box.
-    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents a URDF cylinder aligned with its local Z axis.
-struct Cylinder : public GeometryType {
-    // Creates a default cylinder (radius 0.5 m, length 1.0 m).
+struct Cylinder {
+    // Creates a default cylinder (radius 1.0 m, length 1.0 m).
     Cylinder();
     // Parses string radius and length attributes in meters.
     Cylinder(const char* radius, const char* length);
-    virtual ~Cylinder() = default;
+    // Creates a cylinder with the given radius and length in meters.
+    Cylinder(float radius, float length);
 
     float radius;
     float length;
-
-    // Generates a centered Z-aligned raylib cylinder model.
-    OwnedModel generateGeometry() override;
-    // Returns a deep copy of this cylinder.
-    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents a URDF sphere centered at its local origin.
-struct Sphere : public GeometryType {
-    // Creates a default sphere (radius 0.5 m).
+struct Sphere {
+    // Creates a default sphere (radius 1.0 m).
     Sphere();
     // Parses a string radius attribute in meters.
-    Sphere(const char* radius);
+    explicit Sphere(const char* radius);
     // Creates a sphere with the given radius in meters.
-    Sphere(float radius);
-    virtual ~Sphere() = default;
+    explicit Sphere(float radius);
 
     float radius;
-
-    // Generates a raylib sphere model with this sphere's radius.
-    OwnedModel generateGeometry() override;
-    // Returns a deep copy of this sphere.
-    std::shared_ptr<GeometryType> clone() const override;
 };
 
 // Represents externally stored mesh geometry and its URDF scale.
-struct Mesh : public GeometryType {
+struct Mesh {
+    Mesh() = default;
     // Creates a mesh reference with its URDF filename, resolved filesystem path, and scale.
-    Mesh(const char* filename, const std::string& resolved_path = "",
-         const Vector3& scale = {1.0f, 1.0f, 1.0f});
-    virtual ~Mesh() = default;
+    explicit Mesh(const char* filename, const std::string& resolved_path = "",
+                  const Vector3& scale = {1.0f, 1.0f, 1.0f});
 
     std::string filename;
     std::string resolved_path;
     Vector3 scale{1.0f, 1.0f, 1.0f};
-
-    // Loads the mesh with embedded materials/textures for visual rendering.
-    OwnedModel generateGeometry() override;
-    // Loads mesh geometry only (skipping embedded materials/textures) for collision wireframes.
-    OwnedModel generateCollisionGeometry() override;
-    // Returns a deep copy of this mesh reference and scale.
-    std::shared_ptr<GeometryType> clone() const override;
 };
 
-using GeometryTypePtr = std::shared_ptr<GeometryType>;
+// Value-type sum of all supported URDF geometry shapes (std::monostate when unset).
+using GeometryShape = std::variant<std::monostate, Box, Cylinder, Sphere, Mesh>;
 
-// Wraps one concrete URDF geometry type.
+// Wraps one concrete URDF geometry shape with automatic value-semantics deep copying.
 struct Geometry {
-    GeometryTypePtr type;
+    GeometryShape shape;
+
+    Geometry() = default;
+    explicit Geometry(Box value) : shape(value) {}
+    explicit Geometry(Cylinder value) : shape(value) {}
+    explicit Geometry(Sphere value) : shape(value) {}
+    explicit Geometry(Mesh value) : shape(std::move(value)) {}
+
+    // Returns true if this geometry holds a concrete shape (not std::monostate).
+    bool hasShape() const { return !std::holds_alternative<std::monostate>(shape); }
+    explicit operator bool() const { return hasShape(); }
+
+    // Returns true if this geometry currently holds shape type T.
+    template <typename T>
+    bool is() const {
+        return std::holds_alternative<T>(shape);
+    }
+
+    // Returns a pointer to the stored T if active, otherwise nullptr.
+    template <typename T>
+    T* as() {
+        return std::get_if<T>(&shape);
+    }
+    template <typename T>
+    const T* as() const {
+        return std::get_if<T>(&shape);
+    }
 };
 
 // Describes a globally named URDF material and its optional appearance data.
@@ -343,10 +335,23 @@ struct LinkNode : TreeNode {
     LinkNode();
     LinkNode(Link link, const JointNodePtr& parent_joint);
 
+    // Appends a visual and its matching render model in lockstep.
+    void appendVisual(Visual visual, OwnedModel model = {});
+    // Inserts a visual and its matching render model at index i (bounds-checked) in lockstep.
+    void insertVisual(size_t i, Visual visual, OwnedModel model = {});
     // Removes a visual and its matching render model (bounds-checked for headless links).
     void deleteVisual(int i);
+
+    // Appends a collision and its matching render model in lockstep.
+    void appendCollision(Collision collision, OwnedModel model = {});
+    // Inserts a collision and its matching render model at index i (bounds-checked) in lockstep.
+    void insertCollision(size_t i, Collision collision, OwnedModel model = {});
     // Removes a collision and its matching render model (bounds-checked for headless links).
     void deleteCollision(int i);
+
+    // Returns a pointer to the i-th visual/collision raw raylib Model when present, else nullptr.
+    const Model* visualModel(size_t i) const;
+    const Model* collisionModel(size_t i) const;
 
     Link link;
     JointNodeWeakPtr parent;
@@ -395,8 +400,6 @@ class Robot {
 
     // Recomputes world transforms for every link, visual, and collision model.
     void forwardKinematics();
-    // Recomputes transforms for link and all of its descendants.
-    static void forwardKinematics(LinkNodePtr& link);
     // Returns a monotonic revision incremented on every forwardKinematics() call.
     uint64_t poseRevision() const;
 
@@ -516,9 +519,8 @@ void drawModelWithCull(const Model& model, Color tint, bool wires = false);
 //   mass: Total mass of the primitive.
 //   geometry: Box, cylinder, or sphere geometry to evaluate.
 //
-// Returns:
-//   The primitive's inertia tensor, or zeros for unsupported geometry.
-Inertia computeInertia(float mass, const GeometryTypePtr& geometry);
+// Returns the primitive's inertia tensor, or zeros for unsupported/empty geometry.
+Inertia computeInertia(float mass, const Geometry& geometry);
 
 // Mass properties computed from a primitive or closed triangle mesh.
 struct ComputedInertial {
@@ -538,7 +540,7 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
 // the resulting center of mass and inertia tensor into the owning link frame via geom_origin.
 // When loaded_model is non-null and has meshes, its CPU vertex buffers are used directly;
 // otherwise Mesh geometry falls back to LoadMeshesFromFile(mesh->resolved_path).
-ComputedInertial computeGeometryInertial(float mass, const GeometryTypePtr& geometry,
+ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
                                          const std::optional<Origin>& geom_origin = std::nullopt,
                                          const Model* loaded_model = nullptr);
 
@@ -593,12 +595,30 @@ struct PrincipalInertiaBox {
 // Decomposes an inertia tensor into its equivalent uniform-density box and principal axes.
 PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia);
 
-// Returns true if geom can be instantiated into a render model (verifying mesh files exist without
-// throwing on filesystem errors).
-bool canGenerateGeometry(const GeometryType* geom);
+// Returns true if geom holds a shape that can be instantiated into a render model (verifying mesh
+// files exist without throwing on filesystem errors).
+bool canGenerateGeometry(const Geometry& geom);
 
-// Returns an independent copy of a concrete geometry object.
-GeometryTypePtr cloneGeometry(const GeometryTypePtr& src);
+// Factory signature for generating an OwnedModel from a URDF Geometry value.
+using GeometryModelFactory = std::function<OwnedModel(const Geometry&, bool is_visual)>;
+
+// Generates a GPU-backed OwnedModel for geom using the active model factory (or default raylib
+// primitive/Assimp builders). Returns an empty OwnedModel when geom cannot be generated.
+OwnedModel generateGeometryModel(const Geometry& geom, bool is_visual = true);
+
+// Overrides the model generator for the current scope (used by headless unit tests without GL)
+// and restores the previous factory on destruction.
+class ScopedGeometryModelFactory {
+   public:
+    explicit ScopedGeometryModelFactory(GeometryModelFactory factory);
+    ~ScopedGeometryModelFactory();
+    ScopedGeometryModelFactory(const ScopedGeometryModelFactory&) = delete;
+    ScopedGeometryModelFactory& operator=(const ScopedGeometryModelFactory&) = delete;
+
+   private:
+    GeometryModelFactory previous_;
+};
+
 // Clones source and every descendant, attaching the clone below attach_parent.
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
                           const RobotPtr& robot);
@@ -666,50 +686,5 @@ std::string exportRobotToString(const Robot& robot, const std::string& target_di
 
 // Serializes a robot to a URDF file. Returns true if the file was written successfully.
 bool exportRobot(const Robot& robot, const std::string& out_filename);
-
-// Returns the document's <robot> root node, including namespace-tolerant matches.
-pugi::xml_node findRoot(const pugi::xml_document& doc);
-
-// Parses a <link> XML element into a Link, resolving relative geometry paths against urdf_dir.
-ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
-// Parses a <joint> XML element into a Joint, validating required attributes and joint type.
-ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node);
-// Parses an optional <inertial> XML element into an Inertial value.
-ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_node);
-// Parses an optional <origin> XML element into an Origin value.
-ParseResult<std::optional<Origin>> parseOrigin(const pugi::xml_node& xml_node);
-// Parses a <geometry> XML element, resolving relative mesh paths against urdf_dir.
-ParseResult<Geometry> parseGeometry(const pugi::xml_node& xml_node,
-                                    const std::string& urdf_dir = "");
-// Parses an optional <material> XML element into a Material value.
-ParseResult<std::optional<Material>> parseMaterial(const pugi::xml_node& xml_node);
-
-// Converts a <link> XML node into a Link (best-effort wrapper around parseLink()).
-Link xmlNodeToLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
-// Converts a <joint> XML node into a Joint (best-effort wrapper around parseJoint()).
-Joint xmlNodeToJoint(const pugi::xml_node& xml_node);
-
-// Converts an <inertial> XML node into an optional Inertial.
-std::optional<Inertial> xmlNodeToInertial(const pugi::xml_node& xml_node);
-// Converts an <origin> XML node into an optional Origin.
-std::optional<Origin> xmlNodeToOrigin(const pugi::xml_node& xml_node);
-// Converts a <geometry> XML node into a Geometry, resolving relative mesh paths against urdf_dir.
-Geometry xmlNodeToGeometry(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
-// Converts a <material> XML node into an optional Material.
-std::optional<Material> xmlNodeToMaterial(const pugi::xml_node& xml_node);
-
-// Serializes a Link into an existing <link> XML node.
-void linkToXmlNode(pugi::xml_node& xml_node, const Link& link);
-// Serializes a Joint into an existing <joint> XML node.
-void jointToXmlNode(pugi::xml_node& xml_node, const Joint& joint);
-
-// Serializes an Inertial into an existing <inertial> XML node.
-void inertialToXmlNode(pugi::xml_node& xml_node, const Inertial& inertial);
-// Serializes an Origin into an existing <origin> XML node.
-void originToXmlNode(pugi::xml_node& xml_node, const Origin& origin);
-// Serializes a Geometry into an existing <geometry> XML node.
-void geometryToXmlNode(pugi::xml_node& xml_node, const Geometry& geometry);
-// Serializes a Material into an existing <material> XML node.
-void materialToXmlNode(pugi::xml_node& xml_node, const Material& material);
 
 }  // namespace urdf

@@ -12,31 +12,36 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 namespace urdf {
 
-Inertia computeInertia(float mass, const GeometryTypePtr& geometry) {
-    if (auto box = std::dynamic_pointer_cast<Box>(geometry)) {
-        float x2 = box->size.x * box->size.x;
-        float y2 = box->size.y * box->size.y;
-        float z2 = box->size.z * box->size.z;
-        float k = mass / 12.0f;
-        return Inertia(k * (y2 + z2), k * (x2 + z2), k * (x2 + y2), 0, 0, 0);
-    }
-    if (auto cyl = std::dynamic_pointer_cast<Cylinder>(geometry)) {
-        float r2 = cyl->radius * cyl->radius;
-        float h2 = cyl->length * cyl->length;
-        float ixx = mass / 12.0f * (3.0f * r2 + h2);
-        float izz = mass * r2 / 2.0f;
-        return Inertia(ixx, ixx, izz, 0, 0, 0);
-    }
-    if (auto sph = std::dynamic_pointer_cast<Sphere>(geometry)) {
-        float r2 = sph->radius * sph->radius;
-        float val = 2.0f / 5.0f * mass * r2;
-        return Inertia(val, val, val, 0, 0, 0);
-    }
-    return Inertia(0, 0, 0, 0, 0, 0);
+Inertia computeInertia(float mass, const Geometry& geometry) {
+    return std::visit(
+        [mass]([[maybe_unused]] const auto& shape) -> Inertia {
+            using T = std::decay_t<decltype(shape)>;
+            if constexpr (std::is_same_v<T, Box>) {
+                float x2 = shape.size.x * shape.size.x;
+                float y2 = shape.size.y * shape.size.y;
+                float z2 = shape.size.z * shape.size.z;
+                float k = mass / 12.0f;
+                return Inertia(k * (y2 + z2), k * (x2 + z2), k * (x2 + y2), 0, 0, 0);
+            } else if constexpr (std::is_same_v<T, Cylinder>) {
+                float r2 = shape.radius * shape.radius;
+                float h2 = shape.length * shape.length;
+                float ixx = mass / 12.0f * (3.0f * r2 + h2);
+                float izz = mass * r2 / 2.0f;
+                return Inertia(ixx, ixx, izz, 0, 0, 0);
+            } else if constexpr (std::is_same_v<T, Sphere>) {
+                float r2 = shape.radius * shape.radius;
+                float val = 2.0f / 5.0f * mass * r2;
+                return Inertia(val, val, val, 0, 0, 0);
+            } else {
+                return Inertia(0, 0, 0, 0, 0, 0);
+            }
+        },
+        geometry.shape);
 }
 
 namespace {
@@ -187,40 +192,38 @@ LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 
 }
 
 // Computes the local axis-aligned bounding box for any URDF primitive or mesh geometry.
-LocalBounds computeGeometryLocalBounds(const GeometryTypePtr& geometry, const Model* loaded_model) {
-    LocalBounds out;
-    if (!geometry) return out;
-    if (auto box = std::dynamic_pointer_cast<Box>(geometry)) {
-        if (!isPositiveFinite(box->size.x) || !isPositiveFinite(box->size.y) ||
-            !isPositiveFinite(box->size.z)) {
+LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* loaded_model) {
+    return std::visit(
+        [loaded_model]([[maybe_unused]] const auto& shape) -> LocalBounds {
+            using T = std::decay_t<decltype(shape)>;
+            LocalBounds out;
+            if constexpr (std::is_same_v<T, Box>) {
+                if (!isPositiveFinite(shape.size.x) || !isPositiveFinite(shape.size.y) ||
+                    !isPositiveFinite(shape.size.z)) {
+                    return out;
+                }
+                const Vector3 half = Vector3Scale(shape.size, 0.5F);
+                out.min_pt = Vector3Negate(half);
+                out.max_pt = half;
+                out.valid = true;
+            } else if constexpr (std::is_same_v<T, Cylinder>) {
+                if (!isPositiveFinite(shape.radius) || !isPositiveFinite(shape.length)) return out;
+                out.min_pt = {-shape.radius, -shape.radius, -shape.length * 0.5F};
+                out.max_pt = {shape.radius, shape.radius, shape.length * 0.5F};
+                out.valid = true;
+            } else if constexpr (std::is_same_v<T, Sphere>) {
+                if (!isPositiveFinite(shape.radius)) return out;
+                out.min_pt = {-shape.radius, -shape.radius, -shape.radius};
+                out.max_pt = {shape.radius, shape.radius, shape.radius};
+                out.valid = true;
+            } else if constexpr (std::is_same_v<T, Mesh>) {
+                if (!isFiniteVec3(shape.scale)) return out;
+                ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
+                return computeMeshesLocalBounds(mesh_list.meshes, shape.scale);
+            }
             return out;
-        }
-        const Vector3 half = Vector3Scale(box->size, 0.5F);
-        out.min_pt = Vector3Negate(half);
-        out.max_pt = half;
-        out.valid = true;
-        return out;
-    }
-    if (auto cyl = std::dynamic_pointer_cast<Cylinder>(geometry)) {
-        if (!isPositiveFinite(cyl->radius) || !isPositiveFinite(cyl->length)) return out;
-        out.min_pt = {-cyl->radius, -cyl->radius, -cyl->length * 0.5F};
-        out.max_pt = {cyl->radius, cyl->radius, cyl->length * 0.5F};
-        out.valid = true;
-        return out;
-    }
-    if (auto sph = std::dynamic_pointer_cast<Sphere>(geometry)) {
-        if (!isPositiveFinite(sph->radius)) return out;
-        out.min_pt = {-sph->radius, -sph->radius, -sph->radius};
-        out.max_pt = {sph->radius, sph->radius, sph->radius};
-        out.valid = true;
-        return out;
-    }
-    if (auto mesh = std::dynamic_pointer_cast<Mesh>(geometry)) {
-        if (!isFiniteVec3(mesh->scale)) return out;
-        ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(*mesh, loaded_model);
-        return computeMeshesLocalBounds(mesh_list.meshes, mesh->scale);
-    }
-    return out;
+        },
+        geometry.shape);
 }
 
 }  // namespace
@@ -362,34 +365,39 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
     return result;
 }
 
-ComputedInertial computeGeometryInertial(float mass, const GeometryTypePtr& geometry,
+ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
                                          const std::optional<Origin>& geom_origin,
                                          const Model* loaded_model) {
     ComputedInertial result;
-    if (!isPositiveFinite(mass) || !geometry) return result;
+    if (!isPositiveFinite(mass) || !geometry.hasShape()) return result;
 
-    if (auto box = std::dynamic_pointer_cast<Box>(geometry)) {
-        if (!isPositiveFinite(box->size.x) || !isPositiveFinite(box->size.y) ||
-            !isPositiveFinite(box->size.z)) {
-            return result;
-        }
-        result.valid = true;
-        result.volume = box->size.x * box->size.y * box->size.z;
-        result.inertia = computeInertia(mass, geometry);
-    } else if (auto cyl = std::dynamic_pointer_cast<Cylinder>(geometry)) {
-        if (!isPositiveFinite(cyl->radius) || !isPositiveFinite(cyl->length)) return result;
-        result.valid = true;
-        result.volume = PI * cyl->radius * cyl->radius * cyl->length;
-        result.inertia = computeInertia(mass, geometry);
-    } else if (auto sph = std::dynamic_pointer_cast<Sphere>(geometry)) {
-        if (!isPositiveFinite(sph->radius)) return result;
-        result.valid = true;
-        result.volume = (4.0F / 3.0F) * PI * sph->radius * sph->radius * sph->radius;
-        result.inertia = computeInertia(mass, geometry);
-    } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geometry)) {
-        ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(*mesh, loaded_model);
-        result = computeMeshInertia(mass, mesh_list.meshes, mesh->scale);
-    }
+    std::visit(
+        [&]([[maybe_unused]] const auto& shape) {
+            using T = std::decay_t<decltype(shape)>;
+            if constexpr (std::is_same_v<T, Box>) {
+                if (!isPositiveFinite(shape.size.x) || !isPositiveFinite(shape.size.y) ||
+                    !isPositiveFinite(shape.size.z)) {
+                    return;
+                }
+                result.valid = true;
+                result.volume = shape.size.x * shape.size.y * shape.size.z;
+                result.inertia = computeInertia(mass, geometry);
+            } else if constexpr (std::is_same_v<T, Cylinder>) {
+                if (!isPositiveFinite(shape.radius) || !isPositiveFinite(shape.length)) return;
+                result.valid = true;
+                result.volume = PI * shape.radius * shape.radius * shape.length;
+                result.inertia = computeInertia(mass, geometry);
+            } else if constexpr (std::is_same_v<T, Sphere>) {
+                if (!isPositiveFinite(shape.radius)) return;
+                result.valid = true;
+                result.volume = (4.0F / 3.0F) * PI * shape.radius * shape.radius * shape.radius;
+                result.inertia = computeInertia(mass, geometry);
+            } else if constexpr (std::is_same_v<T, Mesh>) {
+                ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
+                result = computeMeshInertia(mass, mesh_list.meshes, shape.scale);
+            }
+        },
+        geometry.shape);
 
     if (result.valid && geom_origin) {
         const Matrix rot = MatrixRotateZYX(geom_origin->rpy);
@@ -401,12 +409,12 @@ ComputedInertial computeGeometryInertial(float mass, const GeometryTypePtr& geom
 
 std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisionShape shape,
                                                 const Model* visual_model) {
-    if (!visual.geometry.type) return std::nullopt;
+    if (!visual.geometry.hasShape()) return std::nullopt;
 
     Collision col;
     if (shape == FitCollisionShape::kCopyVisual) {
         col.origin = visual.origin;
-        col.geometry.type = cloneGeometry(visual.geometry.type);
+        col.geometry = visual.geometry;
         return col;
     }
 
@@ -414,7 +422,7 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
     const Origin vis_origin = visual.origin.value_or(Origin{});
     const Matrix vis_mat = vis_origin.toMatrix();
 
-    if (auto mesh = std::dynamic_pointer_cast<Mesh>(visual.geometry.type)) {
+    if (const auto* mesh = visual.geometry.as<Mesh>()) {
         ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(*mesh, visual_model);
         const LocalBounds bounds = computeMeshesLocalBounds(mesh_list.meshes, mesh->scale);
         if (!bounds.valid) return std::nullopt;
@@ -433,7 +441,7 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
         }
 
         if (shape == FitCollisionShape::kBoundingBox) {
-            col.geometry.type = std::make_shared<Box>(size);
+            col.geometry = Geometry(Box(size));
             return col;
         }
         if (shape == FitCollisionShape::kBoundingCylinder) {
@@ -443,10 +451,8 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
                 const float dy = p.y - center.y;
                 max_r2 = std::max(max_r2, dx * dx + dy * dy);
             });
-            auto cyl = std::make_shared<Cylinder>();
-            cyl->radius = std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F);
-            cyl->length = size.z;
-            col.geometry.type = cyl;
+            col.geometry =
+                Geometry(Cylinder(std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F), size.z));
             return col;
         }
         if (shape == FitCollisionShape::kBoundingSphere) {
@@ -457,15 +463,14 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
                 const float dz = p.z - center.z;
                 max_r2 = std::max(max_r2, dx * dx + dy * dy + dz * dz);
             });
-            col.geometry.type =
-                std::make_shared<Sphere>(std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F));
+            col.geometry = Geometry(Sphere(std::max(std::sqrt(max_r2), kMinFittedDim * 0.5F)));
             return col;
         }
         return std::nullopt;
     }
 
     // Primitive visual -> fitted primitive collision.
-    const LocalBounds bounds = computeGeometryLocalBounds(visual.geometry.type, visual_model);
+    const LocalBounds bounds = computeGeometryLocalBounds(visual.geometry, visual_model);
     if (!bounds.valid) return std::nullopt;
     col.origin = visual.origin;
     const Vector3 size = {
@@ -474,30 +479,25 @@ std::optional<Collision> fitCollisionFromVisual(const Visual& visual, FitCollisi
         std::max(bounds.max_pt.z - bounds.min_pt.z, kMinFittedDim),
     };
     if (shape == FitCollisionShape::kBoundingBox) {
-        col.geometry.type = std::make_shared<Box>(size);
+        col.geometry = Geometry(Box(size));
     } else if (shape == FitCollisionShape::kBoundingCylinder) {
-        auto cyl = std::make_shared<Cylinder>();
-        if (auto src_cyl = std::dynamic_pointer_cast<Cylinder>(visual.geometry.type)) {
-            cyl->radius = src_cyl->radius;
-            cyl->length = src_cyl->length;
-        } else if (auto src_sph = std::dynamic_pointer_cast<Sphere>(visual.geometry.type)) {
-            cyl->radius = src_sph->radius;
-            cyl->length = src_sph->radius * 2.0F;
+        if (const auto* src_cyl = visual.geometry.as<Cylinder>()) {
+            col.geometry = Geometry(Cylinder(src_cyl->radius, src_cyl->length));
+        } else if (const auto* src_sph = visual.geometry.as<Sphere>()) {
+            col.geometry = Geometry(Cylinder(src_sph->radius, src_sph->radius * 2.0F));
         } else {
-            cyl->radius = std::hypot(size.x * 0.5F, size.y * 0.5F);
-            cyl->length = size.z;
+            col.geometry = Geometry(Cylinder(std::hypot(size.x * 0.5F, size.y * 0.5F), size.z));
         }
-        col.geometry.type = cyl;
     } else if (shape == FitCollisionShape::kBoundingSphere) {
         float r = 0.0F;
-        if (auto src_sph = std::dynamic_pointer_cast<Sphere>(visual.geometry.type)) {
+        if (const auto* src_sph = visual.geometry.as<Sphere>()) {
             r = src_sph->radius;
-        } else if (auto src_cyl = std::dynamic_pointer_cast<Cylinder>(visual.geometry.type)) {
+        } else if (const auto* src_cyl = visual.geometry.as<Cylinder>()) {
             r = std::hypot(src_cyl->radius, src_cyl->length * 0.5F);
         } else {
             r = 0.5F * std::sqrt(size.x * size.x + size.y * size.y + size.z * size.z);
         }
-        col.geometry.type = std::make_shared<Sphere>(std::max(r, kMinFittedDim * 0.5F));
+        col.geometry = Geometry(Sphere(std::max(r, kMinFittedDim * 0.5F)));
     }
     return col;
 }
@@ -630,7 +630,7 @@ RobotStats computeRobotStats(const Robot& robot) {
             std::isfinite(link->link.inertial->mass)) {
             stats.total_mass += link->link.inertial->mass;
         }
-        auto accumulate = [&](const GeometryTypePtr& geom, const std::optional<Origin>& origin,
+        auto accumulate = [&](const Geometry& geom, const std::optional<Origin>& origin,
                               const Model* loaded) {
             const LocalBounds local = computeGeometryLocalBounds(geom, loaded);
             if (!local.valid) return;
@@ -639,14 +639,12 @@ RobotStats computeRobotStats(const Robot& robot) {
             expandWorldBounds(local, world_mat, stats);
         };
         for (size_t i = 0; i < link->link.visual.size(); ++i) {
-            const Model* mod =
-                i < link->visual_models.size() ? &link->visual_models[i].raw() : nullptr;
-            accumulate(link->link.visual[i].geometry.type, link->link.visual[i].origin, mod);
+            accumulate(link->link.visual[i].geometry, link->link.visual[i].origin,
+                       link->visualModel(i));
         }
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
-            const Model* mod =
-                i < link->collision_models.size() ? &link->collision_models[i].raw() : nullptr;
-            accumulate(link->link.collision[i].geometry.type, link->link.collision[i].origin, mod);
+            accumulate(link->link.collision[i].geometry, link->link.collision[i].origin,
+                       link->collisionModel(i));
         }
     });
 
@@ -688,9 +686,8 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
         entry.link = link;
         for (size_t i = 0; i < link->link.collision.size(); ++i) {
             const Collision& col = link->link.collision[i];
-            const Model* mod =
-                i < link->collision_models.size() ? &link->collision_models[i].raw() : nullptr;
-            const LocalBounds local = computeGeometryLocalBounds(col.geometry.type, mod);
+            const LocalBounds local =
+                computeGeometryLocalBounds(col.geometry, link->collisionModel(i));
             if (!local.valid) {
                 report.skipped_geometries.push_back(fmt::format(
                     "Link '{}' collision {}: unreadable or invalid geometry", link->link.name, i));
@@ -722,7 +719,7 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
             shape.half[1] = half_v.y;
             shape.half[2] = half_v.z;
 
-            if (auto sph = std::dynamic_pointer_cast<Sphere>(col.geometry.type)) {
+            if (const auto* sph = col.geometry.as<Sphere>()) {
                 shape.is_sphere = true;
                 shape.bound_radius = sph->radius;
             } else {

@@ -159,7 +159,7 @@ void App::update() {
     }
     updateJointSweep();
     updateWindowTitle();
-    refreshAnalysisCaches();
+    analysis_.refresh(robot_, command_buffer_.revision(), bCheckSelfCollisions_);
 
     // Always drain platform gestures each frame so gestures over the sidebar/modals don't queue.
     const PlatformGestureDelta gestures = consumePlatformGestures();
@@ -240,9 +240,13 @@ void App::drawMenu() {
     pollAutoReload();
     handleShortcuts();
     drawToolbar();
+    pending_rename_.seen_this_frame = false;
     drawSideMenu();
+    if (pending_rename_.active() && !pending_rename_.seen_this_frame) {
+        flushPendingRename();
+    }
     drawViewport();
-    refreshAnalysisCaches();
+    analysis_.refresh(robot_, command_buffer_.revision(), bCheckSelfCollisions_);
     drawValidationPanel();
     drawJointStatesPanel();
     drawXmlPreviewPanel();
@@ -270,14 +274,14 @@ void App::draw() {
     int tex_h = vp_h * scale;
 
     // Recreate FBO if viewport size changed
-    if (tex_w != scene_texture_.texture.width || tex_h != scene_texture_.texture.height) {
-        recreateSceneTexture(tex_w, tex_h);
-    }
+    scene_fb_.ensureSize(tex_w, tex_h);
 
     // 1. Render 3D scene into texture
-    BeginTextureMode(scene_texture_);
-    drawScene(viewport);
-    EndTextureMode();
+    if (scene_fb_.valid()) {
+        BeginTextureMode(scene_fb_.target());
+        drawScene(viewport);
+        EndTextureMode();
+    }
 
     // 2. Draw ImGui overlay (includes viewport image)
     BeginDrawing();
@@ -286,7 +290,16 @@ void App::draw() {
     EndDrawing();
 }
 
+void App::flushPendingRename() {
+    if (!pending_rename_.active()) return;
+    RenameTarget target = std::move(pending_rename_.target);
+    std::string draft = std::move(pending_rename_.draft);
+    pending_rename_.clear();
+    applyRename(target, draft);
+}
+
 void App::commitActiveEdits() {
+    flushPendingRename();
     command_buffer_.execute();
     command_buffer_.breakMerge();
     reconcileSelection();
@@ -340,6 +353,7 @@ void App::selectNode(const urdf::TreeNodePtr& node) {
 }
 
 void App::clearSelection() {
+    pending_rename_.clear();
     assignSelectedNode(nullptr);
     hovered_node_.reset();
     dismissMirrorModal();
@@ -370,25 +384,27 @@ void App::reconcileSelection() {
 }
 
 void App::performUndo() {
+    pending_rename_.clear();
     command_buffer_.undo();
     reconcileSelection();
 }
 
 void App::performRedo() {
+    pending_rename_.clear();
     command_buffer_.redo();
     reconcileSelection();
 }
 
 void App::newRobot() {
     clearSelection();
-    clearAnalysisCaches();
+    analysis_.clear();
+    xml_preview_.invalidate();
     command_buffer_.reset();
     urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     robot_ = std::make_shared<urdf::Robot>(root);
     robot_->setShader(shader_);
     doc_ = {};
-    bJointSweepActive_ = false;
-    saved_poses_.clear();
+    poses_.resetForNewDocument();
 }
 
 void App::reportLoadError(std::string message, bool silent, bool missing_xacro) {
@@ -411,9 +427,10 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
 
     const std::string prev_disk_path = doc_.activeDiskPath();
     clearSelection();
-    clearAnalysisCaches();
+    analysis_.clear();
+    xml_preview_.invalidate();
     command_buffer_.reset();
-    bJointSweepActive_ = false;
+    poses_.stopSweep();
     robot_ = std::move(new_robot);
 
     DocumentState next_doc;
@@ -427,7 +444,7 @@ void App::activateLoadedRobot(urdf::RobotPtr new_robot, const std::string& file_
     doc_ = std::move(next_doc);
 
     if (doc_.activeDiskPath() != prev_disk_path) {
-        saved_poses_.clear();
+        poses_.resetForNewDocument();
     }
     if (record_recent) {
         recordRecentFile(doc_.activeDiskPath());
@@ -602,6 +619,7 @@ bool App::writeRobotToPath(const std::string& path) {
         if (!target_dir.empty()) {
             robot_->setUrdfDir(target_dir);
         }
+        xml_preview_.invalidate();
         DocumentState saved_doc;
         saved_doc.file_path = path;
         saved_doc.watched_mtime = editor::queryFileMtime(path);
@@ -659,7 +677,7 @@ void App::recordRecentFile(const std::string& path) {
 
 void App::resetAllJoints() {
     if (!robot_) return;
-    bJointSweepActive_ = false;
+    poses_.stopSweep();
     robot_->forEveryJoint([](const urdf::JointNodePtr& j) {
         if (!j->joint.isArticulated()) {
             j->q = 0.0F;
@@ -970,64 +988,64 @@ void App::drawToolbar() {
     ImGui::EndMainMenuBar();
 }
 
-void App::clearAnalysisCaches() {
-    robot_stats_ = {};
-    self_collisions_.clear();
-    skipped_collision_geometries_.clear();
-    colliding_links_.clear();
-    analysis_robot_ = nullptr;
-    analysis_cmd_rev_ = 0;
-    analysis_pose_rev_ = 0;
-    analysis_checked_collisions_ = false;
+void App::AnalysisCache::clear() {
+    stats = {};
+    self_collisions.clear();
+    skipped_collision_geometries.clear();
+    colliding_links.clear();
+    robot = nullptr;
+    cmd_rev = 0;
+    pose_rev = 0;
+    checked_collisions = false;
 }
 
-void App::refreshAnalysisCaches() {
-    if (!robot_) {
-        clearAnalysisCaches();
+void App::AnalysisCache::refresh(const urdf::RobotPtr& active_robot, uint64_t command_revision,
+                                 bool check_self_collisions) {
+    if (!active_robot) {
+        clear();
         return;
     }
-    const uint64_t cmd_rev = command_buffer_.revision();
-    const uint64_t pose_rev = robot_->poseRevision();
-    const bool robot_or_state_changed = (analysis_robot_ != robot_.get()) ||
-                                        (analysis_cmd_rev_ != cmd_rev) ||
-                                        (analysis_pose_rev_ != pose_rev);
+    const uint64_t cur_pose_rev = active_robot->poseRevision();
+    const bool robot_or_state_changed = (robot != active_robot.get()) ||
+                                        (cmd_rev != command_revision) || (pose_rev != cur_pose_rev);
     if (robot_or_state_changed) {
-        robot_stats_ = urdf::computeRobotStats(*robot_);
+        stats = urdf::computeRobotStats(*active_robot);
     }
-    if (bCheckSelfCollisions_) {
-        if (robot_or_state_changed || !analysis_checked_collisions_) {
-            auto report = urdf::detectSelfCollisionsDetailed(*robot_);
-            self_collisions_ = std::move(report.pairs);
-            skipped_collision_geometries_ = std::move(report.skipped_geometries);
-            colliding_links_.clear();
-            for (const auto& pair : self_collisions_) {
-                if (pair.link_a) colliding_links_.insert(pair.link_a.get());
-                if (pair.link_b) colliding_links_.insert(pair.link_b.get());
+    if (check_self_collisions) {
+        if (robot_or_state_changed || !checked_collisions) {
+            auto report = urdf::detectSelfCollisionsDetailed(*active_robot);
+            self_collisions = std::move(report.pairs);
+            skipped_collision_geometries = std::move(report.skipped_geometries);
+            colliding_links.clear();
+            for (const auto& pair : self_collisions) {
+                if (pair.link_a) colliding_links.insert(pair.link_a.get());
+                if (pair.link_b) colliding_links.insert(pair.link_b.get());
             }
         }
-    } else if (!self_collisions_.empty() || !skipped_collision_geometries_.empty() ||
-               !colliding_links_.empty()) {
-        self_collisions_.clear();
-        skipped_collision_geometries_.clear();
-        colliding_links_.clear();
+    } else if (!self_collisions.empty() || !skipped_collision_geometries.empty() ||
+               !colliding_links.empty()) {
+        self_collisions.clear();
+        skipped_collision_geometries.clear();
+        colliding_links.clear();
     }
-    analysis_robot_ = robot_.get();
-    analysis_cmd_rev_ = cmd_rev;
-    analysis_pose_rev_ = pose_rev;
-    analysis_checked_collisions_ = bCheckSelfCollisions_;
+    robot = active_robot.get();
+    cmd_rev = command_revision;
+    pose_rev = cur_pose_rev;
+    checked_collisions = check_self_collisions;
 }
 
 void App::cleanup() {
     // Release commands, modals, cached link handles, and robot GPU resources while the OpenGL
     // context is still alive.
     clearSelection();
-    clearAnalysisCaches();
+    analysis_.clear();
+    xml_preview_.invalidate();
     active_modal_.emplace<std::monostate>();
     modal_needs_open_ = false;
     command_buffer_.reset();
     robot_.reset();
     removePlatformGestures();
-    unloadSceneTexture();
+    scene_fb_.reset();
     UnloadShader(shader_);
     UnloadShader(outline_shader_);
     rgizmo_unload();

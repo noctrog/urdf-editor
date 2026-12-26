@@ -25,11 +25,6 @@ OwnedModel makeCpuOnlyModel() {
     return OwnedModel(model);
 }
 
-struct CpuMockGeometry : public urdf::GeometryType {
-    OwnedModel generateGeometry() override { return makeCpuOnlyModel(); }
-    urdf::GeometryTypePtr clone() const override { return std::make_shared<CpuMockGeometry>(); }
-};
-
 auto makeMultiLevelRobot() {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
 
@@ -51,14 +46,14 @@ auto makeMultiLevelRobot() {
 
 void attachMockVisualAndCollision(const urdf::LinkNodePtr& link, bool add_model) {
     urdf::Visual vis;
-    vis.geometry.type = std::make_shared<CpuMockGeometry>();
+    vis.geometry = urdf::Geometry(urdf::Box{});
     link->link.visual.push_back(vis);
     if (add_model) {
         link->visual_models.push_back(makeCpuOnlyModel());
     }
 
     urdf::Collision col;
-    col.geometry.type = std::make_shared<CpuMockGeometry>();
+    col.geometry = urdf::Geometry(urdf::Box{});
     link->link.collision.push_back(col);
     if (add_model) {
         link->collision_models.push_back(makeCpuOnlyModel());
@@ -199,7 +194,7 @@ TEST_CASE("DeleteJointCommand executed, undone, redone, and destroyed releases d
 TEST_CASE("OwnedModel RAII preserves embedded maps across URDF material override and move") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     urdf::Visual vis;
-    vis.geometry.type = std::make_shared<CpuMockGeometry>();
+    vis.geometry = urdf::Geometry(urdf::Box{});
     root->link.visual.push_back(vis);
 
     OwnedModel model = makeCpuOnlyModel();
@@ -255,6 +250,8 @@ TEST_CASE("OwnedModel RAII preserves embedded maps across URDF material override
 }
 
 TEST_CASE("CloneSubtreeCommand executed and destroyed keeps cloned models owned by Robot") {
+    urdf::ScopedGeometryModelFactory cpu_models(
+        [](const urdf::Geometry&, bool) { return makeCpuOnlyModel(); });
     auto [robot, root, joint1, child1, joint2, grandchild] = makeMultiLevelRobot();
     attachMockVisualAndCollision(child1, false);
     attachMockVisualAndCollision(grandchild, false);
@@ -303,6 +300,8 @@ TEST_CASE("CloneSubtreeCommand executed and destroyed keeps cloned models owned 
 }
 
 TEST_CASE("CloneSubtreeCommand executed, undone, and abandoned unloads cloned subtree models") {
+    urdf::ScopedGeometryModelFactory cpu_models(
+        [](const urdf::Geometry&, bool) { return makeCpuOnlyModel(); });
     auto [robot, root, joint1, child1, joint2, grandchild] = makeMultiLevelRobot();
     attachMockVisualAndCollision(child1, false);
     attachMockVisualAndCollision(grandchild, false);
@@ -334,6 +333,8 @@ TEST_CASE("CloneSubtreeCommand executed, undone, and abandoned unloads cloned su
 }
 
 TEST_CASE("CloneSubtreeCommand executed, undone, redone, and destroyed keeps cloned models") {
+    urdf::ScopedGeometryModelFactory cpu_models(
+        [](const urdf::Geometry&, bool) { return makeCpuOnlyModel(); });
     auto [robot, root, joint1, child1, joint2, grandchild] = makeMultiLevelRobot();
     attachMockVisualAndCollision(child1, false);
 
@@ -364,4 +365,56 @@ TEST_CASE("CloneSubtreeCommand executed, undone, redone, and destroyed keeps clo
     robot.reset();
 
     CHECK(w_cloned_child.expired());
+}
+
+TEST_CASE("LinkNode lockstep helpers, buildGeometry idempotency, and nested model factories") {
+    int outer_calls = 0;
+    int inner_calls = 0;
+    urdf::ScopedGeometryModelFactory outer([&](const urdf::Geometry&, bool) {
+        ++outer_calls;
+        return makeCpuOnlyModel();
+    });
+
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    // Start with a headless visual/collision (models empty), then append/insert in lockstep.
+    urdf::Visual v0;
+    v0.name = "v0";
+    v0.geometry = urdf::Geometry(urdf::Box{});
+    root->link.visual.push_back(v0);
+
+    urdf::Visual v1;
+    v1.name = "v1";
+    v1.geometry = urdf::Geometry(urdf::Sphere(0.5F));
+    root->appendVisual(v1, urdf::generateGeometryModel(v1.geometry, true));
+    REQUIRE(root->link.visual.size() == 2);
+    REQUIRE(root->visual_models.size() == 2);
+    CHECK(root->visualModel(0)->meshCount == 0);
+    CHECK(root->visualModel(1)->meshCount == 1);
+    CHECK(root->visualModel(2) == nullptr);
+    CHECK(outer_calls == 1);
+
+    // Nested factory overrides outer and restores outer cleanly on scope exit.
+    {
+        urdf::ScopedGeometryModelFactory inner([&](const urdf::Geometry&, bool) {
+            ++inner_calls;
+            return makeCpuOnlyModel();
+        });
+        urdf::Collision c0;
+        c0.geometry = urdf::Geometry(urdf::Cylinder(0.2F, 1.0F));
+        root->insertCollision(0, c0, urdf::generateGeometryModel(c0.geometry, false));
+        REQUIRE(root->link.collision.size() == 1);
+        REQUIRE(root->collision_models.size() == 1);
+        CHECK(root->collisionModel(0)->meshCount == 1);
+        CHECK(inner_calls == 1);
+        CHECK(outer_calls == 1);
+    }
+
+    // Repeated buildGeometry() calls must remain idempotent and use the restored outer factory.
+    auto robot = std::make_shared<urdf::Robot>(root);
+    robot->buildGeometry();
+    robot->buildGeometry();
+    CHECK(root->visual_models.size() == 2);
+    CHECK(root->collision_models.size() == 1);
+    CHECK(outer_calls == 7);  // 1 earlier + 2 * (2 visuals + 1 collision)
+    CHECK(inner_calls == 1);
 }

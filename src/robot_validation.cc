@@ -4,9 +4,9 @@
 #include <robot.h>
 
 #include <cmath>
-#include <filesystem>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace urdf {
@@ -83,43 +83,49 @@ std::vector<ValidationMessage> Robot::validate() const {
     });
 
     auto validateGeometry = [&](const Geometry& geom, const std::string& label) {
-        if (!geom.type) {
-            msgs.push_back({ValidationMessage::kError, fmt::format("{}: missing geometry", label)});
-            return;
-        }
-        if (auto box = std::dynamic_pointer_cast<Box>(geom.type)) {
-            if (box->size.x <= 0.0f || box->size.y <= 0.0f || box->size.z <= 0.0f) {
-                msgs.push_back({ValidationMessage::kError,
-                                fmt::format("{}: box dimensions must be positive ({}, {}, {})",
-                                            label, box->size.x, box->size.y, box->size.z)});
-            }
-        } else if (auto cyl = std::dynamic_pointer_cast<Cylinder>(geom.type)) {
-            if (cyl->radius <= 0.0f || cyl->length <= 0.0f) {
-                msgs.push_back(
-                    {ValidationMessage::kError,
-                     fmt::format("{}: cylinder radius ({}) and length ({}) must be positive", label,
-                                 cyl->radius, cyl->length)});
-            }
-        } else if (auto sph = std::dynamic_pointer_cast<Sphere>(geom.type)) {
-            if (sph->radius <= 0.0f) {
-                msgs.push_back(
-                    {ValidationMessage::kError,
-                     fmt::format("{}: sphere radius must be positive ({})", label, sph->radius)});
-            }
-        } else if (auto mesh = std::dynamic_pointer_cast<Mesh>(geom.type)) {
-            if (mesh->filename.empty()) {
-                msgs.push_back({ValidationMessage::kError,
-                                fmt::format("{}: mesh filename cannot be empty", label)});
-            } else if (!std::filesystem::is_regular_file(mesh->resolved_path)) {
-                msgs.push_back(
-                    {ValidationMessage::kWarning,
-                     fmt::format("{}: mesh file not found ('{}')", label, mesh->resolved_path)});
-            }
-            if (mesh->scale.x == 0.0f || mesh->scale.y == 0.0f || mesh->scale.z == 0.0f) {
-                msgs.push_back({ValidationMessage::kWarning,
-                                fmt::format("{}: mesh has zero scale component", label)});
-            }
-        }
+        std::visit(
+            [&]([[maybe_unused]] const auto& shape) {
+                using T = std::decay_t<decltype(shape)>;
+                if constexpr (std::is_same_v<T, std::monostate>) {
+                    msgs.push_back(
+                        {ValidationMessage::kError, fmt::format("{}: missing geometry", label)});
+                } else if constexpr (std::is_same_v<T, Box>) {
+                    if (shape.size.x <= 0.0f || shape.size.y <= 0.0f || shape.size.z <= 0.0f) {
+                        msgs.push_back(
+                            {ValidationMessage::kError,
+                             fmt::format("{}: box dimensions must be positive ({}, {}, {})", label,
+                                         shape.size.x, shape.size.y, shape.size.z)});
+                    }
+                } else if constexpr (std::is_same_v<T, Cylinder>) {
+                    if (shape.radius <= 0.0f || shape.length <= 0.0f) {
+                        msgs.push_back(
+                            {ValidationMessage::kError,
+                             fmt::format("{}: cylinder radius ({}) and length ({}) must be "
+                                         "positive",
+                                         label, shape.radius, shape.length)});
+                    }
+                } else if constexpr (std::is_same_v<T, Sphere>) {
+                    if (shape.radius <= 0.0f) {
+                        msgs.push_back({ValidationMessage::kError,
+                                        fmt::format("{}: sphere radius must be positive ({})",
+                                                    label, shape.radius)});
+                    }
+                } else if constexpr (std::is_same_v<T, Mesh>) {
+                    if (shape.filename.empty()) {
+                        msgs.push_back({ValidationMessage::kError,
+                                        fmt::format("{}: mesh filename cannot be empty", label)});
+                    } else if (!canGenerateGeometry(geom)) {
+                        msgs.push_back({ValidationMessage::kWarning,
+                                        fmt::format("{}: mesh file not found ('{}')", label,
+                                                    shape.resolved_path)});
+                    }
+                    if (shape.scale.x == 0.0f || shape.scale.y == 0.0f || shape.scale.z == 0.0f) {
+                        msgs.push_back({ValidationMessage::kWarning,
+                                        fmt::format("{}: mesh has zero scale component", label)});
+                    }
+                }
+            },
+            geom.shape);
     };
 
     // Check constraints that apply to links, inertia, geometries, and visual references.

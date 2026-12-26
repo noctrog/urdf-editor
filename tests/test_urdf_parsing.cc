@@ -1,17 +1,28 @@
 #include <doctest/doctest.h>
-#include <robot.h>
+#include <urdf_xml.h>
 
+#include <clocale>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <pugixml.hpp>
+
+namespace {
+
+template <typename T>
+T requireParse(urdf::ParseResult<T> res) {
+    CAPTURE(res.error);
+    REQUIRE(res.ok());
+    return std::move(*res.value);
+}
+
+}  // namespace
 
 TEST_CASE("Material round-trip (color)") {
     pugi::xml_document doc;
     doc.load_string(R"(<material name="red"><color rgba="1 0 0 1"/></material>)");
     pugi::xml_node node = doc.first_child();
 
-    auto mat = urdf::xmlNodeToMaterial(node);
+    auto mat = requireParse(urdf::parseMaterial(node));
     REQUIRE(mat.has_value());
     CHECK(mat->name == "red");
     REQUIRE(mat->rgba.has_value());
@@ -35,7 +46,7 @@ TEST_CASE("Material with texture") {
     doc.load_string(R"(<material name="tex_mat"><texture filename="foo.png"/></material>)");
     pugi::xml_node node = doc.first_child();
 
-    auto mat = urdf::xmlNodeToMaterial(node);
+    auto mat = requireParse(urdf::parseMaterial(node));
     REQUIRE(mat.has_value());
     CHECK(mat->name == "tex_mat");
     CHECK_FALSE(mat->rgba.has_value());
@@ -48,7 +59,7 @@ TEST_CASE("Origin round-trip") {
     doc.load_string(R"(<origin xyz="1 2 3" rpy="0.1 0.2 0.3"/>)");
     pugi::xml_node node = doc.first_child();
 
-    auto origin = urdf::xmlNodeToOrigin(node);
+    auto origin = requireParse(urdf::parseOrigin(node));
     REQUIRE(origin.has_value());
     CHECK(origin->xyz.x == doctest::Approx(1.0f));
     CHECK(origin->xyz.y == doctest::Approx(2.0f));
@@ -62,7 +73,7 @@ TEST_CASE("Origin round-trip") {
     pugi::xml_node out_node = out_doc.append_child("origin");
     urdf::originToXmlNode(out_node, *origin);
 
-    auto origin2 = urdf::xmlNodeToOrigin(out_node);
+    auto origin2 = requireParse(urdf::parseOrigin(out_node));
     REQUIRE(origin2.has_value());
     CHECK(origin2->xyz.x == doctest::Approx(origin->xyz.x));
     CHECK(origin2->xyz.y == doctest::Approx(origin->xyz.y));
@@ -88,7 +99,7 @@ TEST_CASE("Joint round-trip") {
     doc.load_string(xml);
     pugi::xml_node node = doc.first_child();
 
-    urdf::Joint joint = urdf::xmlNodeToJoint(node);
+    urdf::Joint joint = requireParse(urdf::parseJoint(node));
     CHECK(joint.name == "joint1");
     CHECK(joint.type == urdf::Joint::kRevolute);
     CHECK(joint.parent == "base");
@@ -117,7 +128,7 @@ TEST_CASE("Joint round-trip") {
     urdf::jointToXmlNode(out_node, joint);
 
     // Parse back
-    urdf::Joint joint2 = urdf::xmlNodeToJoint(out_node);
+    urdf::Joint joint2 = requireParse(urdf::parseJoint(out_node));
     CHECK(joint2.name == "joint1");
     CHECK(joint2.type == urdf::Joint::kRevolute);
     CHECK(joint2.parent == "base");
@@ -155,7 +166,7 @@ TEST_CASE("Link with visual and collision") {
     doc.load_string(xml);
     pugi::xml_node node = doc.first_child();
 
-    urdf::Link link = urdf::xmlNodeToLink(node);
+    urdf::Link link = requireParse(urdf::parseLink(node));
     CHECK(link.name == "my_link");
 
     REQUIRE(link.visual.size() == 1);
@@ -167,8 +178,8 @@ TEST_CASE("Link with visual and collision") {
     REQUIRE(link.visual[0].material_name.has_value());
     CHECK(*link.visual[0].material_name == "blue");
 
-    auto box = std::dynamic_pointer_cast<urdf::Box>(link.visual[0].geometry.type);
-    REQUIRE(static_cast<bool>(box));
+    const auto* box = link.visual[0].geometry.as<urdf::Box>();
+    REQUIRE(box != nullptr);
     CHECK(box->size.x == doctest::Approx(1.0f));
     CHECK(box->size.y == doctest::Approx(2.0f));
     CHECK(box->size.z == doctest::Approx(3.0f));
@@ -181,7 +192,7 @@ TEST_CASE("Link with visual and collision") {
     urdf::linkToXmlNode(out_node, link);
 
     // Parse back
-    urdf::Link link2 = urdf::xmlNodeToLink(out_node);
+    urdf::Link link2 = requireParse(urdf::parseLink(out_node));
     CHECK(link2.name == "my_link");
     REQUIRE(link2.visual.size() == 1);
     REQUIRE(link2.visual[0].material_name.has_value());
@@ -200,7 +211,7 @@ TEST_CASE("jointToXmlNode name round-trips for all joint types") {
         pugi::xml_node node = doc.append_child("joint");
         urdf::jointToXmlNode(node, joint);
 
-        urdf::Joint parsed = urdf::xmlNodeToJoint(node);
+        urdf::Joint parsed = requireParse(urdf::parseJoint(node));
         CHECK(parsed.name == "test_joint");
     }
 }
@@ -236,7 +247,7 @@ TEST_CASE("Joint mimic round-trip") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Joint joint = urdf::xmlNodeToJoint(doc.first_child());
+    urdf::Joint joint = requireParse(urdf::parseJoint(doc.first_child()));
 
     REQUIRE(joint.mimic.has_value());
     CHECK(joint.mimic->joint == "j0");
@@ -248,7 +259,7 @@ TEST_CASE("Joint mimic round-trip") {
     pugi::xml_node out_node = out_doc.append_child("joint");
     urdf::jointToXmlNode(out_node, joint);
 
-    urdf::Joint j2 = urdf::xmlNodeToJoint(out_node);
+    urdf::Joint j2 = requireParse(urdf::parseJoint(out_node));
     REQUIRE(j2.mimic.has_value());
     CHECK(j2.mimic->joint == "j0");
     CHECK(j2.mimic->multiplier == doctest::Approx(2.5f));
@@ -266,7 +277,7 @@ TEST_CASE("Joint mimic defaults") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Joint joint = urdf::xmlNodeToJoint(doc.first_child());
+    urdf::Joint joint = requireParse(urdf::parseJoint(doc.first_child()));
 
     REQUIRE(joint.mimic.has_value());
     CHECK(joint.mimic->joint == "j0");
@@ -285,7 +296,7 @@ TEST_CASE("Joint calibration round-trip") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Joint joint = urdf::xmlNodeToJoint(doc.first_child());
+    urdf::Joint joint = requireParse(urdf::parseJoint(doc.first_child()));
 
     REQUIRE(joint.calibration.has_value());
     CHECK(joint.calibration->rising == doctest::Approx(1.5f));
@@ -296,7 +307,7 @@ TEST_CASE("Joint calibration round-trip") {
     pugi::xml_node out_node = out_doc.append_child("joint");
     urdf::jointToXmlNode(out_node, joint);
 
-    urdf::Joint j2 = urdf::xmlNodeToJoint(out_node);
+    urdf::Joint j2 = requireParse(urdf::parseJoint(out_node));
     REQUIRE(j2.calibration.has_value());
     CHECK(j2.calibration->rising == doctest::Approx(1.5f));
     CHECK(j2.calibration->falling == doctest::Approx(2.5f));
@@ -314,7 +325,7 @@ TEST_CASE("Joint safety_controller round-trip") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Joint joint = urdf::xmlNodeToJoint(doc.first_child());
+    urdf::Joint joint = requireParse(urdf::parseJoint(doc.first_child()));
 
     REQUIRE(joint.safety_controller.has_value());
     CHECK(joint.safety_controller->k_velocity == doctest::Approx(10.5f));
@@ -327,7 +338,7 @@ TEST_CASE("Joint safety_controller round-trip") {
     pugi::xml_node out_node = out_doc.append_child("joint");
     urdf::jointToXmlNode(out_node, joint);
 
-    urdf::Joint j2 = urdf::xmlNodeToJoint(out_node);
+    urdf::Joint j2 = requireParse(urdf::parseJoint(out_node));
     REQUIRE(j2.safety_controller.has_value());
     CHECK(j2.safety_controller->k_velocity == doctest::Approx(10.5f));
     CHECK(j2.safety_controller->k_position == doctest::Approx(20.0f));
@@ -345,7 +356,7 @@ TEST_CASE("Joint safety_controller absent by default") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Joint joint = urdf::xmlNodeToJoint(doc.first_child());
+    urdf::Joint joint = requireParse(urdf::parseJoint(doc.first_child()));
 
     CHECK_FALSE(joint.safety_controller.has_value());
 }
@@ -359,10 +370,10 @@ TEST_CASE("Mesh scale round-trip") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Geometry geom = urdf::xmlNodeToGeometry(doc.first_child());
+    urdf::Geometry geom = requireParse(urdf::parseGeometry(doc.first_child()));
 
-    auto mesh = std::dynamic_pointer_cast<urdf::Mesh>(geom.type);
-    REQUIRE(static_cast<bool>(mesh));
+    const auto* mesh = geom.as<urdf::Mesh>();
+    REQUIRE(mesh != nullptr);
     CHECK(mesh->filename == "robot.stl");
     CHECK(mesh->scale.x == doctest::Approx(2.0f));
     CHECK(mesh->scale.y == doctest::Approx(3.0f));
@@ -373,17 +384,16 @@ TEST_CASE("Mesh scale round-trip") {
     pugi::xml_node out_node = out_doc.append_child("geometry");
     urdf::geometryToXmlNode(out_node, geom);
 
-    urdf::Geometry geom2 = urdf::xmlNodeToGeometry(out_node);
-    auto mesh2 = std::dynamic_pointer_cast<urdf::Mesh>(geom2.type);
-    REQUIRE(static_cast<bool>(mesh2));
+    urdf::Geometry geom2 = requireParse(urdf::parseGeometry(out_node));
+    const auto* mesh2 = geom2.as<urdf::Mesh>();
+    REQUIRE(mesh2 != nullptr);
     CHECK(mesh2->scale.x == doctest::Approx(2.0f));
     CHECK(mesh2->scale.y == doctest::Approx(3.0f));
     CHECK(mesh2->scale.z == doctest::Approx(4.0f));
 }
 
 TEST_CASE("Mesh default scale not exported") {
-    urdf::Geometry geom;
-    geom.type = std::make_shared<urdf::Mesh>("test.stl");
+    const urdf::Geometry geom(urdf::Mesh("test.stl"));
 
     pugi::xml_document doc;
     pugi::xml_node node = doc.append_child("geometry");
@@ -410,18 +420,18 @@ TEST_CASE("Multiple visuals per link") {
 
     pugi::xml_document doc;
     doc.load_string(xml);
-    urdf::Link link = urdf::xmlNodeToLink(doc.first_child());
+    urdf::Link link = requireParse(urdf::parseLink(doc.first_child()));
 
     REQUIRE(link.visual.size() == 2);
 
-    auto box = std::dynamic_pointer_cast<urdf::Box>(link.visual[0].geometry.type);
-    REQUIRE(static_cast<bool>(box));
+    const auto* box = link.visual[0].geometry.as<urdf::Box>();
+    REQUIRE(box != nullptr);
     CHECK(box->size.x == doctest::Approx(1.0f));
     REQUIRE(link.visual[0].material_name.has_value());
     CHECK(*link.visual[0].material_name == "red");
 
-    auto sphere = std::dynamic_pointer_cast<urdf::Sphere>(link.visual[1].geometry.type);
-    REQUIRE(static_cast<bool>(sphere));
+    const auto* sphere = link.visual[1].geometry.as<urdf::Sphere>();
+    REQUIRE(sphere != nullptr);
     CHECK(sphere->radius == doctest::Approx(0.5f));
     REQUIRE(link.visual[1].origin.has_value());
     CHECK(link.visual[1].origin->xyz.z == doctest::Approx(1.0f));
@@ -433,11 +443,10 @@ TEST_CASE("Multiple visuals per link") {
     pugi::xml_node out_node = out_doc.append_child("link");
     urdf::linkToXmlNode(out_node, link);
 
-    urdf::Link link2 = urdf::xmlNodeToLink(out_node);
+    urdf::Link link2 = requireParse(urdf::parseLink(out_node));
     REQUIRE(link2.visual.size() == 2);
-    CHECK(static_cast<bool>(std::dynamic_pointer_cast<urdf::Box>(link2.visual[0].geometry.type)));
-    CHECK(
-        static_cast<bool>(std::dynamic_pointer_cast<urdf::Sphere>(link2.visual[1].geometry.type)));
+    CHECK(link2.visual[0].geometry.is<urdf::Box>());
+    CHECK(link2.visual[1].geometry.is<urdf::Sphere>());
     REQUIRE(link2.visual[0].material_name.has_value());
     CHECK(*link2.visual[0].material_name == "red");
     REQUIRE(link2.visual[1].material_name.has_value());
@@ -541,7 +550,7 @@ TEST_CASE("Inertial round-trip") {
     doc.load_string(xml);
     pugi::xml_node node = doc.first_child();
 
-    urdf::Link link = urdf::xmlNodeToLink(node);
+    urdf::Link link = requireParse(urdf::parseLink(node));
     REQUIRE(link.inertial.has_value());
     CHECK(link.inertial->mass == doctest::Approx(5.0f));
     CHECK(link.inertial->origin.xyz.x == doctest::Approx(1.0f));
@@ -743,18 +752,15 @@ TEST_CASE("exportRobot returns write status for valid and invalid paths") {
 TEST_CASE("Validate: non-positive primitive geometry dimensions are errors") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
     urdf::Visual v_box;
-    v_box.geometry.type = std::make_shared<urdf::Box>(Vector3{1.0f, 0.0f, 1.0f});
+    v_box.geometry = urdf::Geometry(urdf::Box(Vector3{1.0f, 0.0f, 1.0f}));
     root->link.visual.push_back(v_box);
 
     urdf::Visual v_cyl;
-    auto cyl = std::make_shared<urdf::Cylinder>();
-    cyl->radius = -0.2f;
-    cyl->length = 1.0f;
-    v_cyl.geometry.type = cyl;
+    v_cyl.geometry = urdf::Geometry(urdf::Cylinder(-0.2f, 1.0f));
     root->link.visual.push_back(v_cyl);
 
     urdf::Collision c_sph;
-    c_sph.geometry.type = std::make_shared<urdf::Sphere>(0.0f);
+    c_sph.geometry = urdf::Geometry(urdf::Sphere(0.0f));
     root->link.collision.push_back(c_sph);
 
     auto robot = std::make_shared<urdf::Robot>(root);
@@ -767,8 +773,8 @@ TEST_CASE("Validate: non-positive primitive geometry dimensions are errors") {
 TEST_CASE("Validate: missing mesh file and zero scale produce warnings") {
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
     urdf::Visual v_mesh;
-    v_mesh.geometry.type = std::make_shared<urdf::Mesh>(
-        "missing.stl", "/nonexistent_mesh_path_urdf_editor.stl", Vector3{1.0f, 0.0f, 1.0f});
+    v_mesh.geometry = urdf::Geometry(urdf::Mesh(
+        "missing.stl", "/nonexistent_mesh_path_urdf_editor.stl", Vector3{1.0f, 0.0f, 1.0f}));
     root->link.visual.push_back(v_mesh);
 
     auto robot = std::make_shared<urdf::Robot>(root);
@@ -798,7 +804,7 @@ TEST_CASE("Validate: inertia tensor positive-definiteness and triangle inequalit
 
     SUBCASE("Physically valid inertia passes cleanly") {
         auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
-        auto box = std::make_shared<urdf::Box>(Vector3{1.0f, 2.0f, 3.0f});
+        const urdf::Geometry box(urdf::Box(Vector3{1.0f, 2.0f, 3.0f}));
         urdf::Inertia in = urdf::computeInertia(2.0f, box);
         root->link.inertial =
             urdf::Inertial("0 0 0", "0 0 0", 2.0f, in.ixx, in.iyy, in.izz, in.ixy, in.ixz, in.iyz);
@@ -957,42 +963,38 @@ TEST_CASE("resolveFilePath resolves package://, relative, and absolute paths") {
     CHECK(urdf::resolveFilePath(abs_path, "/robots/bot") == abs_path);
 }
 
-TEST_CASE("cloneGeometry and cloneSubtree produce deep independent copies") {
-    CHECK(urdf::cloneGeometry(nullptr) == nullptr);
+TEST_CASE("Geometry value semantics and cloneSubtree produce deep independent copies") {
+    CHECK_FALSE(urdf::Geometry{}.hasShape());
 
-    auto orig_box = std::make_shared<urdf::Box>(Vector3{1.0f, 2.0f, 3.0f});
-    auto copy_box = std::dynamic_pointer_cast<urdf::Box>(urdf::cloneGeometry(orig_box));
-    REQUIRE(static_cast<bool>(copy_box));
-    CHECK(copy_box != orig_box);
-    copy_box->size.x = 9.0f;
-    CHECK(orig_box->size.x == doctest::Approx(1.0f));
+    urdf::Geometry orig_box(urdf::Box(Vector3{1.0f, 2.0f, 3.0f}));
+    urdf::Geometry copy_box = orig_box;
+    REQUIRE(copy_box.as<urdf::Box>() != nullptr);
+    copy_box.as<urdf::Box>()->size.x = 9.0f;
+    CHECK(orig_box.as<urdf::Box>()->size.x == doctest::Approx(1.0f));
 
-    auto orig_cyl = std::make_shared<urdf::Cylinder>();
-    orig_cyl->radius = 0.25f;
-    orig_cyl->length = 1.5f;
-    auto copy_cyl = std::dynamic_pointer_cast<urdf::Cylinder>(urdf::cloneGeometry(orig_cyl));
-    REQUIRE(static_cast<bool>(copy_cyl));
-    CHECK(copy_cyl->radius == doctest::Approx(0.25f));
-    CHECK(copy_cyl->length == doctest::Approx(1.5f));
+    urdf::Geometry orig_cyl(urdf::Cylinder(0.25f, 1.5f));
+    urdf::Geometry copy_cyl = orig_cyl;
+    REQUIRE(copy_cyl.as<urdf::Cylinder>() != nullptr);
+    CHECK(copy_cyl.as<urdf::Cylinder>()->radius == doctest::Approx(0.25f));
+    CHECK(copy_cyl.as<urdf::Cylinder>()->length == doctest::Approx(1.5f));
 
-    auto orig_sph = std::make_shared<urdf::Sphere>(0.75f);
-    auto copy_sph = std::dynamic_pointer_cast<urdf::Sphere>(urdf::cloneGeometry(orig_sph));
-    REQUIRE(static_cast<bool>(copy_sph));
-    CHECK(copy_sph->radius == doctest::Approx(0.75f));
+    urdf::Geometry orig_sph(urdf::Sphere(0.75f));
+    urdf::Geometry copy_sph = orig_sph;
+    REQUIRE(copy_sph.as<urdf::Sphere>() != nullptr);
+    CHECK(copy_sph.as<urdf::Sphere>()->radius == doctest::Approx(0.75f));
 
-    auto orig_mesh =
-        std::make_shared<urdf::Mesh>("part.stl", "/dir/part.stl", Vector3{2.0f, 3.0f, 4.0f});
-    auto copy_mesh = std::dynamic_pointer_cast<urdf::Mesh>(urdf::cloneGeometry(orig_mesh));
-    REQUIRE(static_cast<bool>(copy_mesh));
-    CHECK(copy_mesh->filename == "part.stl");
-    CHECK(copy_mesh->resolved_path == "/dir/part.stl");
-    CHECK(copy_mesh->scale.z == doctest::Approx(4.0f));
+    urdf::Geometry orig_mesh(urdf::Mesh("part.stl", "/dir/part.stl", Vector3{2.0f, 3.0f, 4.0f}));
+    urdf::Geometry copy_mesh = orig_mesh;
+    REQUIRE(copy_mesh.as<urdf::Mesh>() != nullptr);
+    CHECK(copy_mesh.as<urdf::Mesh>()->filename == "part.stl");
+    CHECK(copy_mesh.as<urdf::Mesh>()->resolved_path == "/dir/part.stl");
+    CHECK(copy_mesh.as<urdf::Mesh>()->scale.z == doctest::Approx(4.0f));
 
     // Subtree clone: root -> j_arm -> arm -> j_hand -> hand
     auto root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
     auto arm = std::make_shared<urdf::LinkNode>(urdf::Link("arm"), nullptr);
     urdf::Visual v;
-    v.geometry.type = orig_box;
+    v.geometry = orig_box;
     arm->link.visual.push_back(v);
     auto j_arm = std::make_shared<urdf::JointNode>(urdf::Joint("j_arm", "root", "arm", "revolute"),
                                                    root, arm);
@@ -1017,7 +1019,9 @@ TEST_CASE("cloneGeometry and cloneSubtree produce deep independent copies") {
     CHECK(cloned->child->link.name == "arm_copy");
     CHECK(cloned->joint.child == "arm_copy");
     REQUIRE(cloned->child->link.visual.size() == 1);
-    CHECK(cloned->child->link.visual[0].geometry.type != orig_box);
+    REQUIRE(cloned->child->link.visual[0].geometry.as<urdf::Box>() != nullptr);
+    cloned->child->link.visual[0].geometry.as<urdf::Box>()->size.x = 7.0f;
+    CHECK(arm->link.visual[0].geometry.as<urdf::Box>()->size.x == doctest::Approx(1.0f));
     REQUIRE(cloned->child->children.size() == 1);
     CHECK(cloned->child->children[0]->joint.name == "j_hand_copy");
     CHECK(cloned->child->children[0]->child->link.name == "hand_copy");
@@ -1062,4 +1066,95 @@ TEST_CASE("Transmissions round-trip cleanly through parse and export") {
     pugi::xml_document empty_doc;
     REQUIRE(empty_doc.load_string(urdf::exportRobotToString(**empty_res.value).c_str()));
     CHECK(empty_doc.child("robot").child("transmission").empty());
+}
+
+TEST_CASE("URDF parse and export remain C-locale dot-formatted under comma decimal locales") {
+    // Save and restore process LC_NUMERIC if a comma-decimal locale is installed on the host.
+    struct ScopedLocale {
+        std::string saved;
+        ScopedLocale() {
+            if (const char* prev = std::setlocale(LC_NUMERIC, nullptr)) {
+                saved = prev;
+            }
+            for (const char* loc : {"de_DE.UTF-8", "fr_FR.UTF-8", "es_ES.UTF-8", "de_DE", "fr_FR",
+                                    "de-DE", "fr-FR"}) {
+                if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+                    break;
+                }
+            }
+        }
+        ~ScopedLocale() {
+            if (!saved.empty()) {
+                std::setlocale(LC_NUMERIC, saved.c_str());
+            }
+        }
+    } guard;
+
+    const std::string xml = R"(
+        <robot name="locale_bot">
+            <material name="paint"><color rgba="0.25 0.5 0.75 1.0"/></material>
+            <link name="base">
+                <inertial>
+                    <origin xyz="0.25 0.5 0.75" rpy="0.1 0.2 0.3"/>
+                    <mass value="1.5"/>
+                    <inertia ixx="0.125" iyy="0.25" izz="0.375" ixy="0" ixz="0" iyz="0"/>
+                </inertial>
+                <visual>
+                    <geometry><box size="0.5 1.25 2.5"/></geometry>
+                    <material name="paint"/>
+                </visual>
+                <collision>
+                    <geometry><cylinder radius="0.25" length="1.5"/></geometry>
+                </collision>
+            </link>
+            <link name="arm">
+                <visual><geometry><sphere radius="0.75"/></geometry></visual>
+            </link>
+            <joint name="j1" type="revolute">
+                <parent link="base"/><child link="arm"/>
+                <axis xyz="0.0 0.5 0.5"/>
+                <dynamics damping="0.25" friction="0.5"/>
+                <limit lower="-1.5" upper="1.5" effort="12.5" velocity="3.5"/>
+                <mimic joint="j1" multiplier="1.25" offset="0.5"/>
+                <calibration rising="0.25" falling="0.75"/>
+                <safety_controller k_velocity="2.5" k_position="1.5"
+                                   soft_lower_limit="-1.25" soft_upper_limit="1.25"/>
+            </joint>
+        </robot>
+    )";
+    auto res = urdf::buildRobotFromString(xml);
+    REQUIRE(res.ok());
+    const std::string exported = urdf::exportRobotToString(**res.value);
+    CHECK(exported.find(',') == std::string::npos);
+    CHECK(exported.find("1.5") != std::string::npos);
+    CHECK(exported.find("0.25") != std::string::npos);
+    CHECK(exported.find("0.75") != std::string::npos);
+
+    auto res2 = urdf::buildRobotFromString(exported);
+    REQUIRE(res2.ok());
+    const auto root = (*res2.value)->getRoot();
+    REQUIRE(root->link.inertial.has_value());
+    CHECK(root->link.inertial->mass == doctest::Approx(1.5F));
+    REQUIRE(root->link.visual.size() == 1);
+    REQUIRE(root->link.visual[0].geometry.as<urdf::Box>() != nullptr);
+    CHECK(root->link.visual[0].geometry.as<urdf::Box>()->size.y == doctest::Approx(1.25F));
+    REQUIRE(root->link.collision.size() == 1);
+    REQUIRE(root->link.collision[0].geometry.as<urdf::Cylinder>() != nullptr);
+    CHECK(root->link.collision[0].geometry.as<urdf::Cylinder>()->radius == doctest::Approx(0.25F));
+    REQUIRE(root->children.size() == 1);
+    REQUIRE(root->children[0]->joint.limit.has_value());
+    CHECK(root->children[0]->joint.limit->effort == doctest::Approx(12.5F));
+
+    // Comma-formatted floats must be rejected even under a comma-decimal LC_NUMERIC locale.
+    const std::string bad_comma_xml = R"(
+        <robot name="bad_locale_bot">
+            <link name="base">
+                <inertial>
+                    <mass value="1,5"/>
+                    <inertia ixx="1" iyy="1" izz="1" ixy="0" ixz="0" iyz="0"/>
+                </inertial>
+            </link>
+        </robot>
+    )";
+    CHECK_FALSE(urdf::buildRobotFromString(bad_comma_xml).ok());
 }

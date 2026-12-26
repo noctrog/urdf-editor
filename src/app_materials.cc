@@ -3,7 +3,7 @@
 #include <imgui.h>
 #include <robot.h>
 
-#include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <loguru.hpp>
 #include <nfd.hpp>
@@ -81,28 +81,15 @@ void App::drawMaterialEditor() {
             want_delete = true;
         }
 
+        if (want_delete &&
+            pending_rename_.widget_id == static_cast<uint32_t>(ImGui::GetID("Name"))) {
+            pending_rename_.clear();
+        }
+
         if (header_open) {
             // --- Name (rename)
-            static char name_buf[256];
-            strncpy(name_buf, mat.name.c_str(), sizeof(name_buf) - 1);
-            name_buf[sizeof(name_buf) - 1] = '\0';
-            if (ImGui::InputText("Name", name_buf, sizeof(name_buf),
-                                 ImGuiInputTextFlags_EnterReturnsTrue)) {
-                std::string new_name(name_buf);
-                if (new_name.empty()) {
-                    material_rename_error_ = "Material name cannot be empty.";
-                } else if (new_name != mat.name) {
-                    if (materials.count(new_name) > 0) {
-                        material_rename_error_ =
-                            fmt::format("Material '{}' already exists.", new_name);
-                    } else {
-                        material_rename_error_.clear();
-                        command_buffer_.add(
-                            std::make_shared<RenameMaterialCommand>(robot_, mat.name, new_name));
-                    }
-                } else {
-                    material_rename_error_.clear();
-                }
+            if (!want_delete) {
+                drawValidatedRenameInput("Name", mat.name, /*show_inline_error=*/false);
             }
 
             // --- Color

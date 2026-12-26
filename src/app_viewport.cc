@@ -334,10 +334,11 @@ void App::drawViewport() {
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    rlImGuiImageRect(&scene_texture_.texture, static_cast<int>(vp.width),
-                     static_cast<int>(vp.height),
-                     {0, 0, static_cast<float>(scene_texture_.texture.width),
-                      -static_cast<float>(scene_texture_.texture.height)});
+    if (scene_fb_.valid()) {
+        rlImGuiImageRect(
+            &scene_fb_.colorTexture(), static_cast<int>(vp.width), static_cast<int>(vp.height),
+            {0, 0, static_cast<float>(scene_fb_.width()), -static_cast<float>(scene_fb_.height())});
+    }
 
     // Compact camera projection & preset HUD in the top-right corner of the viewport.
     bool hud_interacted = false;
@@ -763,8 +764,8 @@ void App::drawScene(Rectangle viewport) {
             }
         }
         // Re-bind scene FBO after rgizmo_update's internal picking pass
-        rlEnableFramebuffer(scene_texture_.id);
-        rlViewport(0, 0, scene_texture_.texture.width, scene_texture_.texture.height);
+        rlEnableFramebuffer(scene_fb_.id());
+        rlViewport(0, 0, scene_fb_.width(), scene_fb_.height());
     }
 
     const bool was_active = prev_gizmo_state_ >= RGIZMO_STATE_ACTIVE;
@@ -793,7 +794,7 @@ void App::drawScene(Rectangle viewport) {
         draw_opts.show_visuals = bShowVisuals_;
         draw_opts.xray_visuals = bXRayVisuals_;
         draw_opts.show_collisions = bShowCollisions_;
-        draw_opts.colliding_links = bCheckSelfCollisions_ ? &colliding_links_ : nullptr;
+        draw_opts.colliding_links = bCheckSelfCollisions_ ? &analysis_.colliding_links : nullptr;
         robot_->draw(hovered_node, selected_link, draw_opts);
     }
 
@@ -820,53 +821,73 @@ void App::drawScene(Rectangle viewport) {
     EndMode3D();
 }
 
-void App::unloadSceneTexture() {
-    if (scene_texture_.id != 0) {
-        rlUnloadTexture(scene_texture_.texture.id);
-        rlUnloadFramebuffer(scene_texture_.id);
+App::SceneFramebuffer::~SceneFramebuffer() { reset(); }
+
+void App::SceneFramebuffer::ensureSize(int width, int height) {
+    if (width != this->width() || height != this->height()) {
+        recreate(width, height);
     }
-    if (depth_stencil_rbo_ != 0) {
+}
+
+void App::SceneFramebuffer::reset() {
+    if (render_texture_.texture.id != 0) {
+        rlUnloadTexture(render_texture_.texture.id);
+    }
+    if (render_texture_.id != 0) {
+        // rlUnloadFramebuffer() also deletes attached depth/stencil renderbuffers.
+        rlUnloadFramebuffer(render_texture_.id);
+    } else if (depth_stencil_rbo_ != 0) {
         glDeleteRenderbuffers(1, &depth_stencil_rbo_);
     }
-    scene_texture_ = {};
+    render_texture_ = {};
     depth_stencil_rbo_ = 0;
 }
 
-void App::recreateSceneTexture(int width, int height) {
-    unloadSceneTexture();
+void App::SceneFramebuffer::recreate(int width, int height) {
+    reset();
+    if (width <= 0 || height <= 0) return;
 
-    scene_texture_.id = rlLoadFramebuffer();
-    if (scene_texture_.id > 0) {
-        rlEnableFramebuffer(scene_texture_.id);
+    render_texture_.id = rlLoadFramebuffer();
+    if (render_texture_.id == 0) return;
 
-        // Color texture
-        scene_texture_.texture.id =
-            rlLoadTexture(nullptr, width, height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
-        scene_texture_.texture.width = width;
-        scene_texture_.texture.height = height;
-        scene_texture_.texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-        scene_texture_.texture.mipmaps = 1;
+    rlEnableFramebuffer(render_texture_.id);
 
-        // Combined depth-stencil renderbuffer (required for stencil outline pass)
-        glGenRenderbuffers(1, &depth_stencil_rbo_);
-        glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_rbo_);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
-        glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
-        rlFramebufferAttach(scene_texture_.id, scene_texture_.texture.id,
-                            RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
-        rlFramebufferAttach(scene_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_DEPTH,
-                            RL_ATTACHMENT_RENDERBUFFER, 0);
-        rlFramebufferAttach(scene_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_STENCIL,
-                            RL_ATTACHMENT_RENDERBUFFER, 0);
-
-        scene_texture_.depth.id = depth_stencil_rbo_;
-        scene_texture_.depth.width = width;
-        scene_texture_.depth.height = height;
-
-        rlFramebufferComplete(scene_texture_.id);
+    // Color texture
+    render_texture_.texture.id =
+        rlLoadTexture(nullptr, width, height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    if (render_texture_.texture.id == 0) {
         rlDisableFramebuffer();
+        reset();
+        return;
+    }
+    render_texture_.texture.width = width;
+    render_texture_.texture.height = height;
+    render_texture_.texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    render_texture_.texture.mipmaps = 1;
+
+    // Combined depth-stencil renderbuffer (required for stencil outline pass)
+    glGenRenderbuffers(1, &depth_stencil_rbo_);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_rbo_);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    rlFramebufferAttach(render_texture_.id, render_texture_.texture.id,
+                        RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+    rlFramebufferAttach(render_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_DEPTH,
+                        RL_ATTACHMENT_RENDERBUFFER, 0);
+    rlFramebufferAttach(render_texture_.id, depth_stencil_rbo_, RL_ATTACHMENT_STENCIL,
+                        RL_ATTACHMENT_RENDERBUFFER, 0);
+
+    render_texture_.depth.id = depth_stencil_rbo_;
+    render_texture_.depth.width = width;
+    render_texture_.depth.height = height;
+
+    const bool complete = rlFramebufferComplete(render_texture_.id);
+    rlDisableFramebuffer();
+    if (!complete) {
+        reset();
+        return;
     }
 
-    SetTextureFilter(scene_texture_.texture, TEXTURE_FILTER_BILINEAR);
+    SetTextureFilter(render_texture_.texture, TEXTURE_FILTER_BILINEAR);
 }
