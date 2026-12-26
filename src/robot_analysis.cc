@@ -219,7 +219,7 @@ LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* lo
             } else if constexpr (std::is_same_v<T, Mesh>) {
                 if (!isFiniteVec3(shape.scale)) return out;
                 ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
-                return computeMeshesLocalBounds(mesh_list.meshes, shape.scale);
+                out = computeMeshesLocalBounds(mesh_list.meshes, shape.scale);
             }
             return out;
         },
