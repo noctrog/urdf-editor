@@ -25,6 +25,7 @@
 
 namespace {
 
+// Sidebar layout metrics (logical pixels) and minimum primitive geometry dimension (meters).
 constexpr float kSplitterWidth = 5.0F;
 constexpr float kRobotTableHeight = 300.0F;
 constexpr float kMaterialEditorReserveHeight = 200.0F;
@@ -79,10 +80,11 @@ void editUndoable(CommandBuffer& cmd_buf, uint64_t merge_id, T& value, ResolverF
 
 // Lightweight bundle of editor state for inspector-only undoable widget templates.
 struct InspectorContext {
-    CommandBuffer& cmd_buf;
-    const urdf::RobotPtr& robot;
-    bool display_degrees;
+    CommandBuffer& cmd_buf;       // Command buffer receiving coalesced property edits.
+    const urdf::RobotPtr& robot;  // Active robot captured by FK post-actions.
+    bool display_degrees;         // Displays/accepts angular fields in degrees (stored as radians).
 
+    // Draws an undoable float input widget coalesced by label ID.
     template <typename ResolverFn, typename PostActionFn = std::nullptr_t>
     void inputFloat(const char* label, float& value, ResolverFn&& resolver, float step = 0,
                     float step_fast = 0, const char* fmt = "%.3f",
@@ -93,6 +95,8 @@ struct InspectorContext {
             std::forward<PostActionFn>(post_action));
     }
 
+    // Draws an undoable scalar input that converts between radians and degrees when is_angular
+    // and display_degrees are both enabled.
     template <typename ResolverFn, typename PostActionFn = std::nullptr_t>
     void inputAngle(const char* base_label, const char* id, float& rad_value, ResolverFn&& resolver,
                     bool is_angular, const char* deg_suffix = "deg", float step = 0,
@@ -114,6 +118,7 @@ struct InspectorContext {
             std::forward<PostActionFn>(post_action));
     }
 
+    // Draws an undoable 3-component vector input widget coalesced by label ID.
     template <typename ResolverFn, typename PostActionFn = std::nullptr_t>
     void inputFloat3(const char* label, Vector3& vec, ResolverFn&& resolver,
                      const char* fmt = "%.3f", PostActionFn&& post_action = nullptr) const {
@@ -123,6 +128,7 @@ struct InspectorContext {
             std::forward<PostActionFn>(post_action));
     }
 
+    // Draws an undoable text input (with optional placeholder hint) coalesced by label ID.
     template <typename ResolverFn, typename PostActionFn = std::nullptr_t>
     void inputText(const char* label, std::string& str, ResolverFn&& resolver,
                    PostActionFn&& post_action = nullptr, const char* hint = nullptr) const {
@@ -137,6 +143,7 @@ struct InspectorContext {
             std::forward<PostActionFn>(post_action));
     }
 
+    // Draws collapsible position (xyz) and orientation (rpy) editors for origin, updating FK.
     template <typename ResolverFn>
     void originGui(urdf::Origin& origin, const ResolverFn& resolver) const {
         if (ImGui::TreeNode("Origin")) {
@@ -166,6 +173,7 @@ struct InspectorContext {
         }
     }
 
+    // Draws an optional element name editor with undoable Create/Delete buttons.
     template <typename ResolverFn>
     void optionalName(std::optional<std::string>& name, const ResolverFn& resolver) const {
         if (name) {
@@ -189,6 +197,7 @@ struct InspectorContext {
         }
     }
 
+    // Draws an optional Origin section with undoable Create/Delete buttons and FK updates.
     template <typename ResolverFn>
     void optionalOrigin(std::optional<urdf::Origin>& origin, const ResolverFn& resolver) const {
         auto origin_post = [robot = robot]() {
@@ -215,6 +224,7 @@ struct InspectorContext {
         }
     }
 
+    // Draws a collapsible editor for an optional joint sub-element, or a Create button when unset.
     template <typename T, typename ResolverFn, typename DrawFieldsFn,
               typename PostActionFn = std::nullptr_t>
     void optionalSection(const char* section_label, const char* create_label,

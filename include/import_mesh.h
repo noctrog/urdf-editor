@@ -13,6 +13,7 @@ struct aiMesh;
 // retains its original embedded diffuse MaterialMaps (if any) without mutating shared shaders
 // or borrowed URDF material textures on destruction.
 struct OwnedModel {
+    // Underlying raylib Model (meshes, materials, and local transform).
     Model model{};
     // GPU textures allocated exclusively by this model's Assimp import.
     std::vector<Texture2D> owned_textures;
@@ -64,23 +65,31 @@ struct OwnedModel {
 
 // CPU-side material attributes extracted from an imported mesh file (e.g. .dae / .obj).
 struct ImportedMaterialData {
+    // Normalized RGBA diffuse color in [0, 1].
     Vector4 diffuse_color{0.5F, 0.5F, 0.5F, 1.0F};
+    // True if the mesh file explicitly defined a non-default diffuse color.
     bool has_diffuse_color = false;
     // Resolved path to an external diffuse texture on disk, if present.
     std::string texture_path;
     // Optional embedded texture payload (compressed bytes when embedded_height == 0,
     // or RGBA8 pixel data when embedded_width > 0 && embedded_height > 0).
     std::vector<unsigned char> embedded_bytes;
+    // File extension hint with leading dot (e.g. ".png") when embedded_bytes is compressed.
     std::string embedded_ext;
+    // Pixel dimensions when embedded_bytes holds uncompressed RGBA8 data (0 when compressed).
     int embedded_width = 0;
     int embedded_height = 0;
 };
 
 // CPU-side meshes and per-submesh materials extracted from a model file via Assimp.
 struct ImportedScene {
+    // CPU-side raylib meshes ready for GPU upload.
     std::vector<Mesh> meshes;
+    // Per-mesh index into materials (parallel to meshes).
     std::vector<int> mesh_material_indices;
+    // Extracted per-material attributes in Assimp material-index order.
     std::vector<ImportedMaterialData> materials;
+    // True if at least one material specifies a diffuse color or texture.
     bool has_embedded_materials = false;
 };
 
@@ -92,7 +101,7 @@ struct ImportedScene {
 //   slices: Number of radial segments.
 //
 // Returns:
-//   CPU-side raylib Mesh ready for UploadMesh() or CPU bounds analysis.
+//   Raylib Mesh uploaded to the active OpenGL context (empty Mesh if slices < 3).
 Mesh GenMeshCenteredCylinder(float radius, float height, int slices);
 
 // Converts one Assimp mesh into raylib's CPU-side mesh representation.

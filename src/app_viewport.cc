@@ -17,32 +17,32 @@
 
 namespace {
 
-// Camera control speeds
-constexpr float kCameraRotSpeed = 0.003F;
-constexpr float kCameraMoveSpeed = 0.01F;
-constexpr float kCameraZoomSpeed = 1.0F;
-constexpr float kPinchZoomSensitivity = 1.5F;
-constexpr float kCameraPerspFov = 45.0F;
-constexpr float kMinPerspDistance = 0.15F;
-constexpr float kMaxPerspDistance = 200.0F;
-constexpr float kMinOrthoSize = 0.1F;
-constexpr float kMaxOrthoSize = 100.0F;
+// Camera interaction sensitivities, projection bounds (meters/degrees), and default Z-up pose.
+constexpr float kCameraRotSpeed = 0.003F;      // Orbit speed in radians per pixel.
+constexpr float kCameraMoveSpeed = 0.01F;      // Pan speed in meters per pixel.
+constexpr float kCameraZoomSpeed = 1.0F;       // Perspective dolly multiplier per wheel unit.
+constexpr float kPinchZoomSensitivity = 1.5F;  // Exponential gain for trackpad pinch zoom.
+constexpr float kCameraPerspFov = 45.0F;       // Perspective vertical FOV in degrees.
+constexpr float kMinPerspDistance = 0.15F;     // Minimum perspective orbit radius in meters.
+constexpr float kMaxPerspDistance = 200.0F;    // Maximum perspective orbit radius in meters.
+constexpr float kMinOrthoSize = 0.1F;          // Minimum orthographic frustum height in meters.
+constexpr float kMaxOrthoSize = 100.0F;        // Maximum orthographic frustum height in meters.
 const Vector3 kDefaultCameraPosition = {0.0F, 1.5F, 2.5F};
 const Vector3 kDefaultCameraTarget = {0.0F, 0.0F, 0.0F};
 const Vector3 kDefaultCameraUp = {0.0F, 0.0F, 1.0F};
 
-// Selection outline
+// Selection outline thickness (pixels) and RGBA highlight color.
 constexpr float kOutlineWidthPx = 5.0F;
 constexpr float kOutlineColor[4] = {1.0F, 0.65F, 0.0F, 1.0F};
 
-// Joint axis overlay
+// Joint axis overlay dimensions (meters) and URDF specification default axis (+X).
 constexpr float kAxisLength = 0.3F;
 constexpr float kAxisTipLength = 0.04F;
 constexpr float kAxisTipRadius = 0.015F;
 constexpr float kAxisSphereRadius = 0.015F;
 const Vector3 kUrdfDefaultAxis = {1.0F, 0.0F, 0.0F};
 
-// Gizmo snapping increments (hold Ctrl or toggle View -> Gizmo Snap)
+// Gizmo snapping increments in meters and radians (hold Ctrl or toggle View -> Gizmo Snap).
 constexpr float kGizmoSnapTranslation = 0.05F;
 constexpr float kGizmoSnapRotationRad = 15.0F * DEG2RAD;
 
@@ -271,6 +271,7 @@ void App::drawViewport() {
     // Compact camera projection & preset HUD in the top-right corner of the viewport.
     bool hud_interacted = false;
     {
+        // Maps a top-right viewport HUD button label to its camera viewing preset.
         struct PresetButton {
             const char* label;
             CameraPreset preset;
@@ -520,11 +521,13 @@ void App::drawScene(Rectangle viewport) {
 
     // Resolve the single active gizmo target (either a link origin or a joint origin).
     struct GizmoTarget {
+        // Identifies which entity's local origin the active gizmo manipulates.
         enum class Kind { kNone, kLinkOptional, kLinkInertial, kJoint };
         Kind kind = Kind::kNone;
-        Matrix parent_world = MatrixIdentity();
-        urdf::Origin current_origin;
+        Matrix parent_world = MatrixIdentity();  // World transform of the target's parent frame.
+        urdf::Origin current_origin;             // Current local origin relative to parent_world.
         bool valid() const { return kind != Kind::kNone; }
+        // Converts a local origin in parent_world into its world-space translation.
         Vector3 worldPos(const urdf::Origin& local) const {
             return urdf::PosFromMatrix(MatrixMultiply(local.toMatrix(), parent_world));
         }

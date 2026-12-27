@@ -73,6 +73,7 @@ bool createsCycle(const urdf::JointNodePtr& joint, const urdf::LinkNodePtr& new_
     return false;
 }
 
+// List of (mimic_joint, pre_edit_q) pairs captured before tree or name mutations.
 using MimicQSnapshot = std::vector<std::pair<urdf::JointNodePtr, float>>;
 
 // Captures current positions of all mimic joints so undo restores previously dangling followers.

@@ -2,7 +2,9 @@
 
 #include <platform_gestures.h>
 
+// Active AppKit local event monitor handle (nil when unregistered).
 static id g_gesture_monitor = nil;
+// Trackpad gesture deltas accumulated between frame polls.
 static PlatformGestureDelta g_gesture_delta = {0.0F, 0.0F, 0};
 
 void installPlatformGestures(void) {

@@ -8,16 +8,23 @@ namespace urdf {
 
 // A <xacro:arg name="..." default="..."/> declaration discovered in a .xacro file.
 struct XacroArg {
+    // Argument identifier from the name="..." attribute.
     std::string name;
+    // Default value string from default="..." (empty when omitted).
     std::string default_value;
+    // True if a default attribute was explicitly present in XML.
     bool has_default = false;
 };
 
 // Result of invoking the external xacro CLI on a .xacro file.
 struct XacroResult {
+    // True if xacro exited cleanly and produced non-empty URDF XML.
     bool ok = false;
+    // True when neither the xacro binary nor the Python module fallback was found.
     bool executable_not_found = false;
+    // Expanded URDF XML captured from stdout when ok is true.
     std::string xml;
+    // Error description or installation hint when ok is false.
     std::string error;
 };
 
@@ -31,6 +38,9 @@ std::vector<XacroArg> parseXacroArgs(const std::string& xacro_path);
 //   xacro_path: Path to the input .xacro / .urdf.xacro file.
 //   args: Optional (name, value) overrides passed as "name:=value".
 //   executable: Executable name or path (defaults to "xacro", with Python module fallback).
+//
+// Returns:
+//   XacroResult containing expanded URDF XML on success or error/not-found details on failure.
 XacroResult expandXacroFile(const std::string& xacro_path,
                             const std::vector<std::pair<std::string, std::string>>& args = {},
                             const std::string& executable = "xacro");

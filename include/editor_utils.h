@@ -19,6 +19,7 @@
 
 namespace editor {
 
+// Default maximum number of entries retained in the recent-files list.
 constexpr size_t kMaxRecentFiles = 10;
 
 // Snaps a scalar value to the nearest multiple of step, avoiding negative zero.
@@ -109,10 +110,19 @@ inline bool isValidXmlString(const std::string& s) {
     return true;
 }
 
+// Maximum UTF-8 byte length permitted for persisted URDF identifiers.
 inline constexpr size_t kMaxPersistedNameBytes = 272;
 
 // Validates a persisted URDF identifier (empty check, byte cap, and XML 1.0 character validity).
-// Returns an error message on failure, or std::nullopt when valid.
+//
+// Args:
+//   value: Identifier string to validate.
+//   label: Human-readable field label used in error messages (e.g. "Link name").
+//   allow_empty: Whether an empty string is considered valid.
+//   max_bytes: Maximum permitted UTF-8 byte length.
+//
+// Returns:
+//   Error message string on failure, or std::nullopt when valid.
 inline std::optional<std::string> validatePersistedNameError(
     const std::string& value, const char* label, bool allow_empty = false,
     size_t max_bytes = kMaxPersistedNameBytes) {
@@ -294,8 +304,16 @@ inline std::map<std::string, float> captureJointPositions(const urdf::Robot& rob
     return positions;
 }
 
-// Applies saved joint positions by name to articulated non-mimic joints, optionally clamping to
-// valid revolute/prismatic limits, and recomputes forward kinematics. Returns matched joint count.
+// Applies saved joint positions by name to articulated non-mimic joints and recomputes forward
+// kinematics when at least one joint matched.
+//
+// Args:
+//   robot: Robot whose joint positions will be updated.
+//   positions: Map from joint name to target value in radians (revolute/continuous) or meters.
+//   clamp_to_limits: Whether to clamp revolute/prismatic values to valid [lower, upper] bounds.
+//
+// Returns:
+//   Number of joints whose position was updated.
 inline size_t applyJointPositions(urdf::Robot& robot, const std::map<std::string, float>& positions,
                                   bool clamp_to_limits = true) {
     size_t applied = 0;
@@ -343,8 +361,11 @@ inline std::string trimWhitespace(std::string s) {
 
 // Motion bounds for an articulated joint in internal units (radians or meters).
 struct JointRange {
+    // Lower motion bound in radians (revolute/continuous) or meters (prismatic).
     float min = 0.0F;
+    // Upper motion bound in radians (revolute/continuous) or meters (prismatic).
     float max = 0.0F;
+    // True when explicit joint limits lock the joint to a single value (min == max).
     bool locked = false;
 };
 
@@ -485,8 +506,15 @@ inline std::map<std::string, float> parseJointPositionsYaml(const std::string& t
     return out;
 }
 
-// Returns true if paths a and b refer to the same file on disk (handling symlinks/hardlinks when
-// both exist, and falling back to weakly_canonical / lexical normalization otherwise).
+// Checks whether two path strings refer to the same file on disk (handling symlinks/hardlinks
+// when both exist, and falling back to weakly_canonical / lexical normalization otherwise).
+//
+// Args:
+//   a: First file path (empty or "-" never matches).
+//   b: Second file path (empty or "-" never matches).
+//
+// Returns:
+//   True if both paths resolve to the same filesystem entry.
 inline bool pathsReferToSameFile(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty() || a == "-" || b == "-") return false;
     std::error_code ec;

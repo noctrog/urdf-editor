@@ -56,7 +56,9 @@ bool isFiniteVec3(Vector3 v) {
 
 // Move-only RAII view over borrowed Model::meshes or freshly loaded CPU meshes from disk.
 struct ScopedMeshList {
+    // Raylib CPU meshes (borrowed from loaded_model when owned is false).
     std::vector<::Mesh> meshes;
+    // True when this wrapper owns the heap-allocated mesh buffers and must free them.
     bool owned = false;
 
     ScopedMeshList() = default;
@@ -134,11 +136,17 @@ void forEachScaledVertex(const std::vector<::Mesh>& meshes, Vector3 scale, Fn&& 
 
 // Double-precision mass properties accumulated before final float32 narrowing and physical check.
 struct DoubleInertial {
+    // True when volume, com, and I hold valid finite mass properties.
     bool valid = false;
+    // Enclosed geometric volume in cubic meters.
     double volume = 0.0;
+    // Center-of-mass coordinates (x, y, z) in meters.
     double com[3] = {0.0, 0.0, 0.0};
+    // Per-axis magnitude scale used to snap numerical cancellation noise to zero.
     double com_scale[3] = {0.0, 0.0, 0.0};
+    // Symmetric 3x3 inertia tensor about com (kg*m^2).
     double I[3][3] = {};
+    // Cached local-frame AABB reused during multi-part overlap checks.
     LocalBounds local_bounds;
 };
 
@@ -185,6 +193,8 @@ void applyOriginToDoubleInertial(DoubleInertial& d, const Origin& origin) {
     }
 }
 
+// Narrows validated double-precision mass properties to float32 ComputedInertial, zeroing
+// negligible numerical noise and verifying physical tensor validity.
 ComputedInertial finalizeDoubleInertial(const DoubleInertial& d) {
     if (!d.valid || !std::isfinite(d.volume) || !(d.volume > 0.0)) return ComputedInertial{};
     for (int i = 0; i < 3; ++i) {
@@ -220,8 +230,10 @@ ComputedInertial finalizeDoubleInertial(const DoubleInertial& d) {
     return result;
 }
 
+// Computes exact volume, center of mass, and inertia tensor of closed meshes in double precision.
 DoubleInertial computeMeshInertiaDouble(double mass, const std::vector<::Mesh>& meshes,
                                         Vector3 scale);
+// Computes double-precision mass properties for any geometry and transforms them by geom_origin.
 DoubleInertial computeGeometryInertialDouble(double mass, const Geometry& geometry,
                                              const std::optional<Origin>& geom_origin,
                                              const Model* loaded_model);
@@ -311,11 +323,15 @@ void jacobiInertiaEigen(const Inertia& inertia, double evals[3], double evecs[3]
     evals[2] = a[2][2];
 }
 
+// Summary of pairwise geometry overlap across InertiaPartSpec entries.
 struct PartOverlapSummary {
+    // True if any pair of parts overlaps beyond contact tolerance.
     bool has_overlap = false;
+    // True if overlap was only detected via OBB approximations (Cylinder or Mesh).
     bool is_approximate = false;
 };
 
+// Tests pairs of combined-inertia parts for overlap to warn about double-counted mass.
 PartOverlapSummary analyzePartOverlaps(const std::vector<InertiaPartSpec>& parts,
                                        const std::vector<DoubleInertial>& unit_parts);
 
@@ -872,20 +888,30 @@ namespace {
 
 // World-space oriented bounding box or sphere used for pairwise self-collision SAT checks.
 struct WorldCollisionShape {
+    // Index in the owning link's collision vector.
     size_t collision_index = 0;
+    // Shape center in world coordinates (meters).
     Vector3 center{};
+    // Orthonormal local-frame basis vectors in world coordinates.
     Vector3 axes[3]{};
+    // OBB half-extents along axes[0..2] (meters).
     float half[3]{};
+    // Broad-phase bounding-sphere radius in meters (exact radius when is_sphere is true).
     float bound_radius = 0.0F;
+    // True for exact URDF Sphere geometry; false for OBB-represented shapes.
     bool is_sphere = false;
 };
 
 // Narrow-phase contact diagnostics returned when two collision shapes overlap.
 struct ContactInfo {
+    // True when the two shapes strictly penetrate beyond contact tolerance.
     bool colliding = false;
+    // Minimum penetration depth in meters.
     float depth = 0.0F;
-    Vector3 normal{0.0F, 0.0F, 0.0F};         // Unit vector pointing A -> B
-    Vector3 contact_point{0.0F, 0.0F, 0.0F};  // World-space contact witness point
+    // Unit separation normal pointing from shape A toward shape B.
+    Vector3 normal{0.0F, 0.0F, 0.0F};
+    // Estimated world-space contact witness point (meters).
+    Vector3 contact_point{0.0F, 0.0F, 0.0F};
 };
 
 // Clips convex polygon poly against half-space dot(p, plane_n) <= plane_d (Sutherland-Hodgman).
@@ -1031,6 +1057,8 @@ Vector3 closestSegmentsMidpoint(const Vector3& p1, const Vector3& q1, const Vect
                    static_cast<float>(0.5 * (c1z + c2z))};
 }
 
+// Computes the contact witness point for an edge-edge SAT overlap from the closest points
+// between the supporting edges of OBBs a and b along axis_a and axis_b.
 Vector3 computeEdgeContactPoint(const WorldCollisionShape& a, int axis_a,
                                 const WorldCollisionShape& b, int axis_b, const Vector3& normal) {
     auto supportingEdge = [](const WorldCollisionShape& box, int edge_axis, const Vector3& dir,
@@ -1330,6 +1358,8 @@ ContactInfo shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShap
     return testObbVsObb(a, b, contact_eps, axis_relative_eps);
 }
 
+// Converts a local-frame collision geometry and bounds into a world-space WorldCollisionShape.
+// Returns false if the resulting transform or extents are non-finite or degenerate.
 bool buildWorldCollisionShape(const Geometry& geom, const LocalBounds& local,
                               const std::optional<Origin>& origin, const Matrix& parent_mat,
                               size_t index, WorldCollisionShape& out) {
@@ -1371,6 +1401,7 @@ PartOverlapSummary analyzePartOverlaps(const std::vector<InertiaPartSpec>& parts
                                        const std::vector<DoubleInertial>& unit_parts) {
     PartOverlapSummary summary;
     if (parts.size() < 2 || parts.size() != unit_parts.size()) return summary;
+    // Collision proxy paired with whether it approximates a Cylinder or Mesh via an OBB.
     struct PartShape {
         WorldCollisionShape shape;
         bool is_obb_approx = false;
@@ -1480,6 +1511,7 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
         }
     });
 
+    // Collidable link paired with its valid world-space collision proxies.
     struct LinkCollisionData {
         LinkNodePtr link;
         std::vector<WorldCollisionShape> shapes;

@@ -19,6 +19,7 @@ using json = nlohmann::json;
 
 namespace {
 
+// Maximum allowed JSON object/array nesting depth to guard against deeply nested payloads.
 constexpr int kMaxJsonDepth = 32;
 
 // Rejects embedded NUL bytes and checks depth / duplicate object keys while parsing JSON.
@@ -113,6 +114,7 @@ std::optional<ops::OpError> rejectUnknownKeys(const json& obj, const std::set<st
     return std::nullopt;
 }
 
+// Parses a finite JSON number within float range; rejects NaN, Inf, non-numbers, and overflow.
 bool readStrictFloat(const json& val, float& out, const std::string& field, ops::OpError& err) {
     if (!val.is_number()) {
         err = {"invalid_argument", field, "Expected a finite number."};
@@ -127,6 +129,7 @@ bool readStrictFloat(const json& val, float& out, const std::string& field, ops:
     return true;
 }
 
+// Parses a non-negative integer JSON value into size_t without implicit narrowing or coercion.
 bool readStrictSize(const json& val, size_t& out, const std::string& field, ops::OpError& err) {
     if (val.is_number_unsigned()) {
         const uint64_t u = val.get<uint64_t>();
@@ -150,6 +153,7 @@ bool readStrictSize(const json& val, size_t& out, const std::string& field, ops:
     return false;
 }
 
+// Parses an integer JSON value and verifies it lies within the inclusive range [min_v, max_v].
 bool readStrictIntRange(const json& val, int min_v, int max_v, int& out, const std::string& field,
                         ops::OpError& err) {
     if (val.is_number_unsigned()) {
@@ -177,6 +181,7 @@ bool readStrictIntRange(const json& val, int min_v, int max_v, int& out, const s
     return false;
 }
 
+// Parses a JSON string and rejects any embedded NUL characters.
 bool readStrictString(const json& val, std::string& out, const std::string& field,
                       ops::OpError& err) {
     if (!val.is_string()) {
@@ -191,6 +196,7 @@ bool readStrictString(const json& val, std::string& out, const std::string& fiel
     return true;
 }
 
+// Parses a strict JSON boolean without accepting numeric or string truthy values.
 bool readStrictBool(const json& val, bool& out, const std::string& field, ops::OpError& err) {
     if (!val.is_boolean()) {
         err = {"invalid_argument", field, "Expected a boolean."};
@@ -200,6 +206,7 @@ bool readStrictBool(const json& val, bool& out, const std::string& field, ops::O
     return true;
 }
 
+// Extracts a required string field from obj, optionally rejecting empty strings.
 bool requireString(const json& obj, const char* key, std::string& out, ops::OpError& err,
                    const std::string& field_override = "", bool non_empty = false) {
     const std::string field = field_override.empty() ? std::string(key) : field_override;
@@ -218,6 +225,7 @@ bool requireString(const json& obj, const char* key, std::string& out, ops::OpEr
     return true;
 }
 
+// Reads an optional float field from obj if present, leaving out unchanged when omitted.
 bool readOptFloat(const json& obj, const char* key, float& out, const std::string& prefix,
                   ops::OpError& err) {
     if (!obj.contains(key)) return true;
@@ -225,18 +233,22 @@ bool readOptFloat(const json& obj, const char* key, float& out, const std::strin
     return readStrictFloat(obj[key], out, field, err);
 }
 
+// Reads an optional boolean field from obj if present, leaving out unchanged when omitted.
 bool readOptBool(const json& obj, const char* key, bool& out, ops::OpError& err) {
     return !obj.contains(key) || readStrictBool(obj[key], out, key, err);
 }
 
+// Reads an optional string field from obj if present, leaving out unchanged when omitted.
 bool readOptString(const json& obj, const char* key, std::string& out, ops::OpError& err) {
     return !obj.contains(key) || readStrictString(obj[key], out, key, err);
 }
 
+// Reads an optional non-negative integer field from obj if present, leaving out unchanged.
 bool readOptSize(const json& obj, const char* key, size_t& out, ops::OpError& err) {
     return !obj.contains(key) || readStrictSize(obj[key], out, key, err);
 }
 
+// Reads an optional field from obj via reader into out, treating missing or null as unset.
 template <typename T, typename Reader>
 bool readOptNullable(const json& obj, const char* key, const std::string& field,
                      std::optional<T>& out, T val, Reader&& reader, ops::OpError& err) {
@@ -246,6 +258,7 @@ bool readOptNullable(const json& obj, const char* key, const std::string& field,
     return true;
 }
 
+// Reads a tri-state patch field from obj: omitted leaves unchanged, null clears, value sets.
 template <typename T, typename Reader>
 bool readOptionalPatch(const json& obj, const char* key, const std::string& field,
                        ops::OptionalPatch<T>& out, T val, Reader&& reader, ops::OpError& err) {
@@ -259,6 +272,7 @@ bool readOptionalPatch(const json& obj, const char* key, const std::string& fiel
     return true;
 }
 
+// Parses a 3-element JSON array of finite floats [x, y, z] into a Vector3.
 bool readVec3(const json& val, Vector3& out, const std::string& field, ops::OpError& err) {
     if (!val.is_array() || val.size() != 3) {
         err = {"invalid_argument", field, "Expected a 3-element numeric array [x, y, z]."};
@@ -269,6 +283,7 @@ bool readVec3(const json& val, Vector3& out, const std::string& field, ops::OpEr
            readStrictFloat(val[2], out.z, field + "[2]", err);
 }
 
+// Parses a 4-element JSON array of finite floats [r, g, b, a] into a Vector4.
 bool readVec4(const json& val, Vector4& out, const std::string& field, ops::OpError& err) {
     if (!val.is_array() || val.size() != 4) {
         err = {"invalid_argument", field, "Expected a 4-element numeric array [r, g, b, a]."};
@@ -280,10 +295,12 @@ bool readVec4(const json& val, Vector4& out, const std::string& field, ops::OpEr
            readStrictFloat(val[3], out.w, field + "[3]", err);
 }
 
+// Parses a 3-element axis direction vector [x, y, z] into a urdf::Axis.
 bool readAxis(const json& val, urdf::Axis& out, const std::string& field, ops::OpError& err) {
     return readVec3(val, out.xyz, field, err);
 }
 
+// Parses a URDF origin object {xyz?, rpy?} in meters and radians, defaulting unset fields to 0.
 bool readOrigin(const json& val, urdf::Origin& out, const std::string& field, ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"xyz", "rpy"}, field)) {
         err = *unk;
@@ -295,6 +312,7 @@ bool readOrigin(const json& val, urdf::Origin& out, const std::string& field, op
     return true;
 }
 
+// Parses a discriminated URDF geometry object (box, cylinder, sphere, or mesh).
 bool readGeometry(const json& val, urdf::Geometry& out, const std::string& field,
                   ops::OpError& err) {
     if (!val.is_object()) {
@@ -377,6 +395,7 @@ bool readGeometry(const json& val, urdf::Geometry& out, const std::string& field
     return false;
 }
 
+// Parses a symmetric 3x3 inertia tensor object {ixx, iyy, izz, ixy, ixz, iyz} in kg*m^2.
 bool readInertia(const json& val, urdf::Inertia& out, const std::string& field, ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"ixx", "iyy", "izz", "ixy", "ixz", "iyz"}, field)) {
         err = *unk;
@@ -391,6 +410,7 @@ bool readInertia(const json& val, urdf::Inertia& out, const std::string& field, 
            readOptFloat(val, "iyz", out.iyz, field, err);
 }
 
+// Parses a URDF inertial object {origin?, mass?, inertia?}.
 bool readInertial(const json& val, urdf::Inertial& out, const std::string& field,
                   ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"origin", "mass", "inertia"}, field)) {
@@ -409,6 +429,7 @@ bool readInertial(const json& val, urdf::Inertial& out, const std::string& field
     return true;
 }
 
+// Parses a complete URDF visual spec {name?, origin?, geometry?, material?}; defaults to box.
 bool readVisualFull(const json& val, urdf::Visual& out, const std::string& field,
                     ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"name", "origin", "geometry", "material"}, field)) {
@@ -430,6 +451,7 @@ bool readVisualFull(const json& val, urdf::Visual& out, const std::string& field
     return true;
 }
 
+// Parses a complete URDF collision spec {name?, origin?, geometry?}; defaults geometry to box.
 bool readCollisionFull(const json& val, urdf::Collision& out, const std::string& field,
                        ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"name", "origin", "geometry"}, field)) {
@@ -449,6 +471,7 @@ bool readCollisionFull(const json& val, urdf::Collision& out, const std::string&
     return true;
 }
 
+// Parses a URDF joint limit object {lower?, upper?, effort?, velocity?}.
 bool readLimit(const json& val, urdf::Limit& out, const std::string& field, ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"lower", "upper", "effort", "velocity"}, field)) {
         err = *unk;
@@ -468,6 +491,7 @@ bool readLimit(const json& val, urdf::Limit& out, const std::string& field, ops:
     return true;
 }
 
+// Parses a URDF joint dynamics object {damping?, friction?}.
 bool readDynamics(const json& val, urdf::Dynamics& out, const std::string& field,
                   ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"damping", "friction"}, field)) {
@@ -479,6 +503,7 @@ bool readDynamics(const json& val, urdf::Dynamics& out, const std::string& field
            readOptFloat(val, "friction", out.friction, field, err);
 }
 
+// Parses a URDF mimic joint specification {joint, multiplier?, offset?}.
 bool readMimic(const json& val, urdf::Mimic& out, const std::string& field, ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"joint", "multiplier", "offset"}, field)) {
         err = *unk;
@@ -490,6 +515,7 @@ bool readMimic(const json& val, urdf::Mimic& out, const std::string& field, ops:
            readOptFloat(val, "offset", out.offset, field, err);
 }
 
+// Parses a URDF joint calibration object {rising?, falling?}.
 bool readCalibration(const json& val, urdf::Calibration& out, const std::string& field,
                      ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"rising", "falling"}, field)) {
@@ -501,6 +527,7 @@ bool readCalibration(const json& val, urdf::Calibration& out, const std::string&
            readOptFloat(val, "falling", out.falling, field, err);
 }
 
+// Parses a URDF safety_controller object {k_velocity?, k_position?, soft_*_limit?}.
 bool readSafetyController(const json& val, urdf::SafetyController& out, const std::string& field,
                           ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(
@@ -516,20 +543,26 @@ bool readSafetyController(const json& val, urdf::SafetyController& out, const st
 }
 
 // Serialization helpers (returning null for non-finite floats instead of fabricating 0).
+
+// Converts a float to a JSON number, or null if NaN/Inf so non-finite values are not hidden.
 json numOrNull(float v) { return std::isfinite(v) ? json(static_cast<double>(v)) : json(nullptr); }
 
+// Serializes a Vector3 as a 3-element JSON array [x, y, z].
 json vec3ToJson(const Vector3& v) {
     return json::array({numOrNull(v.x), numOrNull(v.y), numOrNull(v.z)});
 }
 
+// Serializes a Vector4 as a 4-element JSON array [r, g, b, a].
 json vec4ToJson(const Vector4& v) {
     return json::array({numOrNull(v.x), numOrNull(v.y), numOrNull(v.z), numOrNull(v.w)});
 }
 
+// Serializes a urdf::Origin as {xyz, rpy} in meters and radians.
 json originToJson(const urdf::Origin& o) {
     return json{{"xyz", vec3ToJson(o.xyz)}, {"rpy", vec3ToJson(o.rpy)}};
 }
 
+// Serializes a urdf::Geometry variant as a discriminated JSON object (or null if empty).
 json geometryToJson(const urdf::Geometry& geom) {
     if (const auto* b = geom.as<urdf::Box>()) {
         return json{{"type", "box"}, {"size", vec3ToJson(b->size)}};
@@ -551,6 +584,7 @@ json geometryToJson(const urdf::Geometry& geom) {
     return nullptr;
 }
 
+// Serializes a urdf::Inertial (origin, mass, and 6 inertia tensor components).
 json inertialToJson(const urdf::Inertial& in) {
     return json{
         {"origin", originToJson(in.origin)},
@@ -565,6 +599,7 @@ json inertialToJson(const urdf::Inertial& in) {
     };
 }
 
+// Serializes a urdf::Visual with nullable name, origin, and material fields.
 json visualToJson(const urdf::Visual& v) {
     json j;
     j["name"] = v.name ? json(*v.name) : json(nullptr);
@@ -574,6 +609,7 @@ json visualToJson(const urdf::Visual& v) {
     return j;
 }
 
+// Serializes a urdf::Collision with nullable name and origin fields.
 json collisionToJson(const urdf::Collision& c) {
     json j;
     j["name"] = c.name ? json(*c.name) : json(nullptr);
@@ -582,6 +618,7 @@ json collisionToJson(const urdf::Collision& c) {
     return j;
 }
 
+// Serializes a link node including topology, inertial, visuals, collisions, and world pose.
 json linkToJson(const urdf::LinkNodePtr& ln) {
     json visuals = json::array();
     for (const auto& v : ln->link.visual) visuals.push_back(visualToJson(v));
@@ -608,6 +645,7 @@ json linkToJson(const urdf::LinkNodePtr& ln) {
     };
 }
 
+// Serializes a joint node including type, connectivity, current q, and optional URDF blocks.
 json jointToJson(const urdf::JointNodePtr& jn) {
     const urdf::Joint& jt = jn->joint;
     json j;
@@ -643,6 +681,7 @@ json jointToJson(const urdf::JointNodePtr& jn) {
     return j;
 }
 
+// Serializes a global urdf::Material entry with RGBA and raw/resolved texture paths.
 json materialToJson(const urdf::Material& m) {
     return json{
         {"name", m.name},
@@ -653,6 +692,7 @@ json materialToJson(const urdf::Material& m) {
     };
 }
 
+// Recursively serializes the kinematic tree rooted at link with per-node summary counts.
 json buildTreeNodeJson(const urdf::LinkNodePtr& link) {
     json children = json::array();
     for (const auto& jn : link->children) {
@@ -673,6 +713,7 @@ json buildTreeNodeJson(const urdf::LinkNodePtr& link) {
     };
 }
 
+// Serializes an ops::TransformInfo as xyz, rpy, and a row-major 4x4 homogeneous matrix.
 json transformToJson(const ops::TransformInfo& tf) {
     const Matrix& m = tf.matrix;
     return json{
@@ -688,6 +729,7 @@ json transformToJson(const ops::TransformInfo& tf) {
     };
 }
 
+// Serializes an ops::BoundsInfo axis-aligned bounding box and skipped-geometry diagnostics.
 json boundsToJson(const ops::BoundsInfo& b) {
     return json{
         {"valid", b.valid},
@@ -699,6 +741,7 @@ json boundsToJson(const ops::BoundsInfo& b) {
     };
 }
 
+// Serializes clone/mirror subtree results including root names and old->new name maps.
 json subtreeResultToJson(const urdf::SubtreeCloneResult& sr) {
     return json{
         {"root_joint", sr.joint ? json(sr.joint->joint.name) : json(nullptr)},
@@ -709,20 +752,24 @@ json subtreeResultToJson(const urdf::SubtreeCloneResult& sr) {
     };
 }
 
+// Returns the active document ID from hooks, or an empty string in headless mode.
 std::string getDocId(const ExecutionHooks& hooks) {
     return hooks.get_document_id ? hooks.get_document_id() : std::string{};
 }
 
+// Returns the current document revision from hooks, falling back to undo history revision.
 uint64_t getDocRev(const ops::EditContext& ctx, const ExecutionHooks& hooks) {
     if (hooks.get_document_revision) return hooks.get_document_revision();
     return ctx.history ? ctx.history->revision() : 0;
 }
 
+// Returns the active robot's pose revision counter (0 if no robot is loaded).
 uint64_t getPoseRev(const ops::EditContext& ctx, const ExecutionHooks& hooks) {
     const urdf::RobotPtr active = hooks.get_active_robot ? hooks.get_active_robot() : ctx.robot;
     return active ? active->poseRevision() : 0;
 }
 
+// Builds a standard protocol success response envelope containing result and revision metadata.
 json makeOkEnvelope(const std::string& id, const std::string& cmd, bool changed, json result,
                     const std::vector<std::string>& warnings, const ops::EditContext& ctx,
                     const ExecutionHooks& hooks) {
@@ -740,6 +787,7 @@ json makeOkEnvelope(const std::string& id, const std::string& cmd, bool changed,
     return env;
 }
 
+// Builds a standard protocol error response envelope with code, optional field, and revisions.
 json makeErrEnvelope(const std::string& id, const std::string& cmd, const std::string& code,
                      const std::string& message, const std::string& field,
                      const std::string& doc_id, uint64_t doc_rev, uint64_t pose_rev,
@@ -761,15 +809,22 @@ json makeErrEnvelope(const std::string& id, const std::string& cmd, const std::s
     return env;
 }
 
-// Dispatches a single already-parsed command + args object.
+// Internal outcome of executing one parsed command before wrapping in a protocol envelope.
 struct SingleResult {
+    // True when the command succeeded; false populates error.
     bool ok = false;
+    // True when the command mutated robot, document, or viewport state.
     bool changed = false;
+    // Command-specific JSON result payload (may also hold partial batch results on failure).
     json result;
+    // Structured error details populated when ok == false.
     ops::OpError error;
+    // Non-fatal warnings emitted during command execution.
     std::vector<std::string> warnings;
 };
 
+// Dispatches a single already-parsed command + args object against ctx and hooks.
+// Rejects nested "batch" commands when in_batch is true.
 SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditContext& ctx,
                             const ExecutionHooks& hooks, bool in_batch) {
     SingleResult out;

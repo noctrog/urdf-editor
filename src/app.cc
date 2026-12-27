@@ -25,11 +25,13 @@
 #include <thread>
 
 namespace {
+// Set by POSIX termination signals to stop the headless event loop cleanly.
 volatile std::sig_atomic_t g_headless_stop_requested = 0;
+// Async-signal-safe SIGINT/SIGTERM handler requesting headless loop shutdown.
 void handleHeadlessStopSignal(int /*signum*/) { g_headless_stop_requested = 1; }
 }  // namespace
 
-// Window defaults
+// Initial window dimensions (logical pixels), frame-rate cap, and SSAA scale factor.
 constexpr int kDefaultScreenWidth = 1200;
 constexpr int kDefaultScreenHeight = 800;
 constexpr int kTargetFps = 120;

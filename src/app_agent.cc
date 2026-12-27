@@ -15,6 +15,7 @@ namespace {
 
 using json = nlohmann::json;
 
+// Builds a failed agent::HookResult with a structured error code, message, and optional field.
 agent::HookResult hookErr(std::string code, std::string msg, std::string field = "") {
     agent::HookResult hr;
     hr.ok = false;
@@ -24,6 +25,7 @@ agent::HookResult hookErr(std::string code, std::string msg, std::string field =
     return hr;
 }
 
+// Builds a successful agent::HookResult by serializing payload to JSON.
 agent::HookResult hookOk(const json& payload, bool changed = false,
                          std::vector<std::string> warnings = {}) {
     agent::HookResult hr;

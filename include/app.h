@@ -28,6 +28,10 @@
 class App {
    public:
     // Creates an application configured from the process command-line arguments.
+    //
+    // Args:
+    //   argc: Argument count passed to main().
+    //   argv: Argument vector supporting an optional file path, --agent-bridge, --headless, and -v.
     App(int argc, char* argv[]);
     ~App() = default;
 
@@ -48,6 +52,7 @@ class App {
     void drawMenu();
     // Draws the robot scene into the supplied viewport rectangle (interactive viewport pass).
     void drawScene(Rectangle viewport);
+    // Local aliases for scene renderer types used by viewport and capture passes.
     using SceneRenderParams = render::SceneRenderParams;
     using CameraPreset = render::CameraPreset;
     using SceneFramebuffer = render::SceneFramebuffer;
@@ -145,8 +150,17 @@ class App {
     // Loads a URDF or .xacro file from path, showing an error modal without clobbering state.
     void loadFile(const std::string& path);
     // Parses (and optionally xacro-expands) a document from disk and activates it on success.
-    // When error_out is non-null, load errors are written to *error_out without touching GUI
-    // reload-status banners or opening error modals.
+    //
+    // Args:
+    //   path: Filesystem path to the .urdf/.xml or .xacro file.
+    //   is_xacro: When true, runs xacro expansion before parsing the resulting URDF XML.
+    //   xacro_args: Optional (name, value) overrides forwarded to xacro.
+    //   silent_errors: When true, records errors in the status bar instead of opening a modal.
+    //   record_recent: When true, adds the loaded path to the persisted recent-files list.
+    //   error_out: Optional destination for error text; suppresses GUI banners/modals when set.
+    //
+    // Returns:
+    //   True if the document loaded and became active, false otherwise.
     bool loadDocumentFromDisk(
         const std::string& path, bool is_xacro,
         const std::vector<std::pair<std::string, std::string>>& xacro_args = {},
@@ -218,61 +232,88 @@ class App {
     // Draws inspector controls for collision element i on link_node.
     void menuPropertiesCollisions(const urdf::LinkNodePtr& link_node, int i);
 
+    // Layout and widget bounds (logical pixels, except kPrismaticDefaultRange in meters).
     static constexpr float kMinSidePanelWidth = 220.0F;
     static constexpr float kMinViewportWidth = 100.0F;
     static constexpr float kStatusBarHeight = 24.0F;
+    // Default half-range in meters for unbounded prismatic joint sliders and axis overlays.
     static constexpr float kPrismaticDefaultRange = 1.0F;
 
-    // Declare robot_ before command_buffer_ so commands referencing robot_ destroy first.
+    // Active robot model (declared before command_buffer_ so commands referencing robot_ destroy
+    // first).
     std::shared_ptr<urdf::Robot> robot_;
+    // Undo/redo command history and dirty save-point state for robot_.
     CommandBuffer command_buffer_;
 
+    // Active 3D viewport camera (Z-up, perspective or orthographic).
     Camera camera_{};
+    // Shared lighting shader bound to visual and collision geometry models.
     Shader shader_{};
+    // Screen-space stencil outline shader highlighting the selected link.
     Shader outline_shader_{};
+    // Cached uniform locations in outline_shader_ (-1 if not found).
     int outline_loc_width_ = -1;
     int outline_loc_viewport_ = -1;
     int outline_loc_color_ = -1;
     int outline_loc_center_ = -1;
 
+    // RAII guard initializing Native File Dialog for the application lifetime.
     NFD::Guard nfdguard_;
 
+    // Off-screen framebuffer for the interactive 3D viewport (optionally 2x supersampled).
     SceneFramebuffer scene_fb_;
+    // Dedicated off-screen framebuffer for Agent IPC headless and snapshot renders.
     SceneFramebuffer capture_fb_;
+    // True when the mouse cursor is over the 3D viewport and outside its overlay HUD.
     bool viewport_hovered_{false};
+    // True while a middle-mouse-button camera orbit or pan drag is active.
     bool camera_mmb_dragging_{false};
+    // Screen-space bounding rectangle of the top-right viewport camera HUD for hit masking.
     Rectangle viewport_hud_rect_{};
 
-    bool bShowGrid_;
-    bool bGizmoSnap_{false};
-    bool bSupersampling_{true};
-    bool bShowVisuals_{true};
-    bool bXRayVisuals_{false};
-    bool bShowCollisions_{true};
-    bool bShowLinkFrames_{false};
-    bool bShowInertials_{false};
-    bool bShowValidation_{false};
-    bool bShowJointStates_{false};
-    bool bShowXmlPreview_{false};
-    bool bDisplayDegrees_{false};
-    bool bCheckSelfCollisions_{false};
-    bool bWindowShouldClose_;
+    // Viewport display, panel visibility, and interaction toggles.
+    bool bShowGrid_;                // Draws the reference ground grid.
+    bool bGizmoSnap_{false};        // Snaps gizmo translation/rotation to fixed increments.
+    bool bSupersampling_{true};     // Renders the 3D viewport at 2x resolution for AA.
+    bool bShowVisuals_{true};       // Renders link visual geometry meshes.
+    bool bXRayVisuals_{false};      // Draws link visuals semi-transparently.
+    bool bShowCollisions_{true};    // Renders link collision geometry meshes.
+    bool bShowLinkFrames_{false};   // Draws RGB coordinate axes at each link's world frame.
+    bool bShowInertials_{false};    // Draws center-of-mass markers and inertia ellipsoids.
+    bool bShowValidation_{false};   // Shows the floating Validation window.
+    bool bShowJointStates_{false};  // Shows the floating Joint States / Pose window.
+    bool bShowXmlPreview_{false};   // Shows the floating live URDF XML Preview window.
+    bool bDisplayDegrees_{false};   // Displays angles in degrees (internal state stays radians).
+    bool bCheckSelfCollisions_{false};  // Enables live self-collision detection and highlighting.
+    bool bWindowShouldClose_;           // Signals the main event loop to terminate cleanly.
+    // Measured height of the main menu bar in logical pixels, updated each frame.
     int menubar_height_{0};
+    // Current width of the drag-resizable left sidebar in logical pixels.
     float side_panel_width_{350.0F};
+    // Inline validation error for the active link/joint rename input.
     std::string rename_error_;
+    // Validation error shown in the Materials editor for invalid material renames.
     std::string material_rename_error_;
+    // Error message from the most recent failed auto-inertia calculation.
     std::string inertial_error_;
+    // Non-fatal warning (e.g. overlapping geometries) from the last auto-inertia calculation.
     std::string inertial_warning_;
 
     // Tracks an active rename InputText draft so unmounting it (clicking another tree node,
     // clicking the 3D viewport, collapsing a material header, or saving/closing) still commits.
     struct PendingRename {
+        // ImGui item ID of the active rename widget (0 when no rename is tracked).
         uint32_t widget_id = 0;
+        // Entity (link, joint, or material name) targeted by the in-progress rename.
         RenameTarget target;
+        // Latest uncommitted text buffer contents.
         std::string draft;
+        // Set during drawSideMenu() to detect when the active widget unmounts mid-edit.
         bool seen_this_frame = false;
 
+        // Returns true if an uncommitted rename edit is currently tracked.
         bool active() const { return widget_id != 0; }
+        // Discards any tracked rename state and resets widget_id to 0.
         void clear() {
             widget_id = 0;
             target.emplace<std::monostate>();
@@ -280,12 +321,17 @@ class App {
             seen_this_frame = false;
         }
     };
+    // In-progress rename draft waiting for commit on Enter, blur, or widget unmount.
     PendingRename pending_rename_;
 
+    // Null-terminated case-insensitive substring filter for the robot hierarchy tree.
     char tree_filter_[128] = {};
 
+    // Tree node currently hovered in the 3D viewport or robot tree, if any.
     urdf::TreeNodePtr hovered_node_;
+    // Currently selected link or joint node in the editor, if any.
     urdf::TreeNodePtr selected_node_;
+    // Selected link sub-element origin (visual, collision, or inertial) targeted by the 3D gizmo.
     urdf::OriginRef selected_origin_ref_;
 
     // Encodes a requested properties tab: -1 is none, 0..N-1 are visuals,
@@ -293,61 +339,72 @@ class App {
     int pending_tab_ = -1;
 
     // Modal dialog payloads; at most one modal may be active at a time.
+    // Displays validation errors/warnings before completing a pending save.
     struct ValidationModal {
         static constexpr const char* kTitle = "Validation###ValidationModal";
-        std::string save_path;
-        std::vector<urdf::ValidationMessage> messages;
+        std::string save_path;                          // Target path for "Save anyway".
+        std::vector<urdf::ValidationMessage> messages;  // Errors and warnings to display.
     };
+    // Confirms discarding unsaved document edits before executing a deferred action.
     struct DiscardModal {
         static constexpr const char* kTitle = "Unsaved Changes";
-        std::function<void()> action;
+        std::function<void()> action;  // Deferred callback run if the user confirms Discard.
     };
+    // Displays a URDF or xacro load failure, with an optional xacro install command copy button.
     struct LoadErrorModal {
         static constexpr const char* kTitle = "Load Error";
-        std::string message;
-        bool missing_xacro = false;
-        double copied_until = 0.0;
+        std::string message;         // Human-readable load or expansion error details.
+        bool missing_xacro = false;  // True when xacro was not found in PATH.
+        double copied_until = 0.0;   // GetTime() deadline for the "Copied!" feedback badge.
     };
+    // Displays an I/O failure message when exporting a URDF file fails.
     struct SaveErrorModal {
         static constexpr const char* kTitle = "Save Error";
-        std::string message;
+        std::string message;  // Human-readable write error details.
     };
+    // Editable state for one <xacro:arg> row inside XacroArgsModal.
     struct XacroArgRow {
-        std::string name;
-        std::string original_default;
-        std::string current_value;
-        bool has_default = false;
+        std::string name;              // Argument name from <xacro:arg name="..."/>.
+        std::string original_default;  // Default string parsed from the .xacro file.
+        std::string current_value;     // User-edited override value.
+        bool has_default = false;      // True if the declaration specified a default attribute.
     };
+    // Prompts for <xacro:arg> overrides before expanding and opening a .xacro file.
     struct XacroArgsModal {
         static constexpr const char* kTitle = "Xacro Arguments";
-        std::string path;
-        std::vector<XacroArgRow> args;
+        std::string path;               // Path to the .xacro file pending expansion.
+        std::vector<XacroArgRow> args;  // Discovered arguments and their editable values.
     };
+    // Configures mirror plane and name replacement options for MirrorSubtreeCommand.
     struct MirrorModal {
         static constexpr const char* kTitle = "Mirror Subtree";
-        urdf::LinkNodePtr source_link;
-        urdf::MirrorAxis axis = urdf::MirrorAxis::kY;
-        std::string find_str;
-        std::string replace_str;
-        bool mirror_mesh_scale = true;
-        bool custom_naming = false;
+        urdf::LinkNodePtr source_link;                 // Non-root subtree root to mirror.
+        urdf::MirrorAxis axis = urdf::MirrorAxis::kY;  // Mirror plane normal in parent link frame.
+        std::string find_str;                          // Substring matched in link/joint names.
+        std::string replace_str;                       // Replacement string for mirrored names.
+        bool mirror_mesh_scale = true;                 // Negates mesh scale along the mirror axis.
+        bool custom_naming = false;                    // Suppresses auto-suggested find/replace.
     };
+    // Displays application description, credits, and viewport camera controls.
     struct AboutModal {
         static constexpr const char* kTitle = "About URDF Editor";
     };
 
+    // Variant holding the active modal payload, or std::monostate when no modal is open.
     using ModalState = std::variant<std::monostate, ValidationModal, DiscardModal, LoadErrorModal,
                                     SaveErrorModal, XacroArgsModal, MirrorModal, AboutModal>;
+    // Active modal dialog state rendered by drawActiveModal().
     ModalState active_modal_;
+    // True on the frame a modal is queued so ImGui::OpenPopup() is called once.
     bool modal_needs_open_ = false;
 
     // Cached live URDF XML preview state invalidated on robot/revision/Save-As changes.
     struct XmlPreviewCache {
-        std::string xml;
-        const urdf::Robot* robot = nullptr;
-        uint64_t revision = 0;
-        size_t line_count = 0;
-        double copied_until = 0.0;
+        std::string xml;                     // Cached exported URDF XML document.
+        const urdf::Robot* robot = nullptr;  // Non-owning pointer to the source robot instance.
+        uint64_t revision = 0;               // Command revision at which xml was exported.
+        size_t line_count = 0;               // Line count of xml shown in the preview header.
+        double copied_until = 0.0;           // GetTime() deadline for the "Copied!" feedback badge.
 
         // Re-exports XML and recounts lines immediately for active_robot at command_revision.
         void refresh(const urdf::Robot& active_robot, uint64_t command_revision);
@@ -359,14 +416,16 @@ class App {
 
     // Cached robot summary statistics and self-collision results keyed by robot and revisions.
     struct AnalysisCache {
-        urdf::RobotStats stats;
-        std::vector<urdf::SelfCollisionPair> self_collisions;
+        urdf::RobotStats stats;                                // Link/joint/DOF/mass/bounds stats.
+        std::vector<urdf::SelfCollisionPair> self_collisions;  // Intersecting link pairs.
+        // Labels of collision geometries that could not be evaluated during self-collision checks.
         std::vector<std::string> skipped_collision_geometries;
+        // Non-owning link pointers currently participating in at least one self-collision.
         std::set<const urdf::LinkNode*> colliding_links;
-        const urdf::Robot* robot = nullptr;
-        uint64_t cmd_rev = 0;
-        uint64_t pose_rev = 0;
-        bool checked_collisions = false;
+        const urdf::Robot* robot = nullptr;  // Non-owning pointer to the analyzed robot instance.
+        uint64_t cmd_rev = 0;                // Command revision at last refresh.
+        uint64_t pose_rev = 0;               // Robot pose revision at last refresh.
+        bool checked_collisions = false;     // True if self-collision data is up to date.
 
         // Clears cached stats, self-collision pairs, and colliding link handles.
         void clear();
@@ -377,15 +436,18 @@ class App {
 
     // Joint sweep animation and named pose presets state for the active document.
     struct PoseSessionState {
-        bool sweep_active = false;
-        float sweep_phase = 0.0F;
-        float sweep_speed = 1.0F;
+        bool sweep_active = false;  // True while sinusoidal joint-limit sweep is running.
+        float sweep_phase = 0.0F;   // Current sweep phase angle in radians, wrapped to [0, 2*pi).
+        float sweep_speed = 1.0F;   // Animation speed multiplier for joint sweep.
+        // In-session named pose presets mapping pose name -> (joint name -> joint position q).
         std::map<std::string, std::map<std::string, float>> saved_poses;
-        std::string new_pose_name;
-        std::string feedback_msg;
-        double feedback_until = 0.0;
+        std::string new_pose_name;    // Input buffer for saving a new named pose preset.
+        std::string feedback_msg;     // Transient feedback text for YAML/preset operations.
+        double feedback_until = 0.0;  // GetTime() deadline until which feedback_msg is shown.
 
+        // Halts any active joint-limit sweep animation.
         void stopSweep() { sweep_active = false; }
+        // Clears sweep state, saved pose presets, and transient feedback for a new document.
         void resetForNewDocument() {
             sweep_active = false;
             sweep_phase = 0.0F;
@@ -394,15 +456,18 @@ class App {
             feedback_msg.clear();
             feedback_until = 0.0;
         }
+        // Records a transient status message visible until now + duration_sec.
         void setFeedback(std::string msg, double now, double duration_sec = 2.0) {
             feedback_msg = std::move(msg);
             feedback_until = now + duration_sec;
         }
+        // Returns true if feedback_msg is non-empty and has not expired at timestamp now.
         bool hasVisibleFeedback(double now) const {
             return !feedback_msg.empty() && now < feedback_until;
         }
     };
 
+    // Cached XML preview, robot analysis metrics, and interactive pose session state.
     XmlPreviewCache xml_preview_;
     AnalysisCache analysis_;
     PoseSessionState poses_;
@@ -410,8 +475,11 @@ class App {
     // Active document paths, xacro origin, file-watch state, and reload status grouped so
     // document transitions (New / Open / Reload / Save As) reset or update state atomically.
     struct DocumentState {
+        // Normalized absolute path of the active writable .urdf file (empty if untitled/xacro).
         std::string file_path;
+        // Normalized absolute path of the source .xacro file when loaded via xacro expansion.
         std::string xacro_source;
+        // (name, value) overrides forwarded to xacro when expanding xacro_source.
         std::vector<std::pair<std::string, std::string>> xacro_args;
 
         // Timestamp of the version last loaded into or saved from this editor (used for save
@@ -419,38 +487,52 @@ class App {
         std::optional<std::filesystem::file_time_type> disk_sync_mtime;
         // Timestamp last observed by the Auto-Reload file watcher.
         std::optional<std::filesystem::file_time_type> watched_mtime;
+        // File timestamp that last failed auto-reload (scopes bounded retry backoff).
         std::optional<std::filesystem::file_time_type> failed_reload_mtime;
+        // Number of consecutive failed auto-reload attempts for failed_reload_mtime.
         int failed_reload_attempts = 0;
+        // Earliest GetTime() timestamp allowed for the next retry on failed_reload_mtime.
         double next_auto_reload_retry = 0.0;
+        // Last GetTime() timestamp when pollAutoReload() queried the file's mtime.
         double last_auto_reload_poll = 0.0;
 
+        // Status or error message for the most recent reload attempt.
         std::string reload_status_msg;
+        // True when reload_status_msg is a persistent error rather than a transient notice.
         bool reload_status_is_error = false;
+        // GetTime() deadline for transient reload success notices (0 for persistent errors).
         double reload_status_until = 0.0;
 
+        // Returns file_path if set, otherwise xacro_source (empty for unsaved untitled robots).
         const std::string& activeDiskPath() const {
             return !file_path.empty() ? file_path : xacro_source;
         }
+        // Returns true if the document was expanded from a .xacro file and not yet saved as .urdf.
         bool isExpandedXacro() const { return !xacro_source.empty() && file_path.empty(); }
+        // Clears auto-reload failure tracking and retry backoff timers.
         void resetAutoReloadBackoff() {
             failed_reload_mtime.reset();
             failed_reload_attempts = 0;
             next_auto_reload_retry = 0.0;
         }
+        // Displays a transient "Reloaded" status badge until now + duration_sec.
         void setReloadSuccess(double now, double duration_sec = 2.5) {
             reload_status_msg = "Reloaded";
             reload_status_is_error = false;
             reload_status_until = now + duration_sec;
         }
+        // Records a persistent reload error message shown until cleared by a successful load.
         void setReloadError(std::string message) {
             reload_status_msg = std::move(message);
             reload_status_is_error = true;
             reload_status_until = 0.0;
         }
+        // Returns true if a reload status or error badge should be displayed at timestamp now.
         bool hasVisibleReloadStatus(double now) const {
             return !reload_status_msg.empty() &&
                    (reload_status_is_error || now < reload_status_until);
         }
+        // Returns a human-readable document label for the window title bar.
         std::string displayName() const {
             if (!file_path.empty()) {
                 return std::filesystem::path(file_path).filename().string();
@@ -462,44 +544,60 @@ class App {
         }
     };
 
-    // Tracks startup CLI path, active document state, user auto-reload preference, and history.
-    std::string initial_file_path_;
-    bool start_agent_bridge_{false};
-    bool headless_{false};
-    int exit_code_{0};
-    bool window_initialized_{false};
-    bool rlimgui_initialized_{false};
-    bool gizmo_initialized_{false};
-    bool gestures_installed_{false};
-    std::unique_ptr<ipc::BridgeServer> agent_bridge_;
-    std::string agent_bridge_error_;
-    std::string document_id_;
-    uint64_t doc_meta_revision_ = 0;
+    // Startup CLI path, runtime initialization flags, IPC bridge, document state, and MRU history.
+    std::string initial_file_path_;    // Optional file path passed on the CLI to open at boot.
+    bool start_agent_bridge_{false};   // Starts the local Agent IPC bridge on startup if true.
+    bool headless_{false};             // Runs hidden GL context + IPC loop without GUI/ImGui.
+    int exit_code_{0};                 // Process exit code (non-zero on startup failure).
+    bool window_initialized_{false};   // True once raylib/GLFW window creation succeeded.
+    bool rlimgui_initialized_{false};  // True once rlImGuiSetup() succeeded.
+    bool gizmo_initialized_{false};    // True once rgizmo_create() succeeded.
+    bool gestures_installed_{false};   // True while native platform gesture monitors are active.
+    std::unique_ptr<ipc::BridgeServer> agent_bridge_;  // Local NDJSON IPC server when enabled.
+    std::string agent_bridge_error_;                   // Last startup error from agent_bridge_.
+    std::string document_id_;         // Random ID regenerated on every new/loaded document.
+    uint64_t doc_meta_revision_ = 0;  // Incremented on Save As path changes for IPC revisions.
+    // ImGui interaction snapshots captured during drawMenu() to guard IPC mutations in update().
     bool gui_item_active_last_frame_{false};
     bool gui_popup_open_last_frame_{false};
-    DocumentState doc_;
-    bool bAutoReload_{false};
-    std::string last_window_title_;
-    std::vector<std::string> recent_files_;
-    std::filesystem::path recent_files_path_;
+    DocumentState doc_;              // Active document paths, watch state, and reload status.
+    bool bAutoReload_{false};        // Auto-reloads active file on disk changes when clean.
+    std::string last_window_title_;  // Cached title to skip redundant SetWindowTitle() calls.
+    std::vector<std::string> recent_files_;    // MRU list of opened/saved URDF/xacro paths.
+    std::filesystem::path recent_files_path_;  // Disk location persisting recent_files_.
 
+    // Interactive 3D translation/rotation gizmo instance.
     RGizmo gizmo_{};
 
-    // Tracks active gizmo snap state across drag frames.
-    RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;
-    std::optional<urdf::Origin> gizmo_unsnapped_origin_;
-    bool prev_gizmo_snap_ = false;
+    // Tracks active gizmo drag and snap state across frames.
+    RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;    // Previous frame's gizmo state.
+    std::optional<urdf::Origin> gizmo_unsnapped_origin_;  // Continuous local origin during drag.
+    bool prev_gizmo_snap_ = false;                        // Snap active state from previous frame.
 
     // Enables or disables the local live Agent IPC bridge.
     void setAgentBridgeEnabled(bool enabled);
     // Polls the live Agent IPC bridge on the main thread and dispatches pending requests.
     void pollAgentBridge();
     // Handles one NDJSON request string from the live Agent IPC bridge.
+    //
+    // Args:
+    //   request_json: Single NDJSON request payload received over the IPC bridge.
+    //
+    // Returns:
+    //   Serialized NDJSON response payload.
     std::string handleAgentRequest(const std::string& request_json);
     // Returns the active document's combined monotonic revision (command history + Save As
     // changes).
     uint64_t effectiveDocumentRevision() const;
-    // Writes the active robot to path without opening GUI modals; returns false on failure.
+    // Writes the active robot to path without opening GUI modals.
+    //
+    // Args:
+    //   path: Destination .urdf filesystem path.
+    //   allow_replace: When false, fails atomically if path already exists on disk.
+    //   already_exists_out: Optional flag set to true if write failed due to an existing file.
+    //
+    // Returns:
+    //   True if export succeeded and document/save-point state was updated.
     bool writeRobotToPathSilent(const std::string& path, bool allow_replace = true,
                                 bool* already_exists_out = nullptr);
 

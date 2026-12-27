@@ -16,18 +16,26 @@ namespace ops {
 
 namespace {
 
+// Returns true if `v` is neither NaN nor infinite.
 bool isFinite(float v) { return std::isfinite(v); }
+// Returns true if `v` is finite and strictly greater than zero.
 bool isPositiveFinite(float v) { return std::isfinite(v) && v > 0.0F; }
+// Returns true if `v` is finite and representable without overflow in float32.
 bool fitsFloat(double v) { return std::isfinite(v) && std::abs(v) <= static_cast<double>(FLT_MAX); }
+// Returns true if all three components of `v` are finite.
 bool isFiniteVec3(const Vector3& v) { return isFinite(v.x) && isFinite(v.y) && isFinite(v.z); }
+// Returns true if all four components of `v` are finite.
 bool isFiniteVec4(const Vector4& v) {
     return isFinite(v.x) && isFinite(v.y) && isFinite(v.z) && isFinite(v.w);
 }
+// Returns true if all four RGBA channels in `c` are finite and within [0, 1].
 bool isValidRgba(const Vector4& c) {
     return isFiniteVec4(c) && c.x >= 0.0F && c.x <= 1.0F && c.y >= 0.0F && c.y <= 1.0F &&
            c.z >= 0.0F && c.z <= 1.0F && c.w >= 0.0F && c.w <= 1.0F;
 }
+// Returns true if both translation and orientation vectors of `o` are finite.
 bool isFiniteOrigin(const urdf::Origin& o) { return isFiniteVec3(o.xyz) && isFiniteVec3(o.rpy); }
+// Returns true if all 16 entries of matrix `m` are finite.
 bool isFiniteMatrix(const Matrix& m) {
     return isFinite(m.m0) && isFinite(m.m1) && isFinite(m.m2) && isFinite(m.m3) && isFinite(m.m4) &&
            isFinite(m.m5) && isFinite(m.m6) && isFinite(m.m7) && isFinite(m.m8) && isFinite(m.m9) &&
@@ -35,6 +43,7 @@ bool isFiniteMatrix(const Matrix& m) {
            isFinite(m.m14) && isFinite(m.m15);
 }
 
+// Validates a URDF-persisted identifier against character and byte-length rules.
 std::optional<OpError> validatePersistedName(const std::string& value, const std::string& field,
                                              const char* label, bool allow_empty = false,
                                              size_t max_bytes = kMaxPersistedNameBytes) {
@@ -104,6 +113,7 @@ std::optional<OpError> validateAndPrepareGeometry(urdf::Geometry& geom, const st
     return std::nullopt;
 }
 
+// Validates finite origin, positive mass, and finite non-negative diagonal inertia terms.
 std::optional<OpError> validateInertial(const urdf::Inertial& in, const std::string& field) {
     if (!isFiniteOrigin(in.origin)) {
         return OpError{"invalid_argument", field + ".origin",
@@ -126,6 +136,7 @@ std::optional<OpError> validateInertial(const urdf::Inertial& in, const std::str
     return std::nullopt;
 }
 
+// Validates joint limits: finite bounds, lower <= upper, and non-negative effort/velocity.
 std::optional<OpError> validateLimit(const urdf::Limit& lim, const std::string& field) {
     if (!isFinite(lim.lower) || !isFinite(lim.upper) || !isFinite(lim.effort) ||
         !isFinite(lim.velocity)) {
@@ -143,6 +154,7 @@ std::optional<OpError> validateLimit(const urdf::Limit& lim, const std::string& 
     return std::nullopt;
 }
 
+// Validates that a joint axis vector is finite and has non-zero length.
 std::optional<OpError> validateAxis(const urdf::Axis& ax, const std::string& field) {
     if (!isFiniteVec3(ax.xyz)) {
         return OpError{"invalid_argument", field, "Joint axis components must be finite."};
@@ -153,6 +165,7 @@ std::optional<OpError> validateAxis(const urdf::Axis& ax, const std::string& fie
     return std::nullopt;
 }
 
+// Validates that joint damping and friction parameters are finite.
 std::optional<OpError> validateDynamics(const urdf::Dynamics& dyn, const std::string& field) {
     if (!isFinite(dyn.damping) || !isFinite(dyn.friction)) {
         return OpError{"invalid_argument", field, "Joint dynamics values must be finite."};
@@ -160,6 +173,7 @@ std::optional<OpError> validateDynamics(const urdf::Dynamics& dyn, const std::st
     return std::nullopt;
 }
 
+// Validates mimic parameters, target joint existence, and absence of mimic cycles.
 std::optional<OpError> validateMimic(const urdf::Robot& robot, const std::string& joint_name,
                                      const urdf::Mimic& mim, const std::string& field) {
     if (mim.joint.empty()) {
@@ -209,16 +223,27 @@ bool areGeometryWorldBoundsFinite(const urdf::Geometry& geom,
     return true;
 }
 
+// Virtual edits overlaid onto a robot during read-only prospective kinematics validation.
 struct ProspectiveOverrides {
+    // Candidate joint coordinates keyed by joint name.
     std::map<std::string, float> q_overrides;
+    // Candidate mimic definitions keyed by joint name (std::nullopt clears mimic).
     std::map<std::string, std::optional<urdf::Mimic>> mimic_overrides;
+    // Non-owning pointer to a joint whose type, origin, or axis is being edited.
     const urdf::JointNode* edited_joint = nullptr;
+    // Replacement joint type for `edited_joint`, if changing.
     std::optional<urdf::Joint::Type> edited_type;
+    // Replacement optional origin for `edited_joint`, if changing.
     std::optional<std::optional<urdf::Origin>> edited_origin;
+    // Replacement optional axis for `edited_joint`, if changing.
     std::optional<std::optional<urdf::Axis>> edited_axis;
+    // Non-owning pointer to a joint being moved to a new parent link.
     const urdf::JointNode* reparented_joint = nullptr;
+    // Non-owning pointer to the destination parent link for `reparented_joint`.
     const urdf::LinkNode* reparent_new_parent = nullptr;
+    // Non-owning pointer to the parent link receiving a newly constructed joint.
     const urdf::LinkNode* added_parent = nullptr;
+    // Non-owning pointer to the newly constructed joint not yet attached to the tree.
     const urdf::JointNode* added_joint = nullptr;
 };
 
@@ -395,6 +420,7 @@ void collectOpaqueXmlWarnings(const urdf::Robot& robot, const std::string& token
     }
 }
 
+// Recursively collects all joint and link names in the subtree rooted at `root_joint`.
 void collectSubtreeNames(const urdf::JointNodePtr& root_joint, std::vector<std::string>& links,
                          std::vector<std::string>& joints) {
     if (!root_joint) return;
@@ -918,6 +944,7 @@ OpResult<AddJointResult> addJoint(EditContext& ctx, const AddJointSpec& spec) {
 
 namespace {
 
+// Executes a subtree deletion rooted at `joint_node`, collecting mimic and opaque XML warnings.
 OpResult<DeleteResult> deleteJointNode(EditContext& ctx, const urdf::JointNodePtr& joint_node) {
     DeleteResult out;
     out.root_joint = joint_node->joint.name;
@@ -1877,10 +1904,15 @@ OpResult<size_t> redoSteps(EditContext& ctx, size_t steps) {
 
 namespace {
 
+// Single 2D line segment in a glyph's normalized [0, 1] x [0, 1] coordinate box.
 struct StrokeSeg {
+    // Segment start X coordinate in [0, 1].
     float x0;
+    // Segment start Y coordinate in [0, 1].
     float y0;
+    // Segment end X coordinate in [0, 1].
     float x1;
+    // Segment end Y coordinate in [0, 1].
     float y1;
 };
 
@@ -2092,11 +2124,15 @@ bool glyphStrokes(char ch, std::vector<StrokeSeg>& out) {
     }
 }
 
+// Single URDF primitive and its local origin produced by compound shape expansion.
 struct ExpandedPart {
+    // Local transform of the primitive relative to the compound shape's frame.
     urdf::Origin origin;
+    // Standard URDF primitive geometry (Box, Cylinder, or Sphere).
     urdf::Geometry geometry;
 };
 
+// Expands a capsule specification into one Z-aligned cylinder and two hemispherical end spheres.
 OpResult<std::vector<ExpandedPart>> expandCapsule(const CompoundShapeSpec& spec) {
     if (!isPositiveFinite(spec.radius)) {
         return OpResult<std::vector<ExpandedPart>>::Failure(
@@ -2119,6 +2155,7 @@ OpResult<std::vector<ExpandedPart>> expandCapsule(const CompoundShapeSpec& spec)
     return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
 }
 
+// Expands a rounded-box specification into 3 core boxes, 12 edge cylinders, and 8 corner spheres.
 OpResult<std::vector<ExpandedPart>> expandRoundedBox(const CompoundShapeSpec& spec) {
     if (!isPositiveFinite(spec.size.x) || !isPositiveFinite(spec.size.y) ||
         !isPositiveFinite(spec.size.z)) {
@@ -2180,6 +2217,7 @@ OpResult<std::vector<ExpandedPart>> expandRoundedBox(const CompoundShapeSpec& sp
     return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
 }
 
+// Expands a stroke-font label specification into rotated thin box primitives in the XY plane.
 OpResult<std::vector<ExpandedPart>> expandLabel(const CompoundShapeSpec& spec) {
     if (spec.text.empty() || spec.text.size() > kMaxLabelChars) {
         return OpResult<std::vector<ExpandedPart>>::Failure(

@@ -23,7 +23,9 @@
 namespace urdf {
 using std::string;
 
+// Default side length, radius, and height (meters) for default-constructed primitives.
 constexpr float kDefaultGeometrySize = 1.0F;
+// Radial and ring tessellation count used when generating cylinder and sphere meshes.
 constexpr int kMeshSubdivisions = 32;
 
 // Multiplies matrices in standard mathematical order (left * right).
@@ -314,6 +316,7 @@ uint64_t Robot::poseRevision() const { return pose_revision_; }
 // Visual and collision origins are then composed in the child-link frame.
 namespace {
 
+// Recomputes world-space transforms for all visual and collision render models on node.
 void updateLinkModelTransforms(const LinkNodePtr& node) {
     for (size_t i = 0; i < node->visual_models.size() && i < node->link.visual.size(); ++i) {
         const auto& origin = node->link.visual[i].origin;
@@ -432,6 +435,7 @@ Matrix Robot::originToMatrix(const std::optional<Origin>& origin) {
 
 namespace {
 
+// Thread-local factory override used by ScopedGeometryModelFactory in headless tests.
 thread_local GeometryModelFactory g_geometry_model_factory;
 
 }  // namespace

@@ -13,6 +13,13 @@ namespace urdf {
 pugi::xml_node findRoot(const pugi::xml_document& doc);
 
 // Parses a <link> XML element into a Link, resolving relative geometry paths against urdf_dir.
+//
+// Args:
+//   xml_node: <link> XML element to parse.
+//   urdf_dir: Optional base directory used to resolve relative mesh/texture paths.
+//
+// Returns:
+//   ParseResult holding the parsed Link or a diagnostic error.
 ParseResult<Link> parseLink(const pugi::xml_node& xml_node, const std::string& urdf_dir = "");
 // Parses a <joint> XML element into a Joint, validating required attributes and joint type.
 ParseResult<Joint> parseJoint(const pugi::xml_node& xml_node);
@@ -21,6 +28,13 @@ ParseResult<std::optional<Inertial>> parseInertial(const pugi::xml_node& xml_nod
 // Parses an optional <origin> XML element into an Origin value.
 ParseResult<std::optional<Origin>> parseOrigin(const pugi::xml_node& xml_node);
 // Parses a <geometry> XML element, resolving relative mesh paths against urdf_dir.
+//
+// Args:
+//   xml_node: <geometry> XML element to parse.
+//   urdf_dir: Optional base directory used to resolve relative mesh paths.
+//
+// Returns:
+//   ParseResult holding the parsed Geometry or a diagnostic error.
 ParseResult<Geometry> parseGeometry(const pugi::xml_node& xml_node,
                                     const std::string& urdf_dir = "");
 // Parses an optional <material> XML element into a Material value.

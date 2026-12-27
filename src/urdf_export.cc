@@ -20,7 +20,9 @@ namespace {
 
 // Holds directory context for non-destructive export-time rebasing of relative asset paths.
 struct AssetExportContext {
+    // Source URDF directory used to resolve original relative asset paths.
     std::string urdf_dir;
+    // Destination directory against which exported relative paths are rebased.
     std::string target_dir;
 };
 

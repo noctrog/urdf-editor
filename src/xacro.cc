@@ -32,17 +32,26 @@ namespace urdf {
 
 namespace {
 
+// Maximum wall-clock runtime for a single xacro subprocess invocation, in milliseconds.
 constexpr int kXacroTimeoutMs = 15000;
+// Per-stream (stdout/stderr) byte capture cap to guard against runaway subprocess output.
 constexpr size_t kMaxOutputBytes = 64U * 1024U * 1024U;
 
 // Outcome of running an external subprocess with captured stdout/stderr and timeout handling.
 struct ProcessResult {
+    // True if the executable was not found on PATH or at the specified path.
     bool not_found = false;
+    // True if the subprocess was terminated after exceeding kXacroTimeoutMs.
     bool timed_out = false;
+    // True if OS process or pipe setup failed for a reason other than not_found.
     bool spawn_error = false;
+    // Subprocess exit status (or 128 + signal on POSIX), or -1 if unavailable.
     int exit_code = -1;
+    // Captured stdout bytes (truncated at kMaxOutputBytes).
     std::string stdout_data;
+    // Captured stderr bytes (truncated at kMaxOutputBytes).
     std::string stderr_data;
+    // OS error message when spawn_error is true.
     std::string spawn_error_msg;
 };
 
@@ -90,6 +99,7 @@ std::filesystem::path toFsPath(const std::string& utf8_path) {
 
 // Move-disabled RAII wrapper around a Win32 HANDLE that closes valid handles on destruction.
 struct ScopedHandle {
+    // Owned Win32 handle, or nullptr / INVALID_HANDLE_VALUE when empty.
     HANDLE h = nullptr;
 
     ScopedHandle() = default;
@@ -268,6 +278,7 @@ std::filesystem::path toFsPath(const std::string& utf8_path) {
 
 // Move-disabled RAII wrapper around a POSIX file descriptor.
 struct ScopedFd {
+    // Owned POSIX file descriptor, or -1 when closed.
     int fd = -1;
 
     ScopedFd() = default;

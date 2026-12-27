@@ -9,9 +9,20 @@ namespace cli {
 
 // Returns true if argv invokes a headless CLI flag or subcommand (so main() skips opening a GUI
 // window). GUI flags such as -v [level] and --agent-bridge return false.
+//
+// Args:
+//   argc: Argument count from main().
+//   argv: Argument vector from main() (argv[0] is the program name).
+//
+// Returns:
+//   True when the process should execute in headless CLI mode rather than launching the GUI.
 bool shouldRunHeadless(int argc, char* argv[]);
 
 // Prints CLI usage help to out.
+//
+// Args:
+//   out: Destination stream for formatted usage text.
+//   prog_name: Executable display name interpolated into usage examples.
 void printUsage(std::ostream& out, const std::string& prog_name = "urdf-editor");
 
 // Executes headless CLI commands (structured headless subcommands, `live ...` IPC client commands,
