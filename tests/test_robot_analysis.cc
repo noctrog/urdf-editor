@@ -5,6 +5,7 @@
 #include <robot.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 namespace {
@@ -611,5 +612,73 @@ TEST_CASE(
         CHECK(rep.pairs[0].contact_point.x == doctest::Approx(0.0F).epsilon(0.05));
         CHECK(rep.pairs[0].contact_point.y == doctest::Approx(0.0099F).epsilon(0.002));
         CHECK(rep.pairs[0].contact_point.z == doctest::Approx(0.0099F).epsilon(0.002));
+    }
+}
+
+TEST_CASE("computeGeometryWorldBounds: exact rotated sphere/cylinder bounds and mesh cache") {
+    // 1. Rotating a 30mm-radius sphere by 45 degrees must not inflate its 60mm diameter to 84.85mm.
+    {
+        const urdf::Geometry sphere(urdf::Sphere(0.03F));
+        const Matrix rot = MatrixRotateXYZ({0.785398F, 0.785398F, 0.785398F});
+        const Matrix world = MatrixMultiply(rot, MatrixTranslate(1.0F, -2.0F, 0.5F));
+        const urdf::LocalBounds b = urdf::computeGeometryWorldBounds(sphere, world);
+        REQUIRE(b.valid);
+        CHECK((b.max_pt.x - b.min_pt.x) == doctest::Approx(0.06F).epsilon(1e-4));
+        CHECK((b.max_pt.y - b.min_pt.y) == doctest::Approx(0.06F).epsilon(1e-4));
+        CHECK((b.max_pt.z - b.min_pt.z) == doctest::Approx(0.06F).epsilon(1e-4));
+        CHECK(0.5F * (b.min_pt.x + b.max_pt.x) == doctest::Approx(1.0F).epsilon(1e-4));
+        CHECK(0.5F * (b.min_pt.y + b.max_pt.y) == doctest::Approx(-2.0F).epsilon(1e-4));
+        CHECK(0.5F * (b.min_pt.z + b.max_pt.z) == doctest::Approx(0.5F).epsilon(1e-4));
+    }
+
+    // 2. Spinning a cylinder around its local Z axis by 45 degrees preserves its 2r diameter;
+    //    tilting 90 degrees about X swaps its Y and Z extents cleanly.
+    {
+        const urdf::Geometry cyl(urdf::Cylinder(0.05F, 0.40F));
+        const urdf::LocalBounds spun =
+            urdf::computeGeometryWorldBounds(cyl, MatrixRotateZ(0.785398F));
+        REQUIRE(spun.valid);
+        CHECK((spun.max_pt.x - spun.min_pt.x) == doctest::Approx(0.10F).epsilon(1e-4));
+        CHECK((spun.max_pt.y - spun.min_pt.y) == doctest::Approx(0.10F).epsilon(1e-4));
+        CHECK((spun.max_pt.z - spun.min_pt.z) == doctest::Approx(0.40F).epsilon(1e-4));
+
+        const urdf::LocalBounds tilted =
+            urdf::computeGeometryWorldBounds(cyl, MatrixRotateX(1.5707963F));
+        REQUIRE(tilted.valid);
+        CHECK((tilted.max_pt.x - tilted.min_pt.x) == doctest::Approx(0.10F).epsilon(1e-4));
+        CHECK((tilted.max_pt.y - tilted.min_pt.y) == doctest::Approx(0.40F).epsilon(1e-4));
+        CHECK((tilted.max_pt.z - tilted.min_pt.z) == doctest::Approx(0.10F).epsilon(1e-4));
+    }
+
+    // 3. Cached CPU mesh bounds support negative scale and invalidate when the mesh file changes.
+    {
+        const std::filesystem::path tmp_obj =
+            std::filesystem::temp_directory_path() / "urdf_editor_mesh_cache_test.obj";
+        {
+            std::ofstream out(tmp_obj);
+            out << "v 0 0 0\nv 1 0 0\nv 0 2 0\nv 0 0 3\nf 1 2 3\nf 1 2 4\n";
+        }
+        const urdf::Geometry m1(urdf::Mesh("cache.obj", tmp_obj.string(), {-1.0F, 2.0F, 1.0F}));
+        const urdf::LocalBounds b1 = urdf::computeGeometryLocalBounds(m1);
+        REQUIRE(b1.valid);
+        CHECK(b1.min_pt.x == doctest::Approx(-1.0F));
+        CHECK(b1.max_pt.x == doctest::Approx(0.0F));
+        CHECK(b1.max_pt.y == doctest::Approx(4.0F));
+        CHECK(b1.max_pt.z == doctest::Approx(3.0F));
+
+        // Rewrite with a larger file size so (file_size, mtime) invalidates the cache entry.
+        {
+            std::ofstream out(tmp_obj);
+            out << "# resized mesh\nv 0 0 0\nv 4 0 0\nv 0 5 0\nv 0 0 6\nf 1 2 3\nf 1 2 4\n";
+        }
+        const urdf::Geometry m2(urdf::Mesh("cache.obj", tmp_obj.string(), {1.0F, 1.0F, 1.0F}));
+        const urdf::LocalBounds b2 = urdf::computeGeometryLocalBounds(m2);
+        REQUIRE(b2.valid);
+        CHECK(b2.max_pt.x == doctest::Approx(4.0F));
+        CHECK(b2.max_pt.y == doctest::Approx(5.0F));
+        CHECK(b2.max_pt.z == doctest::Approx(6.0F));
+
+        std::error_code ec;
+        std::filesystem::remove(tmp_obj, ec);
     }
 }

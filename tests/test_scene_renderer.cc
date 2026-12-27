@@ -860,6 +860,78 @@ TEST_CASE(
         local_fb.reset();
     }
 
+    // V2 QA regressions: tight rotated-sphere framing, ortho camera JSON, missing-mesh & margin
+    // warnings.
+    {
+        auto sph_robot = buildRobotChecked(R"(
+            <robot name="rotated_sphere_bot">
+                <link name="base_link">
+                    <visual>
+                        <origin xyz="0 0 0" rpy="0.785398 0.785398 0.785398"/>
+                        <geometry><sphere radius="0.25"/></geometry>
+                    </visual>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs ortho_args;
+        ortho_args.output = (dir.path / "rot_sphere_ortho.png").string();
+        ortho_args.view = "iso";
+        ortho_args.projection = "ortho";
+        ortho_args.margin = 0.08F;
+        ortho_args.width = 96;
+        ortho_args.height = 96;
+        ortho_args.explicit_size = true;
+        ortho_args.supersample = false;
+        const agent::HookResult hr_ortho = session.render(sph_robot, ortho_args);
+        REQUIRE(hr_ortho.ok);
+        const json meta = json::parse(hr_ortho.result_json);
+        CHECK(meta["framing"]["clipped"] == false);
+        CHECK(meta["framing"]["clipped_edges"].empty());
+        CHECK(meta["camera"]["projection"] == "ortho");
+        CHECK(meta["camera"].contains("ortho_height"));
+        CHECK_FALSE(meta["camera"].contains("fovy"));
+
+        // Explicit ortho_height + non-default margin emits a warning and crops when tight.
+        agent::RenderSceneArgs tight_args = ortho_args;
+        tight_args.output = (dir.path / "rot_sphere_tight.png").string();
+        tight_args.ortho_height = 0.2F;
+        tight_args.margin = 0.2F;
+        const agent::HookResult hr_tight = session.render(sph_robot, tight_args);
+        REQUIRE(hr_tight.ok);
+        const json tight_meta = json::parse(hr_tight.result_json);
+        CHECK(tight_meta["framing"]["clipped"] == true);
+        CHECK_FALSE(tight_meta["framing"]["clipped_edges"].empty());
+        REQUIRE_FALSE(hr_tight.warnings.empty());
+        CHECK(hr_tight.warnings[0].find("margin") != std::string::npos);
+        sph_robot.reset();
+    }
+
+    {
+        auto missing_mesh_robot = buildRobotChecked(R"(
+            <robot name="missing_mesh_bot">
+                <link name="base_link">
+                    <visual>
+                        <geometry><mesh filename="/nonexistent_dir_v2_qa/missing_part.stl"/></geometry>
+                    </visual>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs miss_args;
+        miss_args.output = (dir.path / "missing_mesh.png").string();
+        miss_args.width = 64;
+        miss_args.height = 64;
+        miss_args.explicit_size = true;
+        miss_args.supersample = false;
+        const agent::HookResult hr_miss = session.render(missing_mesh_robot, miss_args);
+        REQUIRE(hr_miss.ok);
+        const json miss_meta = json::parse(hr_miss.result_json);
+        CHECK(miss_meta["skipped_bounds_geometries"].get<size_t>() == 1);
+        REQUIRE_FALSE(hr_miss.warnings.empty());
+        CHECK(hr_miss.warnings[0].find("failed to load") != std::string::npos);
+        CHECK(hr_miss.warnings[0].find("background/overlays") != std::string::npos);
+        missing_mesh_robot.reset();
+    }
+
     // Unload robot GPU resources before closing the GL context.
     robot.reset();
     session.shutdown();

@@ -67,11 +67,13 @@ struct ScopedNoDepthTest {
 };
 
 // Builds a successful HookResult wrapping a serialized JSON payload.
-agent::HookResult hookOk(const json& payload, bool wrote_files = false) {
+agent::HookResult hookOk(const json& payload, bool wrote_files = false,
+                         std::vector<std::string> warnings = {}) {
     agent::HookResult hr;
     hr.ok = true;
     hr.wrote_files = wrote_files;
     hr.result_json = payload.dump();
+    hr.warnings = std::move(warnings);
     return hr;
 }
 
@@ -764,12 +766,109 @@ void computeAutoClipPlanes(PreparedView& pv, const ops::BoundsInfo& bounds) {
     }
 }
 
-// Projects all 8 corners of bounds into normalized viewport coordinates [0, 1] x [0, 1]
-// (origin top-left) and detects viewport-edge, near-plane, and far-plane clipping.
-FramingReport computeFramingReport(const Camera& cam, float aspect, const ops::BoundsInfo& bounds,
+// Tight camera-projectable geometry samples collected from visible robot links.
+struct FramingSamples {
+    // Exact world-space spheres (center + radius) projected analytically.
+    struct WorldSphere {
+        Vector3 center{};
+        float radius = 0.0F;
+    };
+    std::vector<WorldSphere> spheres;
+    // Tight world-space sample points (box/mesh OBB corners and 16-gon cylinder cap rings).
+    std::vector<Vector3> points;
+    bool empty() const { return spheres.empty() && points.empty(); }
+};
+
+FramingSamples collectFramingSamples(const urdf::Robot& robot,
+                                     const std::optional<std::string>& focus_link,
+                                     bool show_visuals, bool show_collisions) {
+    FramingSamples out;
+    const bool use_vis = show_visuals || (!show_visuals && !show_collisions);
+    const bool use_col = show_collisions || (!show_visuals && !show_collisions);
+
+    auto addGeom = [&](const urdf::Geometry& geom, const std::optional<urdf::Origin>& origin,
+                       const Model* loaded, const Matrix& link_world) {
+        const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
+        const Matrix world_mat = MatrixMultiply(local_mat, link_world);
+        if (const auto* sph = geom.as<urdf::Sphere>()) {
+            if (!std::isfinite(sph->radius) || sph->radius <= 0.0F) return;
+            const Vector3 c = {world_mat.m12, world_mat.m13, world_mat.m14};
+            if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) return;
+            const float sx = std::sqrt(world_mat.m0 * world_mat.m0 + world_mat.m1 * world_mat.m1 +
+                                       world_mat.m2 * world_mat.m2);
+            const float sy = std::sqrt(world_mat.m4 * world_mat.m4 + world_mat.m5 * world_mat.m5 +
+                                       world_mat.m6 * world_mat.m6);
+            const float sz = std::sqrt(world_mat.m8 * world_mat.m8 + world_mat.m9 * world_mat.m9 +
+                                       world_mat.m10 * world_mat.m10);
+            const float r = sph->radius * std::max({sx, sy, sz});
+            if (std::isfinite(r) && r > 0.0F) {
+                out.spheres.push_back({c, r});
+            }
+            return;
+        }
+        if (const auto* cyl = geom.as<urdf::Cylinder>()) {
+            if (!std::isfinite(cyl->radius) || cyl->radius <= 0.0F || !std::isfinite(cyl->length) ||
+                cyl->length <= 0.0F) {
+                return;
+            }
+            constexpr int kRingSamples = 16;
+            const float hz = cyl->length * 0.5F;
+            for (int k = 0; k < kRingSamples; ++k) {
+                const float ang =
+                    (2.0F * PI * static_cast<float>(k)) / static_cast<float>(kRingSamples);
+                const float x = cyl->radius * std::cos(ang);
+                const float y = cyl->radius * std::sin(ang);
+                for (float z : {-hz, hz}) {
+                    const Vector3 p = Vector3Transform({x, y, z}, world_mat);
+                    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                        out.points.push_back(p);
+                    }
+                }
+            }
+            return;
+        }
+        const urdf::LocalBounds local = urdf::computeGeometryLocalBounds(geom, loaded);
+        if (!local.valid) return;
+        const float xs[2] = {local.min_pt.x, local.max_pt.x};
+        const float ys[2] = {local.min_pt.y, local.max_pt.y};
+        const float zs[2] = {local.min_pt.z, local.max_pt.z};
+        for (float x : xs) {
+            for (float y : ys) {
+                for (float z : zs) {
+                    const Vector3 p = Vector3Transform({x, y, z}, world_mat);
+                    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                        out.points.push_back(p);
+                    }
+                }
+            }
+        }
+    };
+
+    robot.forEveryLink([&](const urdf::LinkNodePtr& link) {
+        if (focus_link && link->link.name != *focus_link) return;
+        if (use_vis) {
+            for (size_t i = 0; i < link->link.visual.size(); ++i) {
+                addGeom(link->link.visual[i].geometry, link->link.visual[i].origin,
+                        link->visualModel(i), link->w_T_l);
+            }
+        }
+        if (use_col) {
+            for (size_t i = 0; i < link->link.collision.size(); ++i) {
+                addGeom(link->link.collision[i].geometry, link->link.collision[i].origin,
+                        link->collisionModel(i), link->w_T_l);
+            }
+        }
+    });
+    return out;
+}
+
+// Projects per-geometry tight samples into normalized viewport coordinates [0, 1] x [0, 1]
+// (origin top-left) and detects viewport-edge, near-plane, and far-plane clipping without
+// whole-robot AABB corner inflation.
+FramingReport computeFramingReport(const Camera& cam, float aspect, const FramingSamples& samples,
                                    double near_clip, double far_clip) {
     FramingReport rep;
-    if (!bounds.valid) return rep;
+    if (samples.empty()) return rep;
 
     const Vector3 forward = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
     const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, cam.up));
@@ -782,14 +881,29 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const ops::B
     const float ortho_half_h = cam.fovy * 0.5F;
     const float ortho_half_w = ortho_half_h * aspect;
 
-    forEachBoundsCorner(bounds, [&](const Vector3& corner) {
-        const Vector3 rel = Vector3Subtract(corner, cam.position);
+    auto expandUv = [&](float u0, float u1, float v0, float v1) {
+        if (!any_projected) {
+            rep.u_min = u0;
+            rep.u_max = u1;
+            rep.v_min = v0;
+            rep.v_max = v1;
+            any_projected = true;
+        } else {
+            rep.u_min = std::min(rep.u_min, u0);
+            rep.u_max = std::max(rep.u_max, u1);
+            rep.v_min = std::min(rep.v_min, v0);
+            rep.v_max = std::max(rep.v_max, v1);
+        }
+    };
+
+    for (const Vector3& pt : samples.points) {
+        const Vector3 rel = Vector3Subtract(pt, cam.position);
         const float x_cam = Vector3DotProduct(rel, right);
         const float y_cam = Vector3DotProduct(rel, cam_up);
         const float z_cam = Vector3DotProduct(rel, forward);
         if (static_cast<double>(z_cam) <= near_clip) {
             clipped_near = true;
-            return;
+            continue;
         }
         if (static_cast<double>(z_cam) >= far_clip) {
             clipped_far = true;
@@ -798,20 +912,60 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const ops::B
             (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_h : (z_cam * tan_half_fov);
         const float half_w =
             (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_w : (half_h * aspect);
-        if (half_h <= 1e-6F || half_w <= 1e-6F) return;
+        if (half_h <= 1e-6F || half_w <= 1e-6F) continue;
         const float su = 0.5F + 0.5F * (x_cam / half_w);
         const float sv = 0.5F - 0.5F * (y_cam / half_h);
-        if (!any_projected) {
-            rep.u_min = rep.u_max = su;
-            rep.v_min = rep.v_max = sv;
-            any_projected = true;
-        } else {
-            rep.u_min = std::min(rep.u_min, su);
-            rep.u_max = std::max(rep.u_max, su);
-            rep.v_min = std::min(rep.v_min, sv);
-            rep.v_max = std::max(rep.v_max, sv);
+        expandUv(su, su, sv, sv);
+    }
+
+    for (const auto& sph : samples.spheres) {
+        const Vector3 rel = Vector3Subtract(sph.center, cam.position);
+        const double xc = static_cast<double>(Vector3DotProduct(rel, right));
+        const double yc = static_cast<double>(Vector3DotProduct(rel, cam_up));
+        const double zc = static_cast<double>(Vector3DotProduct(rel, forward));
+        const double r = static_cast<double>(sph.radius);
+        if (zc - r <= near_clip) {
+            clipped_near = true;
+            if (zc + r <= near_clip) continue;
         }
-    });
+        if (zc + r >= far_clip) {
+            clipped_far = true;
+        }
+        if (cam.projection == CAMERA_ORTHOGRAPHIC) {
+            if (ortho_half_h <= 1e-6F || ortho_half_w <= 1e-6F) continue;
+            const float u0 = static_cast<float>(0.5 + 0.5 * ((xc - r) / ortho_half_w));
+            const float u1 = static_cast<float>(0.5 + 0.5 * ((xc + r) / ortho_half_w));
+            const float v0 = static_cast<float>(0.5 - 0.5 * ((yc + r) / ortho_half_h));
+            const float v1 = static_cast<float>(0.5 - 0.5 * ((yc - r) / ortho_half_h));
+            expandUv(u0, u1, v0, v1);
+        } else {
+            const double th_y = static_cast<double>(tan_half_fov);
+            const double th_x = th_y * static_cast<double>(aspect);
+            if (th_y <= 1e-6 || th_x <= 1e-6) continue;
+            auto sphereTanBounds = [](double c, double z, double rad, double& t_min,
+                                      double& t_max) -> bool {
+                const double d2 = c * c + z * z;
+                const double r2 = rad * rad;
+                if (z <= rad || d2 <= r2) return false;
+                const double denom = z * z - r2;
+                const double disc = rad * std::sqrt(d2 - r2);
+                t_min = (c * z - disc) / denom;
+                t_max = (c * z + disc) / denom;
+                return true;
+            };
+            double tx0 = 0.0;
+            double tx1 = 0.0;
+            double ty0 = 0.0;
+            double ty1 = 0.0;
+            if (sphereTanBounds(xc, zc, r, tx0, tx1) && sphereTanBounds(yc, zc, r, ty0, ty1)) {
+                const float u0 = static_cast<float>(0.5 + 0.5 * (tx0 / th_x));
+                const float u1 = static_cast<float>(0.5 + 0.5 * (tx1 / th_x));
+                const float v0 = static_cast<float>(0.5 - 0.5 * (ty1 / th_y));
+                const float v1 = static_cast<float>(0.5 - 0.5 * (ty0 / th_y));
+                expandUv(u0, u1, v0, v1);
+            }
+        }
+    }
 
     rep.valid = any_projected || clipped_near || clipped_far;
     constexpr float kClipEps = 1e-4F;
@@ -955,6 +1109,7 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
     }
 
     out.views.clear();
+    out.warnings.clear();
     out.grid_cols = 1;
     out.grid_rows = 1;
     out.tile_width = args.width;
@@ -1038,12 +1193,34 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return err;
     }
 
+    if (auto err = configureRenderOverlays(*robot, args, out)) {
+        return err;
+    }
+
     auto bounds_res = ops::computeBounds(*robot, args.focus_link);
     if (!bounds_res.ok || !bounds_res.value) {
         return hookErr(bounds_res.error.code, bounds_res.error.message, "focus");
     }
     const ops::BoundsInfo bounds = *bounds_res.value;
     out.skipped_bounds_geometries = bounds.skipped_geometries;
+    const FramingSamples samples = collectFramingSamples(
+        *robot, args.focus_link, out.opts.show_visuals, out.opts.show_collisions);
+    if (out.skipped_bounds_geometries > 0) {
+        if (!bounds.valid || samples.empty()) {
+            out.warnings.push_back(fmt::format(
+                "All {} requested geometry element(s) failed to load or had invalid bounds; output "
+                "contains only background/overlays.",
+                out.skipped_bounds_geometries));
+        } else {
+            out.warnings.push_back(fmt::format(
+                "Skipped {} geometry element(s) with missing or unreadable meshes during bounds "
+                "calculation.",
+                out.skipped_bounds_geometries));
+        }
+    }
+    if (args.ortho_height && std::abs(args.margin - 0.08F) > 1e-5F) {
+        out.warnings.push_back("'margin' is ignored when explicit 'ortho_height' is specified.");
+    }
     const Vector3 center = bounds.valid ? bounds.center : Vector3Zero();
     const float aspect =
         static_cast<float>(out.tile_width) / static_cast<float>(std::max(out.tile_height, 1));
@@ -1059,16 +1236,22 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         half_w = 0.0F;
         half_h = 0.0F;
         half_d = 0.0F;
-        if (!bounds.valid) {
+        if (samples.empty()) {
             half_w = half_h = half_d = 0.5F;
             return;
         }
-        forEachBoundsCorner(bounds, [&](const Vector3& corner) {
-            const Vector3 d = Vector3Subtract(corner, center);
+        for (const Vector3& pt : samples.points) {
+            const Vector3 d = Vector3Subtract(pt, center);
             half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)));
             half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)));
             half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)));
-        });
+        }
+        for (const auto& sph : samples.spheres) {
+            const Vector3 d = Vector3Subtract(sph.center, center);
+            half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)) + sph.radius);
+            half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)) + sph.radius);
+            half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)) + sph.radius);
+        }
     };
 
     auto buildPresetView = [&](const std::string& preset_name, CameraPreset preset,
@@ -1098,15 +1281,23 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             const Vector3 cam_up = Vector3CrossProduct(right, view_dir);
             const float tan_y = std::tan((persp_fov * DEG2RAD) * 0.5F) * fill;
             const float tan_x = tan_y * aspect;
-            float dist = bounds.valid ? 0.25F : 1.5F;
-            if (bounds.valid) {
-                forEachBoundsCorner(bounds, [&](const Vector3& corner) {
-                    const Vector3 d = Vector3Subtract(corner, center);
-                    const float u = std::abs(Vector3DotProduct(d, right));
-                    const float v = std::abs(Vector3DotProduct(d, cam_up));
-                    const float w = Vector3DotProduct(d, view_dir);
-                    dist = std::max({dist, u / tan_x - w, v / tan_y - w, 0.05F - w});
-                });
+            const float sin_y = tan_y / std::sqrt(1.0F + tan_y * tan_y);
+            const float sin_x = tan_x / std::sqrt(1.0F + tan_x * tan_x);
+            float dist = !samples.empty() ? 0.25F : 1.5F;
+            for (const Vector3& pt : samples.points) {
+                const Vector3 d = Vector3Subtract(pt, center);
+                const float u = std::abs(Vector3DotProduct(d, right));
+                const float v = std::abs(Vector3DotProduct(d, cam_up));
+                const float w = Vector3DotProduct(d, view_dir);
+                dist = std::max({dist, u / tan_x - w, v / tan_y - w, 0.05F - w});
+            }
+            for (const auto& sph : samples.spheres) {
+                const Vector3 d = Vector3Subtract(sph.center, center);
+                const float u = std::abs(Vector3DotProduct(d, right));
+                const float v = std::abs(Vector3DotProduct(d, cam_up));
+                const float w = Vector3DotProduct(d, view_dir);
+                dist = std::max({dist, u / tan_x + sph.radius / sin_x - w,
+                                 v / tan_y + sph.radius / sin_y - w, sph.radius + 0.05F - w});
             }
             pv.cam.position = Vector3Add(center, Vector3Scale(pv.dir, dist));
         }
@@ -1135,7 +1326,7 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         }
         for (auto& pv : out.views) {
             computeAutoClipPlanes(pv, bounds);
-            pv.framing = computeFramingReport(pv.cam, aspect, bounds, pv.near_clip, pv.far_clip);
+            pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
         }
     } else if (args.eye) {
         const Vector3 eye = *args.eye;
@@ -1169,7 +1360,7 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                 pv.cam.fovy = std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
             }
         }
-        pv.framing = computeFramingReport(pv.cam, aspect, bounds, pv.near_clip, pv.far_clip);
+        pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
         out.views.push_back(std::move(pv));
     } else {
         const auto preset = parseCameraPreset(args.view);
@@ -1180,11 +1371,11 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         }
         PreparedView pv = buildPresetView(args.view, *preset, args.output);
         computeAutoClipPlanes(pv, bounds);
-        pv.framing = computeFramingReport(pv.cam, aspect, bounds, pv.near_clip, pv.far_clip);
+        pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
         out.views.push_back(std::move(pv));
     }
 
-    return configureRenderOverlays(*robot, args, out);
+    return std::nullopt;
 }
 
 namespace {
@@ -1196,13 +1387,13 @@ json cameraToJson(const Camera& cam) {
         {"eye", json::array({cam.position.x, cam.position.y, cam.position.z})},
         {"target", json::array({cam.target.x, cam.target.y, cam.target.z})},
         {"up", json::array({cam.up.x, cam.up.y, cam.up.z})},
-        {"fovy", cam.fovy},
         {"projection", is_ortho ? "ortho" : "persp"},
     };
     if (is_ortho) {
         cam_json["ortho_height"] = cam.fovy;
     } else {
         cam_json["fov_deg"] = cam.fovy;
+        cam_json["fovy"] = cam.fovy;
     }
     return cam_json;
 }
@@ -1286,7 +1477,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                     {"framing", framingToJson(pv.framing)},
                     {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
                 },
-                /*wrote_files=*/true);
+                /*wrote_files=*/true, prep.warnings);
         }
 
         json views_json = json::array();
@@ -1309,7 +1500,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                 {"views", std::move(views_json)},
                 {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
             },
-            /*wrote_files=*/true);
+            /*wrote_files=*/true, prep.warnings);
     }
 
     const int sheet_w = prep.grid_cols * prep.tile_width;
@@ -1382,7 +1573,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
             {"views", std::move(views_json)},
             {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
         },
-        /*wrote_files=*/true);
+        /*wrote_files=*/true, prep.warnings);
 }
 
 }  // namespace

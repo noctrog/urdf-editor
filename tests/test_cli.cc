@@ -699,20 +699,18 @@ TEST_CASE(
 
 TEST_CASE("cli::runHeadless skill subcommand covers help, show, install, idempotency, and errors") {
     {
-        std::ostringstream out, err;
-        CHECK(cli::runHeadless({"skill"}, out, err) == 0);
-        CHECK(out.str().find("skill show") != std::string::npos);
-        CHECK(out.str().find("skill install") != std::string::npos);
+        std::ostringstream bare_out, bare_err;
+        CHECK(cli::runHeadless({"skill"}, bare_out, bare_err) == 0);
+        std::ostringstream show_out, show_err;
+        CHECK(cli::runHeadless({"skill", "show"}, show_out, show_err) == 0);
+        CHECK(bare_out.str() == show_out.str());
+        CHECK(bare_out.str().find("URDF Editor Agent Workflow") != std::string::npos);
     }
     {
         std::ostringstream out, err;
         CHECK(cli::runHeadless({"skill", "--help"}, out, err) == 0);
-        CHECK(out.str().find("skill show") != std::string::npos);
-    }
-    {
-        std::ostringstream out, err;
-        CHECK(cli::runHeadless({"skill", "show"}, out, err) == 0);
-        CHECK(out.str().find("urdf-editor") != std::string::npos);
+        CHECK(out.str().find("skill [show]") != std::string::npos);
+        CHECK(out.str().find("skill install") != std::string::npos);
     }
     {
         std::ostringstream out, err;
@@ -1671,5 +1669,141 @@ TEST_CASE("cli::runHeadless live subcommand covers help, validation, path normal
         const json resp = json::parse(out.str());
         CHECK(resp["ok"] == false);
         CHECK(resp["error"]["code"] == "timeout");
+    }
+}
+
+TEST_CASE(
+    "cli::runHeadless v2 QA regressions: strict JSON/YAML pose, early output_written, live list "
+    "--pid") {
+    TempDir dir("urdf_cli_v2_qa");
+    const std::filesystem::path urdf_path = dir.path / "bot.urdf";
+    {
+        std::ofstream f(urdf_path);
+        f << R"(<?xml version="1.0"?>
+<robot name="pose_bot">
+  <link name="base_link"/>
+  <link name="arm"/>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/>
+    <child link="arm"/>
+    <limit lower="-3.0" upper="3.0" effort="10" velocity="2"/>
+  </joint>
+</robot>)";
+    }
+
+    // 1. Strict JSON pose (flat and wrapped {"joints": ...}) works with --pose and set-pose --yaml.
+    const std::filesystem::path json_flat = dir.path / "pose_flat.json";
+    {
+        std::ofstream f(json_flat);
+        f << R"({"j1": 0.75})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"get-joint", urdf_path.string(), "--joint", "j1", "--pose", json_flat.string()},
+                  out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["result"]["q"].get<double>() == doctest::Approx(0.75));
+    }
+
+    const std::filesystem::path json_wrapped = dir.path / "pose_wrapped.json";
+    {
+        std::ofstream f(json_wrapped);
+        f << R"({"joints": {"j1": -0.5}})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"set-pose", urdf_path.string(), "--yaml", json_wrapped.string(), "--dry-run"},
+                  out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["effective"]["j1"].get<double>() == doctest::Approx(-0.5));
+    }
+
+    // 2. Malformed YAML value ("1.6rad") and duplicate YAML keys fail loudly with line numbers
+    //    and include output_written: false.
+    const std::filesystem::path bad_val_yaml = dir.path / "bad_val.yaml";
+    {
+        std::ofstream f(bad_val_yaml);
+        f << "j1: 1.6rad\n";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-pose", urdf_path.string(), "--pose", bad_val_yaml.string()},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "pose_failed");
+        CHECK(resp["output_written"] == false);
+        const std::string msg = resp["error"]["message"].get<std::string>();
+        CHECK(msg.find("line 1") != std::string::npos);
+        CHECK(msg.find("1.6rad") != std::string::npos);
+    }
+
+    const std::filesystem::path dup_key_yaml = dir.path / "dup.yaml";
+    {
+        std::ofstream f(dup_key_yaml);
+        f << "j1: 0.2\nj1: 0.4\n";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-pose", urdf_path.string(), "--pose", dup_key_yaml.string()},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "pose_failed");
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["error"]["message"].get<std::string>().find("duplicate") != std::string::npos);
+    }
+
+    // 3. Early load_failed error also includes output_written: false.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"tree", (dir.path / "missing.urdf").string()}, out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "load_failed");
+        CHECK(resp["output_written"] == false);
+    }
+
+    // 4. live list --pid filters instances and rejects invalid operands / unknown flags.
+    {
+        ShortRuntimeDir rt("cli_ll");
+        EnvGuard rt_env("URDF_EDITOR_RUNTIME_DIR", rt.path.string());
+        ipc::BridgeServer server;
+        std::string srv_err;
+        REQUIRE(server.start(srv_err));
+        server.updateMetadata(urdf_path.string(), "", "pose_bot");
+
+        const int64_t own_pid = server.pid();
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "list", "--pid", std::to_string(own_pid)}, out, err) ==
+                  0);
+            const json resp = json::parse(out.str());
+            CHECK(resp["ok"] == true);
+            REQUIRE(resp["instances"].size() == 1);
+            CHECK(resp["instances"][0]["pid"] == own_pid);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "list", "--pid", std::to_string(own_pid + 99999)}, out,
+                                   err) == 0);
+            const json resp = json::parse(out.str());
+            CHECK(resp["ok"] == true);
+            CHECK(resp["instances"].empty());
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "list", "--pid", "not_a_pid"}, out, err) == 2);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "list", "--bogus"}, out, err) == 2);
+        }
+        server.stop();
     }
 }

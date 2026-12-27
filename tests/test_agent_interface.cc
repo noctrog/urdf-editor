@@ -2711,3 +2711,168 @@ TEST_CASE(
         }
     }
 }
+
+TEST_CASE(
+    "v2 QA regressions: continuous limits, no-op pose_revision, set-pose --strict, batch summary "
+    "maps") {
+    // 1. Continuous joint with effort/velocity omits lower/upper in XML and reports null in JSON.
+    {
+        auto robot = buildRobotChecked(R"(
+            <robot name="wheel_bot">
+                <link name="base_link"/>
+                <link name="wheel"/>
+                <joint name="wheel_j" type="continuous">
+                    <parent link="base_link"/>
+                    <child link="wheel"/>
+                    <limit effort="30" velocity="8"/>
+                </joint>
+            </robot>
+        )");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        const std::string xml = urdf::exportRobotToString(*robot);
+        CHECK(xml.find("effort=\"30\"") != std::string::npos);
+        CHECK(xml.find("velocity=\"8\"") != std::string::npos);
+        CHECK(xml.find("lower=") == std::string::npos);
+        CHECK(xml.find("upper=") == std::string::npos);
+
+        // Reload exported XML and verify get-joint and get-pose report null lower/upper.
+        auto reloaded = urdf::buildRobotFromString(xml);
+        REQUIRE(reloaded.ok());
+        ops::EditContext rctx{*reloaded.value, &history, Shader{}};
+
+        const auto gj =
+            agent::executeRequest(R"({"cmd":"get-joint","args":{"joint":"wheel_j"}})", rctx);
+        REQUIRE(gj.ok);
+        const json gj_json = json::parse(gj.json);
+        CHECK(gj_json["result"]["limit"]["lower"].is_null());
+        CHECK(gj_json["result"]["limit"]["upper"].is_null());
+        CHECK(gj_json["result"]["limit"]["effort"].get<double>() == doctest::Approx(30.0));
+        CHECK(gj_json["result"]["limit"]["velocity"].get<double>() == doctest::Approx(8.0));
+
+        const auto gp = agent::executeRequest(R"({"cmd":"get-pose","args":{}})", rctx);
+        REQUIRE(gp.ok);
+        const json gp_json = json::parse(gp.json);
+        REQUIRE(gp_json["result"]["joints"].size() == 1);
+        CHECK(gp_json["result"]["joints"][0]["lower"].is_null());
+        CHECK(gp_json["result"]["joints"][0]["upper"].is_null());
+    }
+
+    // 2. No-op set-pose leaves pose_revision unchanged; set-pose strict rejects atomically.
+    {
+        auto robot = buildRobotChecked(R"(
+            <robot name="pose_rev_bot">
+                <link name="base_link"/>
+                <link name="l1"/>
+                <link name="l2"/>
+                <link name="l3"/>
+                <joint name="j1" type="revolute">
+                    <parent link="base_link"/><child link="l1"/>
+                    <limit lower="-2" upper="2" effort="10" velocity="1"/>
+                </joint>
+                <joint name="j_mimic" type="revolute">
+                    <parent link="base_link"/><child link="l2"/>
+                    <limit lower="-2" upper="2" effort="10" velocity="1"/>
+                    <mimic joint="j1" multiplier="-1" offset="0"/>
+                </joint>
+                <joint name="j_fixed" type="fixed">
+                    <parent link="base_link"/><child link="l3"/>
+                </joint>
+            </robot>
+        )");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+        const uint64_t rev0 = robot->poseRevision();
+
+        // Unknown-only non-strict set-pose is a no-op and must not bump pose_revision.
+        const auto noop = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"joints":{"missing_joint":0.5}}})", ctx);
+        REQUIRE(noop.ok);
+        const json noop_j = json::parse(noop.json);
+        CHECK(noop_j["changed"] == false);
+        CHECK(noop_j["pose_revision"].get<uint64_t>() == rev0);
+        CHECK(robot->poseRevision() == rev0);
+
+        // Strict set-pose rejects unknown, mimic, or fixed joints atomically without mutating j1.
+        const auto strict_unk = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"strict":true,"joints":{"j1":0.5,"bogus":0.1}}})", ctx);
+        CHECK_FALSE(strict_unk.ok);
+        CHECK(json::parse(strict_unk.json)["error"]["code"] == "not_found");
+        CHECK(mustJoint(*robot, "j1")->q == doctest::Approx(0.0F));
+        CHECK(robot->poseRevision() == rev0);
+
+        const auto strict_mimic = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"strict":true,"joints":{"j1":0.5,"j_mimic":0.1}}})", ctx);
+        CHECK_FALSE(strict_mimic.ok);
+        CHECK(json::parse(strict_mimic.json)["error"]["code"] == "invalid_argument");
+        CHECK(mustJoint(*robot, "j1")->q == doctest::Approx(0.0F));
+
+        const auto strict_fixed = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"strict":true,"joints":{"j1":0.5,"j_fixed":0.1}}})", ctx);
+        CHECK_FALSE(strict_fixed.ok);
+        CHECK(json::parse(strict_fixed.json)["error"]["code"] == "invalid_argument");
+        CHECK(mustJoint(*robot, "j1")->q == doctest::Approx(0.0F));
+
+        // Valid strict set-pose mutates j1 + mimic follower and bumps pose_revision once.
+        const auto strict_ok = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"strict":true,"joints":{"j1":0.5}}})", ctx);
+        REQUIRE(strict_ok.ok);
+        const json ok_j = json::parse(strict_ok.json);
+        CHECK(ok_j["changed"] == true);
+        CHECK(ok_j["pose_revision"].get<uint64_t>() == rev0 + 1);
+        CHECK(mustJoint(*robot, "j1")->q == doctest::Approx(0.5F));
+        CHECK(mustJoint(*robot, "j_mimic")->q == doctest::Approx(-0.5F));
+
+        // Repeating the same pose value is a no-op and keeps pose_revision unchanged.
+        const auto repeat = agent::executeRequest(
+            R"({"cmd":"set-pose","args":{"strict":true,"joints":{"j1":0.5}}})", ctx);
+        REQUIRE(repeat.ok);
+        CHECK(json::parse(repeat.json)["changed"] == false);
+        CHECK(robot->poseRevision() == rev0 + 1);
+    }
+
+    // 3. batch --summary preserves clone-subtree and mirror-subtree name maps while omitting
+    //    bulky mutation results.
+    {
+        auto robot =
+            buildRobotChecked(R"(<robot name="summary_bot"><link name="base_link"/></robot>)");
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        const auto dr = agent::executeRequest(
+            R"({
+                "cmd": "batch",
+                "args": {
+                    "summary": true,
+                    "commands": [
+                        {"cmd": "add-joint", "args": {
+                            "parent": "base_link", "name": "fl_hip_j", "child_link": "fl_hip",
+                            "type": "revolute", "origin": {"xyz": [0.2, 0.15, 0.0]},
+                            "limit": {"lower": -1, "upper": 1, "effort": 10, "velocity": 2}
+                        }},
+                        {"cmd": "clone-subtree", "args": {
+                            "link": "fl_hip", "find": "fl_", "replace": "rl_",
+                            "origin": {"xyz": [-0.2, 0.15, 0.0]}
+                        }},
+                        {"cmd": "mirror-subtree", "args": {
+                            "link": "fl_hip", "axis": "y", "find": "fl_", "replace": "fr_"
+                        }}
+                    ]
+                }
+            })",
+            ctx);
+        REQUIRE(dr.ok);
+        const json resp = json::parse(dr.json);
+        const auto& steps = resp["result"]["steps"];
+        REQUIRE(steps.size() == 3);
+        CHECK_FALSE(steps[0].contains("result"));
+        REQUIRE(steps[1].contains("result"));
+        CHECK(steps[1]["result"]["root_link"] == "rl_hip");
+        CHECK(steps[1]["result"]["root_joint"] == "rl_hip_j");
+        CHECK(steps[1]["result"]["link_map"]["fl_hip"] == "rl_hip");
+        REQUIRE(steps[2].contains("result"));
+        CHECK(steps[2]["result"]["root_link"] == "fr_hip");
+        CHECK(steps[2]["result"]["joint_map"]["fl_hip_j"] == "fr_hip_j");
+    }
+}

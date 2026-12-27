@@ -200,7 +200,7 @@ std::optional<OpError> validateMimic(const urdf::Robot& robot, const std::string
 Matrix matMul(const Matrix& left, const Matrix& right) { return MatrixMultiply(right, left); }
 
 // Returns true if geometry placed at link_world * origin produces a finite world matrix and finite
-// transformed bounding corners (when local bounds are available).
+// world bounds (when local bounds are available).
 bool areGeometryWorldBoundsFinite(const urdf::Geometry& geom,
                                   const std::optional<urdf::Origin>& origin,
                                   const Model* loaded_model, const Matrix& link_world) {
@@ -209,18 +209,7 @@ bool areGeometryWorldBoundsFinite(const urdf::Geometry& geom,
     if (!isFiniteMatrix(world_mat)) return false;
     const urdf::LocalBounds local = urdf::computeGeometryLocalBounds(geom, loaded_model);
     if (!local.valid) return true;
-    const float xs[2] = {local.min_pt.x, local.max_pt.x};
-    const float ys[2] = {local.min_pt.y, local.max_pt.y};
-    const float zs[2] = {local.min_pt.z, local.max_pt.z};
-    for (float x : xs) {
-        for (float y : ys) {
-            for (float z : zs) {
-                const Vector3 p = Vector3Transform(Vector3{x, y, z}, world_mat);
-                if (!isFiniteVec3(p)) return false;
-            }
-        }
-    }
-    return true;
+    return urdf::computeGeometryWorldBounds(geom, world_mat, loaded_model).valid;
 }
 
 // Virtual edits overlaid onto a robot during read-only prospective kinematics validation.
@@ -432,8 +421,8 @@ void collectSubtreeNames(const urdf::JointNodePtr& root_joint, std::vector<std::
     }
 }
 
-// Computes world bounds for one geometry placed at link_world * origin using shared local bounds.
-// Returns false if any transformed corner overflows finite float range.
+// Computes tight world bounds for one geometry placed at link_world * origin.
+// Returns false if transformed bounds overflow finite float range.
 bool accumulateGeometryBounds(const urdf::Geometry& geom, const std::optional<urdf::Origin>& origin,
                               const Model* loaded_model, const Matrix& link_world,
                               BoundsInfo& out) {
@@ -445,44 +434,19 @@ bool accumulateGeometryBounds(const urdf::Geometry& geom, const std::optional<ur
 
     const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
     const Matrix world_mat = MatrixMultiply(local_mat, link_world);
-    if (!isFiniteMatrix(world_mat)) return false;
-    const float xs[2] = {local.min_pt.x, local.max_pt.x};
-    const float ys[2] = {local.min_pt.y, local.max_pt.y};
-    const float zs[2] = {local.min_pt.z, local.max_pt.z};
-    Vector3 g_min{};
-    Vector3 g_max{};
-    bool first = true;
-    for (float x : xs) {
-        for (float y : ys) {
-            for (float z : zs) {
-                const Vector3 p = Vector3Transform(Vector3{x, y, z}, world_mat);
-                if (!isFiniteVec3(p)) return false;
-                if (first) {
-                    g_min = p;
-                    g_max = p;
-                    first = false;
-                } else {
-                    g_min.x = std::min(g_min.x, p.x);
-                    g_min.y = std::min(g_min.y, p.y);
-                    g_min.z = std::min(g_min.z, p.z);
-                    g_max.x = std::max(g_max.x, p.x);
-                    g_max.y = std::max(g_max.y, p.y);
-                    g_max.z = std::max(g_max.z, p.z);
-                }
-            }
-        }
-    }
+    const urdf::LocalBounds wb = urdf::computeGeometryWorldBounds(geom, world_mat, loaded_model);
+    if (!wb.valid) return false;
     if (!out.valid) {
-        out.min_pt = g_min;
-        out.max_pt = g_max;
+        out.min_pt = wb.min_pt;
+        out.max_pt = wb.max_pt;
         out.valid = true;
     } else {
-        out.min_pt.x = std::min(out.min_pt.x, g_min.x);
-        out.min_pt.y = std::min(out.min_pt.y, g_min.y);
-        out.min_pt.z = std::min(out.min_pt.z, g_min.z);
-        out.max_pt.x = std::max(out.max_pt.x, g_max.x);
-        out.max_pt.y = std::max(out.max_pt.y, g_max.y);
-        out.max_pt.z = std::max(out.max_pt.z, g_max.z);
+        out.min_pt.x = std::min(out.min_pt.x, wb.min_pt.x);
+        out.min_pt.y = std::min(out.min_pt.y, wb.min_pt.y);
+        out.min_pt.z = std::min(out.min_pt.z, wb.min_pt.z);
+        out.max_pt.x = std::max(out.max_pt.x, wb.max_pt.x);
+        out.max_pt.y = std::max(out.max_pt.y, wb.max_pt.y);
+        out.max_pt.z = std::max(out.max_pt.z, wb.max_pt.z);
     }
     return true;
 }
@@ -680,7 +644,7 @@ std::vector<JointPoseEntry> getPose(const urdf::Robot& robot) {
         if (e.is_mimic) {
             e.mimic_joint = jn->joint.mimic->joint;
         }
-        if (jn->joint.limit) {
+        if (jn->joint.limit && jn->joint.type != urdf::Joint::kContinuous) {
             e.lower = jn->joint.limit->lower;
             e.upper = jn->joint.limit->upper;
         }
@@ -690,7 +654,7 @@ std::vector<JointPoseEntry> getPose(const urdf::Robot& robot) {
 }
 
 OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::string, float>& targets,
-                                    bool reset_first, bool clamp_to_limits) {
+                                    bool reset_first, bool clamp_to_limits, bool strict) {
     PoseApplyResult result;
     std::map<std::string, urdf::JointNodePtr> joints_by_name;
     robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
@@ -748,6 +712,36 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
         result.applied[name] = val;
     }
 
+    if (strict) {
+        if (!result.unknown.empty()) {
+            std::string joined;
+            for (size_t i = 0; i < result.unknown.size(); ++i) {
+                if (i > 0) joined += ", ";
+                joined += "'" + result.unknown[i] + "'";
+            }
+            return OpResult<PoseApplyResult>::Failure(
+                "not_found", fmt::format("Unknown joint(s) in pose: {}.", joined), "joints");
+        }
+        if (!result.mimic_driven.empty()) {
+            const std::string& name = result.mimic_driven.front();
+            auto it = joints_by_name.find(name);
+            const std::string leader = (it != joints_by_name.end() && it->second->joint.mimic)
+                                           ? it->second->joint.mimic->joint
+                                           : "";
+            const std::string msg =
+                leader.empty()
+                    ? fmt::format("Joint '{}' is mimic-driven and cannot be set directly.", name)
+                    : fmt::format("Joint '{}' is mimic-driven by '{}'; set '{}' instead.", name,
+                                  leader, leader);
+            return OpResult<PoseApplyResult>::Failure("invalid_argument", msg, "joints");
+        }
+        if (!result.rejected.empty()) {
+            const auto& [name, reason] = *result.rejected.begin();
+            return OpResult<PoseApplyResult>::Failure(
+                "invalid_argument", fmt::format("Joint '{}' rejected: {}", name, reason), "joints");
+        }
+    }
+
     ProspectiveOverrides pose_ov;
     pose_ov.q_overrides = candidate_q;
     if (auto err = validateProspectiveKinematics(robot, pose_ov, "positions")) {
@@ -762,7 +756,9 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
         }
     }
 
-    robot.forwardKinematics();
+    if (changed) {
+        robot.forwardKinematics();
+    }
     robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
         if (jn->joint.isArticulated()) {
             result.effective[jn->joint.name] = jn->q;
@@ -1110,19 +1106,34 @@ OpResult<void> renameJoint(EditContext& ctx, const std::string& old_name,
     return OpResult<void>::Success(res.applied(), std::move(warnings));
 }
 
-OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::string& link_name) {
+OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::string& link_name,
+                                                const urdf::CloneOptions& options) {
     if (!ctx.robot) {
         return OpResult<urdf::SubtreeCloneResult>::Failure("no_robot", "No robot is loaded.");
+    }
+    if (auto err = validatePersistedName(options.replace_str, "replace", "Clone 'replace'",
+                                         /*allow_empty=*/true)) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(err->code, err->message, err->field);
+    }
+    if (options.root_origin && !isFiniteOrigin(*options.root_origin)) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(
+            "invalid_argument", "Clone 'origin' must have finite xyz and rpy.", "origin");
     }
     auto found = findLinkStrict(*ctx.robot, link_name);
     if (!found.value) {
         return OpResult<urdf::SubtreeCloneResult>::Failure(found.error.code, found.error.message,
                                                            "link");
     }
-    auto cmd = std::make_shared<CloneSubtreeCommand>(*found.value, ctx.robot, ctx.shader);
+    if (!(*found.value)->parent.lock()) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(
+            "invalid_argument", "Cannot clone or mirror the root link.", "link");
+    }
+    auto cmd = std::make_shared<CloneSubtreeCommand>(*found.value, ctx.robot, ctx.shader, options);
     const CommandResult res = runCommand(ctx, cmd);
     if (!res.ok()) {
-        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message, "link");
+        const std::string err_field =
+            (res.code == "invalid_argument" && !options.replace_str.empty()) ? "replace" : "link";
+        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message, err_field);
     }
     return OpResult<urdf::SubtreeCloneResult>::Success(cmd->cloneResult(), res.applied());
 }

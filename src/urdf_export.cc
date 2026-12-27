@@ -323,8 +323,10 @@ void jointToXmlNode(pugi::xml_node& joint_node, const Joint& joint) {
 
     if (joint.limit) {
         pugi::xml_node limit_node = joint_node.append_child("limit");
-        setFloatAttr(limit_node, "lower", joint.limit->lower);
-        setFloatAttr(limit_node, "upper", joint.limit->upper);
+        if (joint.type != Joint::kContinuous) {
+            setFloatAttr(limit_node, "lower", joint.limit->lower);
+            setFloatAttr(limit_node, "upper", joint.limit->upper);
+        }
         setFloatAttr(limit_node, "effort", joint.limit->effort);
         setFloatAttr(limit_node, "velocity", joint.limit->velocity);
     }

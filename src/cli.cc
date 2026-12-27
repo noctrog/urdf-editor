@@ -383,8 +383,83 @@ urdf::RobotPtr loadRobotFromDisk(const std::string& input_file,
     return *res.value;
 }
 
-// Reads joint positions from a YAML file and applies them strictly via ops::applyPose;
-// rejects unknown, non-articulated, or mimic-driven joints and surfaces clamping warnings.
+// Strictly parses joint positions from a JSON object ({"j1": 0.3} or {"joints": {"j1": 0.3}})
+// or flat "joint_name: value" YAML lines. Rejects malformed lines, trailing tokens, overflow, and
+// duplicate keys.
+bool parsePoseTextStrict(const std::string& raw_text, const std::string& source_label,
+                         std::map<std::string, float>& out_map, std::string& error_out) {
+    out_map.clear();
+    std::string trimmed = raw_text;
+    if (trimmed.size() >= 3 && static_cast<unsigned char>(trimmed[0]) == 0xEF &&
+        static_cast<unsigned char>(trimmed[1]) == 0xBB &&
+        static_cast<unsigned char>(trimmed[2]) == 0xBF) {
+        trimmed.erase(0, 3);
+    }
+    trimmed = editor::trimWhitespace(trimmed);
+    if (trimmed.empty()) {
+        error_out = fmt::format("pose file '{}' is empty.", source_label);
+        return false;
+    }
+
+    if (trimmed.front() == '{') {
+        std::string json_err;
+        if (!agent::validateStrictJson(trimmed, json_err)) {
+            error_out = fmt::format("pose file '{}' has invalid JSON: {}", source_label, json_err);
+            return false;
+        }
+        const json parsed = json::parse(trimmed, nullptr, /*allow_exceptions=*/false);
+        if (parsed.is_discarded() || !parsed.is_object()) {
+            error_out = fmt::format(
+                "pose file '{}' must be a JSON object mapping joint names to "
+                "numbers.",
+                source_label);
+            return false;
+        }
+        const json* mapping = &parsed;
+        if (parsed.size() == 1 && parsed.contains("joints") && parsed["joints"].is_object()) {
+            mapping = &parsed["joints"];
+        }
+        if (mapping->empty()) {
+            error_out = fmt::format("pose file '{}' contains no joint entries.", source_label);
+            return false;
+        }
+        for (auto it = mapping->begin(); it != mapping->end(); ++it) {
+            if (it.key().empty()) {
+                error_out =
+                    fmt::format("pose file '{}' contains an empty joint name.", source_label);
+                return false;
+            }
+            if (!it.value().is_number()) {
+                error_out =
+                    fmt::format("pose file '{}': value for joint '{}' must be a finite number.",
+                                source_label, it.key());
+                return false;
+            }
+            const double d = it.value().get<double>();
+            if (!std::isfinite(d) ||
+                std::abs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+                error_out = fmt::format(
+                    "pose file '{}': value for joint '{}' is out of finite "
+                    "float range.",
+                    source_label, it.key());
+                return false;
+            }
+            out_map[it.key()] = static_cast<float>(d);
+        }
+        return true;
+    }
+
+    std::string yaml_err;
+    if (!editor::parseJointPositionsYamlStrict(raw_text, out_map, yaml_err)) {
+        error_out = fmt::format("pose file '{}': {}", source_label, yaml_err);
+        return false;
+    }
+    return true;
+}
+
+// Reads joint positions from a JSON or flat YAML file and applies them strictly via
+// ops::applyPose; rejects syntax errors, duplicate keys, unknown, non-articulated, or
+// mimic-driven joints and surfaces clamping warnings.
 bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string& error_out,
                    std::vector<std::string>& warnings_out) {
     std::error_code ec;
@@ -400,10 +475,8 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
     }
     std::ostringstream buf;
     buf << pose_in.rdbuf();
-    const auto pose_map = editor::parseJointPositionsYaml(buf.str());
-    if (pose_map.empty()) {
-        error_out =
-            fmt::format("pose file '{}' contains no valid 'joint: value' entries.", pose_file);
+    std::map<std::string, float> pose_map;
+    if (!parsePoseTextStrict(buf.str(), pose_file, pose_map, error_out)) {
         return false;
     }
 
@@ -477,7 +550,8 @@ void printLiveUsage(std::ostream& out) {
         << "  --expected-rev <N>        Fail with 'conflict' if active document_revision "
            "differs\n\n"
         << "Discovery & session commands:\n"
-        << "  live list                 List running agent-bridge GUI instances\n"
+        << "  live list [--pid <pid>]   List running agent-bridge GUI instances (optionally "
+           "filtered)\n"
         << "  live status               Inspect open file, dirty flag, selection, revisions\n"
         << "  live new [--name N] [--discard-unsaved]\n"
         << "  live open <path> [--xacro-arg k=v] [--discard-unsaved]\n"
@@ -706,7 +780,13 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 err << "Error: " << rerr << '\n';
                 return 2;
             }
-            for (const auto& [k, val] : editor::parseJointPositionsYaml(raw)) {
+            std::map<std::string, float> parsed_pose;
+            std::string perr;
+            if (!parsePoseTextStrict(raw, *v, parsed_pose, perr)) {
+                err << "Error: " << perr << '\n';
+                return 2;
+            }
+            for (const auto& [k, val] : parsed_pose) {
                 pose_joints[k] = static_cast<double>(val);
                 has_pose_joints = true;
             }
@@ -900,17 +980,17 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
     return 0;
 }
 
-// Handles `skill show` and `skill install` to print or install the bundled SKILL.md.
+// Handles `skill [show]` and `skill install` to print or install the bundled SKILL.md.
 int runSkillSubcommand(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
-    if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
-        out << "Usage:\n"
-            << "  urdf-editor skill show                                   Print bundled SKILL.md\n"
-            << "  urdf-editor skill install [--dir <path>] [--overwrite]   Install SKILL.md into "
-               "~/.agents/skills/urdf-editor/\n";
+    if (args.size() < 2 || args[1] == "show") {
+        out << embedded_skill::kSkillMarkdown;
         return flushOutput(out, err);
     }
-    if (args[1] == "show") {
-        out << embedded_skill::kSkillMarkdown;
+    if (args[1] == "-h" || args[1] == "--help") {
+        out << "Usage:\n"
+            << "  urdf-editor skill [show]                                 Print bundled SKILL.md\n"
+            << "  urdf-editor skill install [--dir <path>] [--overwrite]   Install SKILL.md into "
+               "~/.agents/skills/urdf-editor/\n";
         return flushOutput(out, err);
     }
     if (args[1] == "install") {
@@ -1011,9 +1091,28 @@ int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, s
 
     const std::string& sub = args[1];
     if (sub == "list") {
+        std::optional<int64_t> filter_pid;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--pid") {
+                if (i + 1 >= args.size()) {
+                    err << "Error: --pid requires an integer PID.\n";
+                    return 2;
+                }
+                int64_t p = 0;
+                if (!parseSingleInt64(args[++i], p) || p <= 0) {
+                    err << "Error: --pid must be a positive integer.\n";
+                    return 2;
+                }
+                filter_pid = p;
+            } else {
+                err << "Error: unknown option '" << args[i] << "' for 'live list'.\n";
+                return 2;
+            }
+        }
         const auto instances = ipc::listInstances();
         json arr = json::array();
         for (const auto& inst : instances) {
+            if (filter_pid && inst.pid != *filter_pid) continue;
             arr.push_back({{"protocol", inst.protocol},
                            {"instance_id", inst.instance_id},
                            {"pid", inst.pid},
@@ -1507,20 +1606,29 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         }
         robot->forwardKinematics();
     } else {
+        auto emitEarlyErr = [&](const std::string& code, const std::string& msg) {
+            json env = json::parse(
+                agent::makeErrorResponseJson("", cmd, code, msg, "", "", 0, 0, /*pretty=*/false),
+                nullptr, /*allow_exceptions=*/false);
+            if (!env.is_discarded() && env.is_object()) {
+                env["output_written"] = false;
+                out << env.dump(2) << '\n';
+            } else {
+                out << agent::makeErrorResponseJson("", cmd, code, msg, "", "", 0, 0,
+                                                    /*pretty=*/true)
+                    << '\n';
+            }
+        };
         std::string load_err;
         robot = loadRobotFromDisk(input_file, xacro_args, load_err);
         if (!robot) {
-            out << agent::makeErrorResponseJson("", cmd, "load_failed", load_err, "", "", 0, 0,
-                                                /*pretty=*/true)
-                << '\n';
+            emitEarlyErr("load_failed", load_err);
             return 1;
         }
         if (!pose_file.empty()) {
             std::string pose_err;
             if (!applyPoseFile(pose_file, *robot, pose_err, pose_warnings)) {
-                out << agent::makeErrorResponseJson("", cmd, "pose_failed", pose_err, "", "", 0, 0,
-                                                    /*pretty=*/true)
-                    << '\n';
+                emitEarlyErr("pose_failed", pose_err);
                 return 1;
             }
         } else {
@@ -1730,7 +1838,7 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  " << prog_name
         << " live <command> [options]                                 Control live bridge\n"
         << "  " << prog_name
-        << " capabilities | skill show|install                        Agent discovery\n\n"
+        << " capabilities | skill [show|install]                      Agent discovery\n\n"
         << "Global options:\n"
         << "  -h, --help                Show this help message and exit\n"
         << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n\n"
@@ -1739,17 +1847,18 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "             get-transform, bounds, validate [--strict], stats,\n"
         << "             self-collision [--min-tested-pairs N], export-urdf\n"
         << "  Structure: rename-robot, add-joint, delete-link, delete-joint, reparent-joint,\n"
-        << "             rename-link, rename-joint, clone-subtree, mirror-subtree\n"
+        << "             rename-link, rename-joint, clone-subtree [--find S --replace R\n"
+        << "             --xyz x,y,z --rpy r,p,y], mirror-subtree\n"
         << "  Edit:      update-link, update-joint, compute-inertia [--all|--indices i,j\n"
         << "             [--mass-fractions f0,f1]], fit-collision, add-compound --shape JSON\n"
         << "             [--target visual|collision|both] [--material M] [--name-prefix P],\n"
         << "             material-add, material-update, material-rename, material-delete\n"
-        << "  Pose/View: set-pose, render, select (live)\n"
-        << "  Session:   live list, live status, live new, live open, live reload,\n"
+        << "  Pose/View: set-pose [--strict], render, select (live)\n"
+        << "  Session:   live list [--pid P], live status, live new, live open, live reload,\n"
         << "             live save, live undo, live redo, batch, request\n\n"
         << "Headless & input options:\n"
         << "  --new [name]              Start from a new empty robot (default root: base_link)\n"
-        << "  --pose <file.yaml>        Apply joint positions from flat YAML (joint: value)\n"
+        << "  --pose <file.json|yaml>   Apply joint positions from strict JSON or flat YAML\n"
         << "  --xacro-arg <name=value>  Pass a <xacro:arg> override for .xacro inputs\n"
         << "  --args <json>             Pass structured JSON args for any subcommand\n"
         << "  --args-file <path|->      Read structured JSON args from file or stdin\n"

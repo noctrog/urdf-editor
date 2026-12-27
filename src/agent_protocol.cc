@@ -656,11 +656,13 @@ json jointToJson(const urdf::JointNodePtr& jn) {
     j["q"] = numOrNull(jn->q);
     j["origin"] = jt.origin ? originToJson(*jt.origin) : json(nullptr);
     j["axis"] = jt.axis ? vec3ToJson(jt.axis->xyz) : json(nullptr);
-    j["limit"] = jt.limit ? json{{"lower", numOrNull(jt.limit->lower)},
-                                 {"upper", numOrNull(jt.limit->upper)},
-                                 {"effort", numOrNull(jt.limit->effort)},
-                                 {"velocity", numOrNull(jt.limit->velocity)}}
-                          : json(nullptr);
+    const bool has_pos_limits = jt.type != urdf::Joint::kContinuous;
+    j["limit"] = jt.limit
+                     ? json{{"lower", has_pos_limits ? numOrNull(jt.limit->lower) : json(nullptr)},
+                            {"upper", has_pos_limits ? numOrNull(jt.limit->upper) : json(nullptr)},
+                            {"effort", numOrNull(jt.limit->effort)},
+                            {"velocity", numOrNull(jt.limit->velocity)}}
+                     : json(nullptr);
     j["dynamics"] = jt.dynamics ? json{{"damping", numOrNull(jt.dynamics->damping)},
                                        {"friction", numOrNull(jt.dynamics->friction)}}
                                 : json(nullptr);
@@ -1349,15 +1351,16 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 {"ok", true},
                 {"changed", sr.changed},
             };
-            static const std::set<std::string> kReadOnlyResultCmds = {
-                "status",    "capabilities",  "tree",           "get-robot",     "get-link",
-                "get-joint", "get-materials", "get-pose",       "get-transform", "bounds",
-                "validate",  "stats",         "self-collision", "export-urdf",   "render",
+            static const std::set<std::string> kKeepSummaryResultCmds = {
+                "status",        "capabilities",   "tree",           "get-robot",     "get-link",
+                "get-joint",     "get-materials",  "get-pose",       "get-transform", "bounds",
+                "validate",      "stats",          "self-collision", "export-urdf",   "render",
+                "clone-subtree", "mirror-subtree",
             };
             const bool is_preview =
                 !sr.changed && (sub_cmd == "compute-inertia" || sub_cmd == "fit-collision");
             const bool keep_result =
-                !summary || kReadOnlyResultCmds.count(sub_cmd) > 0 || is_preview;
+                !summary || kKeepSummaryResultCmds.count(sub_cmd) > 0 || is_preview;
             if (keep_result) {
                 step_entry["result"] = std::move(sr.result);
             }
@@ -1809,11 +1812,25 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "clone-subtree") {
-        if (auto unk = rejectUnknownKeys(args, {"link"}, "args")) return failOp(*unk);
+        if (auto unk = rejectUnknownKeys(args, {"link", "find", "replace", "origin"}, "args")) {
+            return failOp(*unk);
+        }
         std::string link_name;
         ops::OpError err;
         if (!requireString(args, "link", link_name, err)) return failOp(err);
-        auto res = ops::cloneSubtree(ctx, link_name);
+        urdf::CloneOptions opts;
+        if ((args.contains("find") && !args["find"].is_null() &&
+             !readStrictString(args["find"], opts.find_str, "find", err)) ||
+            (args.contains("replace") && !args["replace"].is_null() &&
+             !readStrictString(args["replace"], opts.replace_str, "replace", err))) {
+            return failOp(err);
+        }
+        if (args.contains("origin") && !args["origin"].is_null()) {
+            urdf::Origin origin;
+            if (!readOrigin(args["origin"], origin, "origin", err)) return failOp(err);
+            opts.root_origin = origin;
+        }
+        auto res = ops::cloneSubtree(ctx, link_name, opts);
         if (!res.ok || !res.value) return failOp(res.error);
         if (res.changed && hooks.on_mutated) hooks.on_mutated();
         out.ok = true;
@@ -2393,13 +2410,15 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "set-pose") {
-        if (auto unk = rejectUnknownKeys(args, {"joints", "reset", "clamp"}, "args")) {
+        if (auto unk = rejectUnknownKeys(args, {"joints", "reset", "clamp", "strict"}, "args")) {
             return failOp(*unk);
         }
         bool reset = false;
         bool clamp = true;
+        bool strict = false;
         ops::OpError err;
-        if (!readOptBool(args, "reset", reset, err) || !readOptBool(args, "clamp", clamp, err)) {
+        if (!readOptBool(args, "reset", reset, err) || !readOptBool(args, "clamp", clamp, err) ||
+            !readOptBool(args, "strict", strict, err)) {
             return failOp(err);
         }
         std::map<std::string, float> targets;
@@ -2416,9 +2435,9 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 targets[it.key()] = val;
             }
         }
-        auto res = ops::applyPose(*ctx.robot, targets, reset, clamp);
+        auto res = ops::applyPose(*ctx.robot, targets, reset, clamp, strict);
         if (!res.ok || !res.value) return failOp(res.error);
-        if (hooks.on_pose_changed) hooks.on_pose_changed();
+        if (res.changed && hooks.on_pose_changed) hooks.on_pose_changed();
         out.ok = true;
         out.changed = res.changed;
         out.result = json{
@@ -2547,7 +2566,11 @@ std::string buildCapabilitiesJson(bool pretty) {
          {{"joint", "string"}, {"parent", "string"}, {"preserve_world_transform", "bool?"}}},
         {"rename-link", {{"old_name", "string"}, {"new_name", "string"}}},
         {"rename-joint", {{"old_name", "string"}, {"new_name", "string"}}},
-        {"clone-subtree", {{"link", "string"}}},
+        {"clone-subtree",
+         {{"link", "string"},
+          {"find", "string?"},
+          {"replace", "string?"},
+          {"origin", "origin?(overrides cloned root joint origin)"}}},
         {"mirror-subtree",
          {{"link", "string"},
           {"axis", "x|y|z?"},
@@ -2593,7 +2616,11 @@ std::string buildCapabilitiesJson(bool pretty) {
          {{"name", "string"}, {"rgba", "[r,g,b,a]|null?"}, {"texture_file", "string|null?"}}},
         {"material-rename", {{"old_name", "string"}, {"new_name", "string"}}},
         {"material-delete", {{"name", "string"}}},
-        {"set-pose", {{"joints", "{name:float}?"}, {"reset", "bool?"}, {"clamp", "bool?"}}},
+        {"set-pose",
+         {{"joints", "{name:float}?"},
+          {"reset", "bool?"},
+          {"clamp", "bool?"},
+          {"strict", "bool?(default false; fail atomically on unknown, mimic, or fixed joints)"}}},
         {"select",
          {{"link", "string?"}, {"joint", "string?"}, {"none", "bool?"}, {"focus", "bool?"}}},
         {"render",
@@ -2621,7 +2648,9 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"batch",
          {{"commands", "[{cmd,args?}]"},
           {"stop_on_check_failure", "bool?(default true)"},
-          {"summary", "bool?(default false; omits per-step mutation results)"}}},
+          {"summary",
+           "bool?(default false; omits bulky per-step mutation results, preserves read-only, "
+           "preview, and clone/mirror name maps)"}}},
     };
     json types = {
         {"vec3", "[x, y, z] finite numbers"},
@@ -2697,9 +2726,13 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"safety_controller",
            "{k_velocity?,k_position?,soft_lower_limit?,soft_upper_limit?}|null?"}}},
         {"render_background", "'#RRGGBB', '#RRGGBBAA', [r,g,b], or [r,g,b,a] in [0,1]"},
+        {"pose_file",
+         "JSON object {\"joint\": value} or {\"joints\": {\"joint\": value}} (preferred), or "
+         "strict flat YAML 'joint: value' (rejects malformed values, duplicate keys, unknown, "
+         "non-articulated, and mimic-driven joints; clamps out-of-range values with a warning)"},
         {"pose_yaml",
-         "Flat YAML mapping 'joint_name: <radians_or_meters>' (rejects unknown or mimic-driven "
-         "joints; clamps out-of-range values with a warning)"},
+         "Strict flat YAML mapping 'joint_name: <radians_or_meters>' (also accepts JSON objects; "
+         "rejects malformed values, duplicate keys, unknown, or mimic-driven joints)"},
     };
     json cap = {
         {"protocol", kProtocolVersion},

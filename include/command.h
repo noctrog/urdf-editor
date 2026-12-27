@@ -718,12 +718,17 @@ class AttachSubtreeCommand : public Command {
 class CloneSubtreeCommand : public AttachSubtreeCommand {
    public:
     // Configures cloning source's subtree and attaching it under source's parent link.
-    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot, const Shader& shader);
+    CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot, const Shader& shader,
+                        urdf::CloneOptions options = {});
 
    protected:
     urdf::SubtreeCloneResult buildSubtree(const urdf::LinkNodePtr& source,
                                           const urdf::LinkNodePtr& attach_parent,
                                           const urdf::RobotPtr& robot) override;
+
+   private:
+    // Optional find/replace naming rules and root joint origin override.
+    urdf::CloneOptions options_;
 };
 
 // Mirrors a non-root link subtree across a coordinate plane and attaches it beside its source.

@@ -199,6 +199,8 @@ struct PreparedRender {
     std::set<const urdf::LinkNode*> colliding_links;
     // Count of geometries skipped during AABB calculation (e.g. missing mesh files).
     size_t skipped_bounds_geometries = 0;
+    // Non-fatal warnings surfaced in the render response envelope (e.g. missing meshes).
+    std::vector<std::string> warnings;
 };
 
 // Pure-CPU validation, destination checks, camera fitting, clip-plane selection, and framing

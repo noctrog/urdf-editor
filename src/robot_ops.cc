@@ -86,7 +86,8 @@ bool containsMirrorToken(const std::string& haystack, const std::string& needle)
 
 // Shared implementation for cloneSubtree() and mirrorSubtree() (mirrors when mirror_opts != null).
 SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
-                                    const RobotPtr& robot, const MirrorOptions* mirror_opts) {
+                                    const RobotPtr& robot, const MirrorOptions* mirror_opts,
+                                    const CloneOptions* clone_opts) {
     SubtreeCloneResult result;
     if (!source || !attach_parent || !robot) return result;
     auto parent_joint = source->parent.lock();
@@ -98,6 +99,7 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
     robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
 
     const Vector3 s = mirror_opts ? mirrorSigns(mirror_opts->axis) : Vector3{1.0F, 1.0F, 1.0F};
+    const bool use_clone_replace = !mirror_opts && clone_opts && !clone_opts->find_str.empty();
     std::vector<JointNodePtr> created_joints;
 
     auto mirrorGeom = [&](Geometry geom) -> Geometry {
@@ -112,11 +114,34 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
     };
 
     auto nextName = [&](const std::string& orig, std::set<std::string>& used) -> std::string {
-        std::string name = mirror_opts ? uniqueMirrorName(orig, mirror_opts->find_str,
-                                                          mirror_opts->replace_str, used)
-                                       : deduplicateName(orig, used, "_copy");
+        std::string name;
+        if (mirror_opts) {
+            name = uniqueMirrorName(orig, mirror_opts->find_str, mirror_opts->replace_str, used);
+        } else if (use_clone_replace) {
+            std::string candidate =
+                applyMirrorName(orig, clone_opts->find_str, clone_opts->replace_str);
+            if (candidate.empty()) {
+                candidate = orig;
+            }
+            name = deduplicateName(candidate, used, "_copy");
+        } else {
+            name = deduplicateName(orig, used, "_copy");
+        }
         used.insert(name);
         return name;
+    };
+
+    auto renameOptionalElementName = [&](std::optional<std::string>& opt_name) {
+        if (!opt_name) return;
+        if (mirror_opts) {
+            const std::string renamed =
+                applyMirrorName(*opt_name, mirror_opts->find_str, mirror_opts->replace_str);
+            opt_name = renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
+        } else if (use_clone_replace) {
+            const std::string renamed =
+                applyMirrorName(*opt_name, clone_opts->find_str, clone_opts->replace_str);
+            opt_name = renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
+        }
     };
 
     std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =
@@ -138,16 +163,9 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
 
         for (const Visual& vis : src_link->link.visual) {
             Visual new_vis = vis;
-            if (mirror_opts) {
-                if (new_vis.name) {
-                    const std::string renamed = applyMirrorName(
-                        *new_vis.name, mirror_opts->find_str, mirror_opts->replace_str);
-                    new_vis.name =
-                        renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
-                }
-                if (new_vis.origin) {
-                    new_vis.origin = mirrorOrigin(*new_vis.origin, mirror_opts->axis);
-                }
+            renameOptionalElementName(new_vis.name);
+            if (mirror_opts && new_vis.origin) {
+                new_vis.origin = mirrorOrigin(*new_vis.origin, mirror_opts->axis);
             }
             new_vis.geometry = mirrorGeom(vis.geometry);
             new_link.visual.push_back(std::move(new_vis));
@@ -155,16 +173,9 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
 
         for (const Collision& col : src_link->link.collision) {
             Collision new_col = col;
-            if (mirror_opts) {
-                if (new_col.name) {
-                    const std::string renamed = applyMirrorName(
-                        *new_col.name, mirror_opts->find_str, mirror_opts->replace_str);
-                    new_col.name =
-                        renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
-                }
-                if (new_col.origin) {
-                    new_col.origin = mirrorOrigin(*new_col.origin, mirror_opts->axis);
-                }
+            renameOptionalElementName(new_col.name);
+            if (mirror_opts && new_col.origin) {
+                new_col.origin = mirrorOrigin(*new_col.origin, mirror_opts->axis);
             }
             new_col.geometry = mirrorGeom(col.geometry);
             new_link.collision.push_back(std::move(new_col));
@@ -178,7 +189,9 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
         Joint new_joint(jname.c_str(), new_parent->link.name.c_str(),
                         new_link_node->link.name.c_str(), "fixed");
         new_joint.type = src_joint->joint.type;
-        if (src_joint->joint.origin) {
+        if (!mirror_opts && clone_opts && clone_opts->root_origin && src_joint == parent_joint) {
+            new_joint.origin = *clone_opts->root_origin;
+        } else if (src_joint->joint.origin) {
             new_joint.origin = mirror_opts
                                    ? mirrorOrigin(*src_joint->joint.origin, mirror_opts->axis)
                                    : *src_joint->joint.origin;
@@ -348,19 +361,19 @@ std::string uniqueMirrorName(const std::string& orig, const std::string& find_st
 }
 
 SubtreeCloneResult cloneSubtreeDetailed(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
-                                        const RobotPtr& robot) {
-    return cloneSubtreeImpl(source, attach_parent, robot, nullptr);
+                                        const RobotPtr& robot, const CloneOptions& options) {
+    return cloneSubtreeImpl(source, attach_parent, robot, nullptr, &options);
 }
 
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
-                          const RobotPtr& robot) {
-    return cloneSubtreeDetailed(source, attach_parent, robot).joint;
+                          const RobotPtr& robot, const CloneOptions& options) {
+    return cloneSubtreeDetailed(source, attach_parent, robot, options).joint;
 }
 
 SubtreeCloneResult mirrorSubtreeDetailed(const LinkNodePtr& source,
                                          const LinkNodePtr& attach_parent, const RobotPtr& robot,
                                          const MirrorOptions& options) {
-    return cloneSubtreeImpl(source, attach_parent, robot, &options);
+    return cloneSubtreeImpl(source, attach_parent, robot, &options, nullptr);
 }
 
 JointNodePtr mirrorSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,

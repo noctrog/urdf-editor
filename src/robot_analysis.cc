@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <type_traits>
 #include <utility>
@@ -373,6 +374,79 @@ bool isPhysicalInertia(const Inertia& inertia) {
     return classifyPhysicalInertia(inertia) == InertiaValidity::kValid;
 }
 
+namespace {
+
+// Thread-safe cache of unscaled CPU mesh LocalBounds keyed by (resolved_path, file_size, mtime)
+// so repeated headless bounds/kinematics checks do not re-parse unchanged mesh files via Assimp.
+LocalBounds loadCachedMeshUnitBounds(const std::string& resolved_path) {
+    struct CacheEntry {
+        uintmax_t file_size = 0;
+        int64_t mtime_ticks = 0;
+        LocalBounds bounds;
+    };
+    static std::mutex cache_mu;
+    static std::map<std::string, CacheEntry> cache;
+
+    std::error_code ec;
+    if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec) || ec) {
+        return LocalBounds{};
+    }
+    const uintmax_t fsize = std::filesystem::file_size(resolved_path, ec);
+    if (ec) return LocalBounds{};
+    const auto mtime = std::filesystem::last_write_time(resolved_path, ec);
+    if (ec) return LocalBounds{};
+    const int64_t ticks = static_cast<int64_t>(mtime.time_since_epoch().count());
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (auto it = cache.find(resolved_path);
+            it != cache.end() && it->second.file_size == fsize && it->second.mtime_ticks == ticks) {
+            return it->second.bounds;
+        }
+    }
+
+    LocalBounds computed;
+    Vector3 mn{};
+    Vector3 mx{};
+    if (LoadMeshBoundsFromFile(resolved_path, mn, mx)) {
+        computed.min_pt = mn;
+        computed.max_pt = mx;
+        computed.valid = true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (cache.size() >= 512) {
+            cache.clear();
+        }
+        cache[resolved_path] = CacheEntry{fsize, ticks, computed};
+    }
+    return computed;
+}
+
+LocalBounds scaleLocalBounds(const LocalBounds& unit, Vector3 scale) {
+    LocalBounds out;
+    if (!unit.valid || !isFiniteVec3(scale)) return out;
+    const double x0 = static_cast<double>(unit.min_pt.x) * static_cast<double>(scale.x);
+    const double x1 = static_cast<double>(unit.max_pt.x) * static_cast<double>(scale.x);
+    const double y0 = static_cast<double>(unit.min_pt.y) * static_cast<double>(scale.y);
+    const double y1 = static_cast<double>(unit.max_pt.y) * static_cast<double>(scale.y);
+    const double z0 = static_cast<double>(unit.min_pt.z) * static_cast<double>(scale.z);
+    const double z1 = static_cast<double>(unit.max_pt.z) * static_cast<double>(scale.z);
+    const double vals[6] = {x0, x1, y0, y1, z0, z1};
+    for (double v : vals) {
+        if (!std::isfinite(v) || std::abs(v) > static_cast<double>(FLT_MAX)) return out;
+    }
+    out.min_pt = {static_cast<float>(std::min(x0, x1)), static_cast<float>(std::min(y0, y1)),
+                  static_cast<float>(std::min(z0, z1))};
+    out.max_pt = {static_cast<float>(std::max(x0, x1)), static_cast<float>(std::max(y0, y1)),
+                  static_cast<float>(std::max(z0, z1))};
+    out.valid = true;
+    return out;
+}
+
+}  // namespace
+
 LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* loaded_model) {
     return std::visit(
         [loaded_model]([[maybe_unused]] const auto& shape) -> LocalBounds {
@@ -399,27 +473,141 @@ LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* lo
                 out.valid = true;
             } else if constexpr (std::is_same_v<T, Mesh>) {
                 if (!isFiniteVec3(shape.scale)) return out;
-                ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
-                out = computeMeshesLocalBounds(mesh_list.meshes, shape.scale);
+                if (loaded_model != nullptr) {
+                    ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
+                    out = computeMeshesLocalBounds(mesh_list.meshes, shape.scale);
+                } else {
+                    out = scaleLocalBounds(loadCachedMeshUnitBounds(shape.resolved_path),
+                                           shape.scale);
+                }
             }
             return out;
         },
         geometry.shape);
 }
 
-bool validateCpuMeshFile(const std::string& resolved_path) {
-    std::error_code ec;
-    if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec)) {
-        return false;
+LocalBounds computeGeometryWorldBounds(const Geometry& geometry, const Matrix& world_mat,
+                                       const Model* loaded_model) {
+    LocalBounds out;
+    const float mv[16] = {world_mat.m0,  world_mat.m1,  world_mat.m2,  world_mat.m3,
+                          world_mat.m4,  world_mat.m5,  world_mat.m6,  world_mat.m7,
+                          world_mat.m8,  world_mat.m9,  world_mat.m10, world_mat.m11,
+                          world_mat.m12, world_mat.m13, world_mat.m14, world_mat.m15};
+    for (float f : mv) {
+        if (!std::isfinite(f)) return out;
     }
-    Mesh mesh_geom(resolved_path.c_str(), resolved_path);
-    ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(mesh_geom, nullptr);
-    for (const ::Mesh& m : mesh_list.meshes) {
-        if (m.vertices != nullptr && m.vertexCount > 0) {
-            return true;
+
+    auto finishSymmetric = [&](double cx, double cy, double cz, double hx, double hy,
+                               double hz) -> LocalBounds {
+        LocalBounds b;
+        const double mins[3] = {cx - hx, cy - hy, cz - hz};
+        const double maxs[3] = {cx + hx, cy + hy, cz + hz};
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(mins[i]) || !std::isfinite(maxs[i]) ||
+                std::abs(mins[i]) > static_cast<double>(FLT_MAX) ||
+                std::abs(maxs[i]) > static_cast<double>(FLT_MAX)) {
+                return b;
+            }
+        }
+        b.min_pt = {static_cast<float>(mins[0]), static_cast<float>(mins[1]),
+                    static_cast<float>(mins[2])};
+        b.max_pt = {static_cast<float>(maxs[0]), static_cast<float>(maxs[1]),
+                    static_cast<float>(maxs[2])};
+        b.valid = true;
+        return b;
+    };
+
+    const double cx = world_mat.m12;
+    const double cy = world_mat.m13;
+    const double cz = world_mat.m14;
+
+    if (const auto* sph = geometry.as<Sphere>()) {
+        if (!isPositiveFinite(sph->radius)) return out;
+        const double r = sph->radius;
+        const double hx = r * std::sqrt(static_cast<double>(world_mat.m0) * world_mat.m0 +
+                                        static_cast<double>(world_mat.m4) * world_mat.m4 +
+                                        static_cast<double>(world_mat.m8) * world_mat.m8);
+        const double hy = r * std::sqrt(static_cast<double>(world_mat.m1) * world_mat.m1 +
+                                        static_cast<double>(world_mat.m5) * world_mat.m5 +
+                                        static_cast<double>(world_mat.m9) * world_mat.m9);
+        const double hz = r * std::sqrt(static_cast<double>(world_mat.m2) * world_mat.m2 +
+                                        static_cast<double>(world_mat.m6) * world_mat.m6 +
+                                        static_cast<double>(world_mat.m10) * world_mat.m10);
+        return finishSymmetric(cx, cy, cz, hx, hy, hz);
+    }
+
+    if (const auto* cyl = geometry.as<Cylinder>()) {
+        if (!isPositiveFinite(cyl->radius) || !isPositiveFinite(cyl->length)) return out;
+        const double r = cyl->radius;
+        const double hl = 0.5 * static_cast<double>(cyl->length);
+        const double hx = hl * std::abs(static_cast<double>(world_mat.m8)) +
+                          r * std::sqrt(static_cast<double>(world_mat.m0) * world_mat.m0 +
+                                        static_cast<double>(world_mat.m4) * world_mat.m4);
+        const double hy = hl * std::abs(static_cast<double>(world_mat.m9)) +
+                          r * std::sqrt(static_cast<double>(world_mat.m1) * world_mat.m1 +
+                                        static_cast<double>(world_mat.m5) * world_mat.m5);
+        const double hz = hl * std::abs(static_cast<double>(world_mat.m10)) +
+                          r * std::sqrt(static_cast<double>(world_mat.m2) * world_mat.m2 +
+                                        static_cast<double>(world_mat.m6) * world_mat.m6);
+        return finishSymmetric(cx, cy, cz, hx, hy, hz);
+    }
+
+    if (const auto* box = geometry.as<Box>()) {
+        if (!isPositiveFinite(box->size.x) || !isPositiveFinite(box->size.y) ||
+            !isPositiveFinite(box->size.z)) {
+            return out;
+        }
+        const double bx = 0.5 * static_cast<double>(box->size.x);
+        const double by = 0.5 * static_cast<double>(box->size.y);
+        const double bz = 0.5 * static_cast<double>(box->size.z);
+        const double hx = bx * std::abs(static_cast<double>(world_mat.m0)) +
+                          by * std::abs(static_cast<double>(world_mat.m4)) +
+                          bz * std::abs(static_cast<double>(world_mat.m8));
+        const double hy = bx * std::abs(static_cast<double>(world_mat.m1)) +
+                          by * std::abs(static_cast<double>(world_mat.m5)) +
+                          bz * std::abs(static_cast<double>(world_mat.m9));
+        const double hz = bx * std::abs(static_cast<double>(world_mat.m2)) +
+                          by * std::abs(static_cast<double>(world_mat.m6)) +
+                          bz * std::abs(static_cast<double>(world_mat.m10));
+        return finishSymmetric(cx, cy, cz, hx, hy, hz);
+    }
+
+    const LocalBounds local = computeGeometryLocalBounds(geometry, loaded_model);
+    if (!local.valid) return out;
+    const float xs[2] = {local.min_pt.x, local.max_pt.x};
+    const float ys[2] = {local.min_pt.y, local.max_pt.y};
+    const float zs[2] = {local.min_pt.z, local.max_pt.z};
+    Vector3 g_min{};
+    Vector3 g_max{};
+    bool first = true;
+    for (float x : xs) {
+        for (float y : ys) {
+            for (float z : zs) {
+                const Vector3 p = Vector3Transform(Vector3{x, y, z}, world_mat);
+                if (!isFiniteVec3(p)) return out;
+                if (first) {
+                    g_min = p;
+                    g_max = p;
+                    first = false;
+                } else {
+                    g_min.x = std::min(g_min.x, p.x);
+                    g_min.y = std::min(g_min.y, p.y);
+                    g_min.z = std::min(g_min.z, p.z);
+                    g_max.x = std::max(g_max.x, p.x);
+                    g_max.y = std::max(g_max.y, p.y);
+                    g_max.z = std::max(g_max.z, p.z);
+                }
+            }
         }
     }
-    return false;
+    out.min_pt = g_min;
+    out.max_pt = g_max;
+    out.valid = true;
+    return out;
+}
+
+bool validateCpuMeshFile(const std::string& resolved_path) {
+    return loadCachedMeshUnitBounds(resolved_path).valid;
 }
 
 namespace {
@@ -1082,49 +1270,22 @@ Vector3 computeEdgeContactPoint(const WorldCollisionShape& a, int axis_a,
     return closestSegmentsMidpoint(p1, q1, p2, q2);
 }
 
-// Transforms the 8 corners of local by world_mat and expands stats's world bounding box.
-// Returns false if any transformed corner overflows finite float range.
-bool expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotStats& stats) {
-    if (!local.valid) return false;
-    const float xs[2] = {local.min_pt.x, local.max_pt.x};
-    const float ys[2] = {local.min_pt.y, local.max_pt.y};
-    const float zs[2] = {local.min_pt.z, local.max_pt.z};
-    Vector3 g_min{};
-    Vector3 g_max{};
-    bool first = true;
-    for (float x : xs) {
-        for (float y : ys) {
-            for (float z : zs) {
-                const Vector3 p = Vector3Transform(Vector3{x, y, z}, world_mat);
-                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-                    return false;
-                }
-                if (first) {
-                    g_min = p;
-                    g_max = p;
-                    first = false;
-                } else {
-                    g_min.x = std::min(g_min.x, p.x);
-                    g_min.y = std::min(g_min.y, p.y);
-                    g_min.z = std::min(g_min.z, p.z);
-                    g_max.x = std::max(g_max.x, p.x);
-                    g_max.y = std::max(g_max.y, p.y);
-                    g_max.z = std::max(g_max.z, p.z);
-                }
-            }
-        }
-    }
+// Expands stats's world bounding box with geometry's tight analytical world AABB.
+bool expandWorldBounds(const Geometry& geom, const Matrix& world_mat, const Model* loaded,
+                       RobotStats& stats) {
+    const LocalBounds wb = computeGeometryWorldBounds(geom, world_mat, loaded);
+    if (!wb.valid) return false;
     if (!stats.has_bounds) {
-        stats.bounds_min = g_min;
-        stats.bounds_max = g_max;
+        stats.bounds_min = wb.min_pt;
+        stats.bounds_max = wb.max_pt;
         stats.has_bounds = true;
     } else {
-        stats.bounds_min.x = std::min(stats.bounds_min.x, g_min.x);
-        stats.bounds_min.y = std::min(stats.bounds_min.y, g_min.y);
-        stats.bounds_min.z = std::min(stats.bounds_min.z, g_min.z);
-        stats.bounds_max.x = std::max(stats.bounds_max.x, g_max.x);
-        stats.bounds_max.y = std::max(stats.bounds_max.y, g_max.y);
-        stats.bounds_max.z = std::max(stats.bounds_max.z, g_max.z);
+        stats.bounds_min.x = std::min(stats.bounds_min.x, wb.min_pt.x);
+        stats.bounds_min.y = std::min(stats.bounds_min.y, wb.min_pt.y);
+        stats.bounds_min.z = std::min(stats.bounds_min.z, wb.min_pt.z);
+        stats.bounds_max.x = std::max(stats.bounds_max.x, wb.max_pt.x);
+        stats.bounds_max.y = std::max(stats.bounds_max.y, wb.max_pt.y);
+        stats.bounds_max.z = std::max(stats.bounds_max.z, wb.max_pt.z);
     }
     return true;
 }
@@ -1447,14 +1608,9 @@ RobotStats computeRobotStats(const Robot& robot) {
         }
         auto accumulate = [&](const Geometry& geom, const std::optional<Origin>& origin,
                               const Model* loaded) {
-            const LocalBounds local = computeGeometryLocalBounds(geom, loaded);
-            if (!local.valid) {
-                ++stats.skipped_geometries;
-                return;
-            }
             const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
             const Matrix world_mat = MatrixMultiply(local_mat, link->w_T_l);
-            if (!expandWorldBounds(local, world_mat, stats)) {
+            if (!expandWorldBounds(geom, world_mat, loaded, stats)) {
                 ++stats.skipped_geometries;
             }
         };

@@ -889,6 +889,20 @@ struct LocalBounds {
 LocalBounds computeGeometryLocalBounds(const Geometry& geometry,
                                        const Model* loaded_model = nullptr);
 
+// Computes the tight world-space axis-aligned bounding box for geometry transformed by world_mat.
+// Uses analytical world extents for Sphere, Cylinder, and Box (rotation-invariant for spheres and
+// axially spun cylinders) and cached local AABB corners for Mesh geometries.
+//
+// Args:
+//   geometry: URDF primitive or mesh shape to measure.
+//   world_mat: World transform placing geometry into world space.
+//   loaded_model: Optional pre-loaded raylib Model reused for mesh vertices when non-null.
+//
+// Returns:
+//   LocalBounds storing world min_pt/max_pt with valid == true, or invalid on overflow/error.
+LocalBounds computeGeometryWorldBounds(const Geometry& geometry, const Matrix& world_mat,
+                                       const Model* loaded_model = nullptr);
+
 // Validates that resolved_path exists on disk and parses into at least one non-empty CPU mesh.
 bool validateCpuMeshFile(const std::string& resolved_path);
 
@@ -1015,21 +1029,32 @@ struct SubtreeCloneResult {
     std::map<std::string, std::string> joint_map;
 };
 
+// Configuration for cloneSubtree() / cloneSubtreeDetailed().
+struct CloneOptions {
+    // Optional token to find when renaming cloned links, joints, visuals, and collisions.
+    std::string find_str;
+    // Replacement string substituted for find_str when find_str is non-empty.
+    std::string replace_str;
+    // Optional origin overriding the cloned root joint's origin relative to attach_parent.
+    std::optional<Origin> root_origin;
+};
+
 // Clones source and every descendant, returning the new detached root joint and old->new maps.
 //
 // Args:
 //   source: Non-root link at the top of the subtree to clone.
 //   attach_parent: Parent link referenced by the cloned root joint.
 //   robot: Robot whose existing link and joint names are avoided during deduplication.
+//   options: Optional find/replace naming rules and cloned root joint origin override.
 //
 // Returns:
 //   SubtreeCloneResult with empty joint if source is the root link or inputs are null.
 SubtreeCloneResult cloneSubtreeDetailed(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
-                                        const RobotPtr& robot);
+                                        const RobotPtr& robot, const CloneOptions& options = {});
 
 // Clones source and every descendant, returning the detached root joint targeting attach_parent.
 JointNodePtr cloneSubtree(const LinkNodePtr& source, const LinkNodePtr& attach_parent,
-                          const RobotPtr& robot);
+                          const RobotPtr& robot, const CloneOptions& options = {});
 
 // Coordinate plane across which a subtree is mirrored (in the attach parent's frame).
 enum class MirrorAxis { kX, kY, kZ };

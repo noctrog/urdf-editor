@@ -132,6 +132,18 @@ ImportedScene LoadSceneFromFile(const std::string& filename, bool load_materials
 //   Vector of CPU-side raylib meshes.
 std::vector<Mesh> LoadMeshesFromFile(const std::string& filename);
 
+// Computes the unscaled local-space axis-aligned bounding box of a mesh file via Assimp without
+// generating smooth normals or allocating GPU/raylib vertex buffers.
+//
+// Args:
+//   filename: Path to a mesh asset supported by Assimp.
+//   min_out: Receives the minimum finite vertex corner when the function returns true.
+//   max_out: Receives the maximum finite vertex corner when the function returns true.
+//
+// Returns:
+//   True if at least one triangle mesh with finite vertices was parsed from filename.
+bool LoadMeshBoundsFromFile(const std::string& filename, Vector3& min_out, Vector3& max_out);
+
 // Imports a model file, optionally loading embedded materials/textures onto its submeshes.
 //
 // Args:

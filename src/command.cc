@@ -1353,13 +1353,14 @@ void AttachSubtreeCommand::undo() {
 }
 
 CloneSubtreeCommand::CloneSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot,
-                                         const Shader& shader)
-    : AttachSubtreeCommand(std::move(source), std::move(robot), shader) {}
+                                         const Shader& shader, urdf::CloneOptions options)
+    : AttachSubtreeCommand(std::move(source), std::move(robot), shader),
+      options_(std::move(options)) {}
 
 urdf::SubtreeCloneResult CloneSubtreeCommand::buildSubtree(const urdf::LinkNodePtr& source,
                                                            const urdf::LinkNodePtr& attach_parent,
                                                            const urdf::RobotPtr& robot) {
-    return urdf::cloneSubtreeDetailed(source, attach_parent, robot);
+    return urdf::cloneSubtreeDetailed(source, attach_parent, robot, options_);
 }
 
 MirrorSubtreeCommand::MirrorSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot,

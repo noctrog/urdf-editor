@@ -333,6 +333,51 @@ std::vector<Mesh> LoadMeshesFromFile(const std::string& filename) {
     return LoadSceneFromFile(filename, /*load_materials=*/false).meshes;
 }
 
+bool LoadMeshBoundsFromFile(const std::string& filename, Vector3& min_out, Vector3& max_out) {
+    Assimp::Importer importer;
+    importer.SetPropertyInteger(AI_CONFIG_PP_SBP_REMOVE,
+                                aiPrimitiveType_POINT | aiPrimitiveType_LINE);
+    const unsigned int flags =
+        aiProcess_Triangulate | aiProcess_PreTransformVertices | aiProcess_SortByPType;
+    const aiScene* scene = importer.ReadFile(filename, flags);
+    if (!scene || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !scene->mRootNode) {
+        return false;
+    }
+
+    bool found = false;
+    Vector3 mn{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+               std::numeric_limits<float>::infinity()};
+    Vector3 mx{-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+               -std::numeric_limits<float>::infinity()};
+    for (unsigned int i = 0; i < scene->mNumMeshes; ++i) {
+        const aiMesh* m = scene->mMeshes[i];
+        if (!m || m->mNumVertices == 0 || m->mNumFaces == 0 || !m->mVertices) continue;
+        bool has_tri = false;
+        for (unsigned int f = 0; f < m->mNumFaces; ++f) {
+            if (m->mFaces[f].mNumIndices == 3) {
+                has_tri = true;
+                break;
+            }
+        }
+        if (!has_tri) continue;
+        for (unsigned int v = 0; v < m->mNumVertices; ++v) {
+            const aiVector3D& p = m->mVertices[v];
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            mn.x = std::min(mn.x, p.x);
+            mn.y = std::min(mn.y, p.y);
+            mn.z = std::min(mn.z, p.z);
+            mx.x = std::max(mx.x, p.x);
+            mx.y = std::max(mx.y, p.y);
+            mx.z = std::max(mx.z, p.z);
+            found = true;
+        }
+    }
+    if (!found) return false;
+    min_out = mn;
+    max_out = mx;
+    return true;
+}
+
 void OwnedModel::reset() noexcept {
     // Release only GPU textures allocated exclusively for this imported model (never borrowed
     // URDF material textures, shared visual shaders, or raylib's default white texture).

@@ -506,6 +506,120 @@ inline std::map<std::string, float> parseJointPositionsYaml(const std::string& t
     return out;
 }
 
+// Strictly parses "joint_name: value" YAML lines using locale-independent numeric parsing.
+// Rejects malformed lines, trailing tokens (e.g. "1.6rad"), non-finite/overflow values, and
+// duplicate keys, populating error_out with the offending line number.
+inline bool parseJointPositionsYamlStrict(const std::string& text,
+                                          std::map<std::string, float>& out,
+                                          std::string& error_out) {
+    out.clear();
+    std::string input = text;
+    if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
+        static_cast<unsigned char>(input[1]) == 0xBB &&
+        static_cast<unsigned char>(input[2]) == 0xBF) {
+        input.erase(0, 3);
+    }
+
+    auto stripCommentOutsideQuotes = [](const std::string& raw) -> std::string {
+        char quote = '\0';
+        bool escaped = false;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const char c = raw[i];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (quote == '"' && c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (quote != '\0') {
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '#') {
+                return raw.substr(0, i);
+            }
+        }
+        return raw;
+    };
+
+    auto unquoteKey = [](std::string key) -> std::string {
+        if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+            std::string unescaped;
+            unescaped.reserve(key.size() - 2);
+            for (size_t i = 1; i + 1 < key.size(); ++i) {
+                if (key[i] == '\\' && i + 2 < key.size()) {
+                    ++i;
+                }
+                unescaped.push_back(key[i]);
+            }
+            return unescaped;
+        }
+        if (key.size() >= 2 && key.front() == '\'' && key.back() == '\'') {
+            return key.substr(1, key.size() - 2);
+        }
+        return key;
+    };
+
+    std::map<std::string, size_t> seen_line;
+    std::istringstream iss(input);
+    std::string raw_line;
+    size_t line_no = 0;
+    while (std::getline(iss, raw_line)) {
+        ++line_no;
+        std::string line = trimWhitespace(stripCommentOutsideQuotes(raw_line));
+        if (line.empty()) continue;
+        if (line.size() >= 2 && line[0] == '-' &&
+            std::isspace(static_cast<unsigned char>(line[1]))) {
+            line = trimWhitespace(line.substr(2));
+        }
+
+        const size_t colon = line.rfind(':');
+        if (colon == std::string::npos) {
+            error_out = "line " + std::to_string(line_no) +
+                        ": expected 'joint_name: value' (got '" + line + "').";
+            return false;
+        }
+        const std::string key = unquoteKey(trimWhitespace(line.substr(0, colon)));
+        const std::string val_str = trimWhitespace(line.substr(colon + 1));
+        if (key.empty()) {
+            error_out = "line " + std::to_string(line_no) + ": empty joint name.";
+            return false;
+        }
+        if (val_str.empty()) {
+            error_out = "line " + std::to_string(line_no) + ": missing numeric value for joint '" +
+                        key + "'.";
+            return false;
+        }
+        if (auto prev = seen_line.find(key); prev != seen_line.end()) {
+            error_out = "line " + std::to_string(line_no) + ": duplicate joint '" + key +
+                        "' (first defined on line " + std::to_string(prev->second) + ").";
+            return false;
+        }
+
+        std::istringstream num_in(val_str);
+        num_in.imbue(std::locale::classic());
+        double dval = 0.0;
+        char trailing = '\0';
+        if (!(num_in >> dval) || (num_in >> trailing) || !std::isfinite(dval) ||
+            std::abs(dval) > static_cast<double>(std::numeric_limits<float>::max())) {
+            error_out = "line " + std::to_string(line_no) + ": invalid numeric value '" + val_str +
+                        "' for joint '" + key + "' (expected a finite number in radians/meters).";
+            return false;
+        }
+        seen_line[key] = line_no;
+        out[key] = static_cast<float>(dval);
+    }
+    if (out.empty()) {
+        error_out = "contains no 'joint: value' entries.";
+        return false;
+    }
+    return true;
+}
+
 // Checks whether two path strings refer to the same file on disk (handling symlinks/hardlinks
 // when both exist, and falling back to weakly_canonical / lexical normalization otherwise).
 //

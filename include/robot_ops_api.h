@@ -487,18 +487,22 @@ OpResult<BoundsInfo> computeBounds(const urdf::Robot& robot,
 std::vector<JointPoseEntry> getPose(const urdf::Robot& robot);
 
 // Applies joint positions (optionally resetting all joints first) and reports exact outcomes.
-// Rejects the entire update without mutating `robot` if prospective mimic/FK evaluation overflows.
+// Rejects the entire update without mutating `robot` if prospective mimic/FK evaluation overflows,
+// or if `strict` is true and any requested joint is unknown, mimic-driven, or rejected.
 //
 // Args:
 //   robot: Robot to pose and update via forwardKinematics().
 //   targets: Map of joint name to target coordinate (radians or meters).
 //   reset_first: When true, resets all non-mimic articulated joints toward 0 before applying.
 //   clamp_to_limits: When true, clamps revolute and prismatic targets to declared <limit> bounds.
+//   strict: When true, fails atomically if any requested joint is unknown, mimic-driven, or
+//     non-articulated/non-finite.
 //
 // Returns:
 //   PoseApplyResult detailing applied, clamped, skipped, rejected, and effective coordinates.
 OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::string, float>& targets,
-                                    bool reset_first = false, bool clamp_to_limits = true);
+                                    bool reset_first = false, bool clamp_to_limits = true,
+                                    bool strict = false);
 
 // Renames the <robot name="..."> attribute via an undoable command.
 //
@@ -583,10 +587,12 @@ OpResult<void> renameJoint(EditContext& ctx, const std::string& old_name,
 // Args:
 //   ctx: Execution context providing the target robot, optional history buffer, and shader.
 //   link_name: Unique name of the non-root link rooting the subtree to clone.
+//   options: Optional find/replace naming rules and cloned root joint origin override.
 //
 // Returns:
 //   SubtreeCloneResult containing the new root joint and old-to-new name maps.
-OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::string& link_name);
+OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::string& link_name,
+                                                const urdf::CloneOptions& options = {});
 
 // Mirrors a non-root link subtree across a plane and attaches it under the same parent link.
 //

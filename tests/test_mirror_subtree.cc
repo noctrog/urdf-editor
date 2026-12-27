@@ -293,3 +293,70 @@ TEST_CASE("MirrorSubtreeCommand: execute, undo, redo, and mirror_mesh_scale=fals
     REQUIRE(root->children.size() == 2);
     CHECK(root->children[1]->child->link.name == "right_arm");
 }
+
+TEST_CASE("CloneSubtreeCommand: find/replace renaming, root origin override, and undo/redo") {
+    auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+    auto robot = std::make_shared<urdf::Robot>(root);
+
+    urdf::Link hip("fl_hip");
+    urdf::Visual vis;
+    vis.name = "fl_hip_vis";
+    vis.geometry = urdf::Geometry(urdf::Box({0.1F, 0.1F, 0.1F}));
+    hip.visual.push_back(vis);
+
+    urdf::Joint hip_j("fl_hip_j", "base_link", "fl_hip", "revolute");
+    hip_j.origin = urdf::Origin({0.25F, 0.12F, 0.0F}, {0.0F, 0.0F, 0.0F});
+    hip_j.limit = urdf::Limit(-1.0F, 1.0F, 10.0F, 2.0F);
+    auto hip_jn = std::make_shared<urdf::JointNode>(hip_j, root, nullptr);
+    auto hip_ln = std::make_shared<urdf::LinkNode>(hip, hip_jn);
+    hip_jn->child = hip_ln;
+    root->children.push_back(hip_jn);
+
+    urdf::Link calf("fl_calf");
+    urdf::Joint knee_j("fl_knee_j", "fl_hip", "fl_calf", "revolute");
+    knee_j.origin = urdf::Origin({0.0F, 0.0F, -0.2F}, {0.0F, 0.0F, 0.0F});
+    knee_j.limit = urdf::Limit(-1.5F, 1.5F, 10.0F, 2.0F);
+    knee_j.mimic = urdf::Mimic{"fl_hip_j", 0.5F, 0.0F};
+    auto knee_jn = std::make_shared<urdf::JointNode>(knee_j, hip_ln, nullptr);
+    auto calf_ln = std::make_shared<urdf::LinkNode>(calf, knee_jn);
+    knee_jn->child = calf_ln;
+    hip_ln->children.push_back(knee_jn);
+
+    urdf::CloneOptions opts;
+    opts.find_str = "fl_";
+    opts.replace_str = "rl_";
+    opts.root_origin = urdf::Origin({-0.25F, 0.12F, 0.0F}, {0.0F, 0.0F, 0.1F});
+
+    CommandBuffer buf;
+    Shader shader{};
+    auto cmd = std::make_shared<CloneSubtreeCommand>(hip_ln, robot, shader, opts);
+    buf.add(cmd);
+    buf.execute();
+
+    REQUIRE(root->children.size() == 2);
+    const auto& cloned_hip_j = root->children[1];
+    CHECK(cloned_hip_j->joint.name == "rl_hip_j");
+    CHECK(cloned_hip_j->child->link.name == "rl_hip");
+    REQUIRE(cloned_hip_j->child->link.visual.size() == 1);
+    REQUIRE(cloned_hip_j->child->link.visual[0].name.has_value());
+    CHECK(*cloned_hip_j->child->link.visual[0].name == "rl_hip_vis");
+    REQUIRE(cloned_hip_j->joint.origin.has_value());
+    CHECK(cloned_hip_j->joint.origin->xyz.x == doctest::Approx(-0.25F));
+    CHECK(cloned_hip_j->joint.origin->rpy.z == doctest::Approx(0.1F));
+
+    // Child joint keeps its relative origin and remaps internal mimic to rl_hip_j.
+    REQUIRE(cloned_hip_j->child->children.size() == 1);
+    const auto& cloned_knee_j = cloned_hip_j->child->children[0];
+    CHECK(cloned_knee_j->joint.name == "rl_knee_j");
+    CHECK(cloned_knee_j->child->link.name == "rl_calf");
+    REQUIRE(cloned_knee_j->joint.origin.has_value());
+    CHECK(cloned_knee_j->joint.origin->xyz.z == doctest::Approx(-0.2F));
+    REQUIRE(cloned_knee_j->joint.mimic.has_value());
+    CHECK(cloned_knee_j->joint.mimic->joint == "rl_hip_j");
+
+    buf.undo();
+    CHECK(root->children.size() == 1);
+    buf.redo();
+    REQUIRE(root->children.size() == 2);
+    CHECK(root->children[1]->joint.name == "rl_hip_j");
+}
