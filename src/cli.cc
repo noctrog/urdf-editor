@@ -324,8 +324,13 @@ bool responsePassesSemanticChecks(const json& resp) {
             return r.contains("valid") && r["valid"].is_boolean() && r["valid"].get<bool>();
         }
         if (c == "self-collision") {
-            return r.contains("collision_free") && r["collision_free"].is_boolean() &&
-                   r["collision_free"].get<bool>();
+            const bool col_free = r.contains("collision_free") &&
+                                  r["collision_free"].is_boolean() &&
+                                  r["collision_free"].get<bool>();
+            const bool meets_min = !r.contains("meets_min_tested_pairs") ||
+                                   (r["meets_min_tested_pairs"].is_boolean() &&
+                                    r["meets_min_tested_pairs"].get<bool>());
+            return col_free && meets_min;
         }
         return true;
     };
@@ -378,8 +383,10 @@ urdf::RobotPtr loadRobotFromDisk(const std::string& input_file,
     return *res.value;
 }
 
-// Reads joint positions from a YAML file and applies them to robot; returns false on error.
-bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string& error_out) {
+// Reads joint positions from a YAML file and applies them strictly via ops::applyPose;
+// rejects unknown, non-articulated, or mimic-driven joints and surfaces clamping warnings.
+bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string& error_out,
+                   std::vector<std::string>& warnings_out) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(pose_file, ec)) {
         error_out =
@@ -399,11 +406,62 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
             fmt::format("pose file '{}' contains no valid 'joint: value' entries.", pose_file);
         return false;
     }
-    if (editor::applyJointPositions(robot, pose_map, true) == 0) {
-        error_out = fmt::format(
-            "none of the joints in pose file '{}' matched an articulated joint in the robot.",
-            pose_file);
+
+    // Index joints to validate keys before applying any partial pose.
+    std::map<std::string, urdf::JointNodePtr> joints_by_name;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
+        if (joints_by_name.count(jn->joint.name) == 0) {
+            joints_by_name[jn->joint.name] = jn;
+        }
+    });
+    std::vector<std::string> unknown;
+    for (const auto& [name, val] : pose_map) {
+        auto it = joints_by_name.find(name);
+        if (it == joints_by_name.end()) {
+            unknown.push_back(name);
+            continue;
+        }
+        const urdf::Joint& jt = it->second->joint;
+        if (!jt.isArticulated()) {
+            error_out =
+                fmt::format("joint '{}' in pose file '{}' is not articulated.", name, pose_file);
+            return false;
+        }
+        if (jt.isMimic()) {
+            error_out = fmt::format(
+                "joint '{}' in pose file '{}' is mimic-driven by '{}'; set '{}' instead.", name,
+                pose_file, jt.mimic->joint, jt.mimic->joint);
+            return false;
+        }
+        if (!std::isfinite(val)) {
+            error_out = fmt::format("joint '{}' in pose file '{}' has a non-finite value.", name,
+                                    pose_file);
+            return false;
+        }
+    }
+    if (!unknown.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < unknown.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += "'" + unknown[i] + "'";
+        }
+        error_out = fmt::format("unknown joint(s) in pose file '{}': {}.", pose_file, joined);
         return false;
+    }
+
+    const auto res =
+        ops::applyPose(robot, pose_map, /*reset_first=*/false, /*clamp_to_limits=*/true);
+    if (!res.ok) {
+        error_out = res.error.message;
+        return false;
+    }
+    if (res.value) {
+        for (const auto& [name, clamped_val] : res.value->clamped) {
+            const float requested = pose_map.at(name);
+            warnings_out.push_back(
+                fmt::format("Pose file '{}' clamped joint '{}' from {} to {} (joint limit).",
+                            pose_file, name, requested, clamped_val));
+        }
     }
     return true;
 }
@@ -435,7 +493,15 @@ void printLiveUsage(std::ostream& out) {
         << "              [--fov DEG] [--margin F] [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus L]\n"
         << "              [--aa|--no-aa] [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
+        << "              (default overlays: visuals,frames,grid; pass --overlays visuals for "
+           "clean "
+           "renders)\n"
         << "              [--size WxH]\n\n"
+        << "Hidden bridge lifecycle:\n"
+        << "  urdf-editor --agent-bridge --headless [robot.urdf] &   # start background session\n"
+        << "  urdf-editor live list                                  # discover PID\n"
+        << "  urdf-editor live status --pid <pid>                    # target explicitly\n"
+        << "  kill -TERM <pid>                                       # clean shutdown\n\n"
         << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
         << "Use `--args <json>`, `--args-file <path|->`, `--file <path>`, `--stdin`, or "
            "`--summary` (for batch).\n";
@@ -1424,6 +1490,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     // resources are released while the hidden OpenGL context (if opened) is still active.
     render::HeadlessRenderSession render_session;
     urdf::RobotPtr robot;
+    std::vector<std::string> pose_warnings;
     if (create_new) {
         if (auto msg = editor::validatePersistedNameError(new_robot_name, "--new robot name",
                                                           /*allow_empty=*/true)) {
@@ -1450,7 +1517,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         }
         if (!pose_file.empty()) {
             std::string pose_err;
-            if (!applyPoseFile(pose_file, *robot, pose_err)) {
+            if (!applyPoseFile(pose_file, *robot, pose_err, pose_warnings)) {
                 out << agent::makeErrorResponseJson("", cmd, "pose_failed", pose_err, "", "", 0, 0,
                                                     /*pretty=*/true)
                     << '\n';
@@ -1512,12 +1579,17 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
                                  std::optional<bool> check_passed) -> int {
         json env = json::parse(raw_json, nullptr, /*allow_exceptions=*/false);
         if (!env.is_discarded() && env.is_object()) {
-            if (needs_persistence || !write_dest.empty() || effective_cmd == "render" ||
-                effective_cmd == "batch" || any_render_written) {
-                env["output_written"] = output_written;
-            }
+            env["output_written"] = output_written;
             if (check_passed.has_value()) {
                 env["check_passed"] = *check_passed;
+            }
+            if (!pose_warnings.empty()) {
+                if (!env.contains("warnings") || !env["warnings"].is_array()) {
+                    env["warnings"] = json::array();
+                }
+                for (const auto& w : pose_warnings) {
+                    env["warnings"].push_back(w);
+                }
             }
             out << env.dump(2) << '\n';
         } else {
@@ -1556,6 +1628,9 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     bool output_written = any_render_written;
     if (!dry_run && !write_dest.empty()) {
         if (write_dest == "-") {
+            for (const auto& w : pose_warnings) {
+                err << "Warning: " << w << '\n';
+            }
             if (!parsed_resp.is_discarded() && parsed_resp.is_object()) {
                 auto emitWarnings = [&](const json& obj) {
                     if (!obj.contains("warnings") || !obj["warnings"].is_array()) return;
@@ -1695,6 +1770,8 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  --aa | --no-aa            Force or disable 2x supersampling (default: auto <=2048)\n"
         << "  --focus <link>            Frame a specific link instead of the whole robot\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
+        << "                            (default: visuals,frames,grid; use --overlays visuals for "
+           "clean renders)\n"
         << "  --size WxH                Image/tile dimensions in 64..4096 (default 1024x768; "
            "640x480/tile on contact sheets)\n\n"
         << "Run '" << prog_name << " live --help' or '" << prog_name

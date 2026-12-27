@@ -123,7 +123,10 @@ std::vector<ValidationMessage> Robot::validate() const {
         }
 
         // Reversed bounds are legal XML but not a useful finite joint range.
-        if (j.limit && j.limit->lower >= j.limit->upper) {
+        // Position bounds (lower/upper) only apply to revolute and prismatic joints; continuous
+        // joints may specify effort/velocity limits without position bounds (defaulting to 0).
+        if ((j.type == Joint::kRevolute || j.type == Joint::kPrismatic) && j.limit &&
+            j.limit->lower >= j.limit->upper) {
             msgs.push_back({ValidationMessage::kWarning,
                             fmt::format("Joint '{}': limit lower ({}) >= upper ({})", j.name,
                                         j.limit->lower, j.limit->upper)});

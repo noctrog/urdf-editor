@@ -823,11 +823,116 @@ struct SingleResult {
     std::vector<std::string> warnings;
 };
 
+// Returns true when cmd is a recognized protocol command name.
+bool isKnownCommand(const std::string& cmd) {
+    static const std::set<std::string> kKnown = {
+        "capabilities",
+        "status",
+        "new",
+        "open",
+        "reload",
+        "save",
+        "undo",
+        "redo",
+        "select",
+        "render",
+        "batch",
+        "tree",
+        "get-robot",
+        "get-link",
+        "get-joint",
+        "get-materials",
+        "get-pose",
+        "get-transform",
+        "bounds",
+        "validate",
+        "stats",
+        "self-collision",
+        "export-urdf",
+        "rename-robot",
+        "add-joint",
+        "delete-link",
+        "delete-joint",
+        "reparent-joint",
+        "rename-link",
+        "rename-joint",
+        "clone-subtree",
+        "mirror-subtree",
+        "update-link",
+        "update-joint",
+        "compute-inertia",
+        "fit-collision",
+        "add-compound",
+        "material-add",
+        "material-update",
+        "material-rename",
+        "material-delete",
+        "set-pose",
+    };
+    return kKnown.count(cmd) > 0;
+}
+
+// Evaluates whether a single validate or self-collision result payload passed its semantic check.
+bool singleCheckResultPassed(const std::string& cmd, const json& r) {
+    if (!r.is_object()) return true;
+    if (cmd == "validate") {
+        return r.contains("valid") && r["valid"].is_boolean() && r["valid"].get<bool>();
+    }
+    if (cmd == "self-collision") {
+        const bool col_free = r.contains("collision_free") && r["collision_free"].is_boolean() &&
+                              r["collision_free"].get<bool>();
+        const bool meets_min =
+            !r.contains("meets_min_tested_pairs") ||
+            (r["meets_min_tested_pairs"].is_boolean() && r["meets_min_tested_pairs"].get<bool>());
+        return col_free && meets_min;
+    }
+    return true;
+}
+
+// Computes the top-level check_passed flag for validate, self-collision, and batch responses.
+std::optional<bool> computeCheckPassed(const std::string& cmd, const SingleResult& sr) {
+    if (cmd == "validate" || cmd == "self-collision") {
+        if (!sr.ok) return std::nullopt;
+        return singleCheckResultPassed(cmd, sr.result);
+    }
+    if (cmd == "batch") {
+        if (!sr.ok) {
+            if (sr.error.code == "validation_failed" || sr.error.code == "collision_failed") {
+                return false;
+            }
+            return std::nullopt;
+        }
+        if (sr.result.is_object() && sr.result.contains("steps") && sr.result["steps"].is_array()) {
+            for (const auto& step : sr.result["steps"]) {
+                if (!step.is_object()) continue;
+                if (!step.contains("ok") || !step["ok"].is_boolean() || !step["ok"].get<bool>()) {
+                    return false;
+                }
+                if (step.contains("cmd") && step["cmd"].is_string() && step.contains("result")) {
+                    if (!singleCheckResultPassed(step["cmd"].get<std::string>(), step["result"])) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return std::nullopt;
+}
+
 // Dispatches a single already-parsed command + args object against ctx and hooks.
 // Rejects nested "batch" commands when in_batch is true.
 SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditContext& ctx,
                             const ExecutionHooks& hooks, bool in_batch) {
     SingleResult out;
+    if (!isKnownCommand(cmd)) {
+        const std::string msg =
+            (cmd == "instances")
+                ? "Unknown command 'instances'. Use 'live list' to list running instances."
+                : fmt::format("Unknown command '{}'.", cmd);
+        out.error = {"unknown_command", "cmd", msg};
+        return out;
+    }
     if (!args.is_object()) {
         out.error = {"invalid_argument", "args", "Command 'args' must be a JSON object."};
         return out;
@@ -1228,11 +1333,14 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                     return failBatchStep(i, sub_cmd, "validation_failed", "",
                                          "Validation check failed.", std::move(sr.result));
                 }
-                if (sub_cmd == "self-collision" && sr.result.contains("collision_free") &&
-                    sr.result["collision_free"].is_boolean() &&
-                    !sr.result["collision_free"].get<bool>()) {
+                if (sub_cmd == "self-collision" && !singleCheckResultPassed(sub_cmd, sr.result)) {
+                    const bool meets_min = !sr.result.contains("meets_min_tested_pairs") ||
+                                           (sr.result["meets_min_tested_pairs"].is_boolean() &&
+                                            sr.result["meets_min_tested_pairs"].get<bool>());
                     return failBatchStep(i, sub_cmd, "collision_failed", "",
-                                         "Self-collision check failed.", std::move(sr.result));
+                                         !meets_min ? "Self-collision coverage check failed."
+                                                    : "Self-collision check failed.",
+                                         std::move(sr.result));
                 }
             }
             json step_entry{
@@ -1491,8 +1599,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         }
         out.ok = true;
         out.result = json{
-            {"collision_free",
-             rep.pairs.empty() && rep.skipped_geometries.empty() && meets_min_tested_pairs},
+            {"collision_free", rep.pairs.empty() && rep.skipped_geometries.empty()},
             {"complete", rep.skipped_geometries.empty()},
             {"meets_min_tested_pairs", meets_min_tested_pairs},
             {"algorithm", "obb_sphere_sat"},
@@ -2502,7 +2609,9 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"focus", "string?"},
           {"eye", "vec3?"},
           {"target", "vec3?"},
-          {"overlays", "[visuals|collisions|frames|inertials|grid|xray|self-collisions]?"},
+          {"overlays",
+           "[visuals|collisions|frames|inertials|grid|xray|self-collisions]?(default "
+           "[visuals,frames,grid]; pass [visuals] for a clean render)"},
           {"margin", "float[0..0.45)?(default 0.08)"},
           {"ortho_height", "float>0?(ortho only, meters)"},
           {"fov_deg", "float(1..170)?(persp only, default 45)"},
@@ -2579,14 +2688,18 @@ std::string buildCapabilitiesJson(bool pretty) {
          {{"type", "revolute|continuous|prismatic|fixed|floating|planar?"},
           {"origin", "origin|null?"},
           {"axis", "vec3|null?"},
-          {"limit", "{lower,upper,effort,velocity}|null?"},
+          {"limit",
+           "{lower?,upper?,effort?,velocity?}|null?(lower/upper checked on revolute/prismatic "
+           "only)"},
           {"dynamics", "{damping,friction}|null?"},
           {"mimic", "{joint,multiplier?,offset?}|null?"},
           {"calibration", "{rising?,falling?}|null?"},
           {"safety_controller",
            "{k_velocity?,k_position?,soft_lower_limit?,soft_upper_limit?}|null?"}}},
         {"render_background", "'#RRGGBB', '#RRGGBBAA', [r,g,b], or [r,g,b,a] in [0,1]"},
-        {"pose_yaml", "Flat YAML mapping 'joint_name: <radians_or_meters>'"},
+        {"pose_yaml",
+         "Flat YAML mapping 'joint_name: <radians_or_meters>' (rejects unknown or mimic-driven "
+         "joints; clamps out-of-range values with a warning)"},
     };
     json cap = {
         {"protocol", kProtocolVersion},
@@ -2609,8 +2722,8 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"exit_codes",
          {{"0", "Command succeeded and semantic checks (validate/self-collision) passed"},
           {"1",
-           "Command failed, IPC error, or semantic check returned valid=false / "
-           "collision_free=false (inspect stdout JSON)"},
+           "Command failed, IPC error, or semantic check returned check_passed=false (inspect "
+           "stdout JSON)"},
           {"2", "CLI flag or usage error (inspect stderr)"}}},
         {"modes",
          {{"headless",
@@ -2747,10 +2860,14 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         }
 
         SingleResult sr = dispatchSingle(cmd, args, ctx, hooks, /*in_batch=*/false);
+        const std::optional<bool> check_passed = computeCheckPassed(cmd, sr);
         if (!sr.ok) {
             json env = makeErrEnvelope(id, cmd, sr.error.code, sr.error.message, sr.error.field,
                                        getDocId(hooks), getDocRev(ctx, hooks),
                                        getPoseRev(ctx, hooks), sr.changed);
+            if (check_passed.has_value()) {
+                env["check_passed"] = *check_passed;
+            }
             if (!sr.result.is_null()) {
                 env["result"] = std::move(sr.result);
             }
@@ -2759,6 +2876,9 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
 
         json env =
             makeOkEnvelope(id, cmd, sr.changed, std::move(sr.result), sr.warnings, ctx, hooks);
+        if (check_passed.has_value()) {
+            env["check_passed"] = *check_passed;
+        }
         return {true, sr.changed, env.dump(indent)};
     } catch (const std::exception& e) {
         json env = makeErrEnvelope(id, cmd, "internal_error", e.what(), "", getDocId(hooks),

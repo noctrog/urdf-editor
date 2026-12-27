@@ -2164,7 +2164,7 @@ TEST_CASE("Multi-shape compute-inertia, min-tested-pairs, supersample policy, an
         const json resp = json::parse(out.str());
         CHECK(resp["ok"] == true);
         CHECK(resp["check_passed"] == false);
-        CHECK(resp["result"]["collision_free"] == false);
+        CHECK(resp["result"]["collision_free"] == true);
         CHECK(resp["result"]["meets_min_tested_pairs"] == false);
         CHECK(resp["result"]["coverage"]["tested_pairs"] == 1);
     }
@@ -2557,5 +2557,157 @@ TEST_CASE("Multi-shape compute-inertia, min-tested-pairs, supersample policy, an
         CHECK(out.str().find("<robot") != std::string::npos);
         CHECK(err.str().find("Warning:") != std::string::npos);
         CHECK(err.str().find("overlap") != std::string::npos);
+    }
+}
+
+TEST_CASE(
+    "Black-box QA regressions: continuous limits, strict pose, live check_passed, unknown cmds") {
+    TempDir dir("urdf_editor_qa_regressions");
+
+    // 1. Continuous joint with effort/velocity-only limit passes strict validation (no spurious
+    // lower >= upper warning), while revolute with lower >= upper still warns.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        const auto add_wheel = agent::executeRequest(
+            R"({"protocol":1,"cmd":"add-joint","args":{"parent":"base_link","name":"wheel_drive","child_link":"wheel","type":"continuous","axis":[0,1,0],"limit":{"effort":35.0,"velocity":5.0}}})",
+            ctx);
+        REQUIRE(add_wheel.ok);
+
+        const auto val =
+            agent::executeRequest(R"({"protocol":1,"cmd":"validate","args":{"strict":true}})", ctx);
+        REQUIRE(val.ok);
+        const json vj = json::parse(val.json);
+        CHECK(vj["check_passed"] == true);
+        CHECK(vj["result"]["valid"] == true);
+        CHECK(vj["result"]["warnings"] == 0);
+        CHECK(vj["result"]["errors"] == 0);
+
+        // Live/direct protocol check_passed is emitted on failed checks too (validate +
+        // self-collision coverage failure + batch).
+        const auto col_cov = agent::executeRequest(
+            R"({"protocol":1,"cmd":"self-collision","args":{"min_tested_pairs":5}})", ctx);
+        REQUIRE(col_cov.ok);
+        const json cj = json::parse(col_cov.json);
+        CHECK(cj["check_passed"] == false);
+        CHECK(cj["result"]["collision_free"] == true);
+        CHECK(cj["result"]["meets_min_tested_pairs"] == false);
+    }
+
+    // 2. Unknown command on an empty session returns unknown_command (not no_robot), with
+    // helpful hint for 'instances'.
+    {
+        CommandBuffer history;
+        ops::EditContext empty_ctx{nullptr, &history, Shader{}};
+        const auto r1 =
+            agent::executeRequest(R"({"protocol":1,"cmd":"instances","args":{}})", empty_ctx);
+        CHECK_FALSE(r1.ok);
+        const json j1 = json::parse(r1.json);
+        CHECK(j1["error"]["code"] == "unknown_command");
+        CHECK(j1["error"]["message"].get<std::string>().find("live list") != std::string::npos);
+
+        const auto r2 =
+            agent::executeRequest(R"({"protocol":1,"cmd":"no_such_cmd","args":{}})", empty_ctx);
+        CHECK_FALSE(r2.ok);
+        CHECK(json::parse(r2.json)["error"]["code"] == "unknown_command");
+    }
+
+    // 3. Strict --pose YAML handling: unknown keys rejected even alongside valid keys, mimic
+    // followers rejected naming the leader, clamping emits warnings, and read-only commands
+    // include output_written: false.
+    {
+        const std::filesystem::path arm_urdf = dir.path / "mimic_arm.urdf";
+        {
+            std::ofstream f(arm_urdf);
+            f << R"(<?xml version="1.0"?>
+<robot name="mimic_arm">
+  <link name="base_link"/>
+  <link name="left_jaw"/>
+  <link name="right_jaw"/>
+  <joint name="left_finger" type="prismatic">
+    <parent link="base_link"/><child link="left_jaw"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="0.025" effort="10" velocity="1"/>
+  </joint>
+  <joint name="right_finger" type="prismatic">
+    <parent link="base_link"/><child link="right_jaw"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.025" upper="0.0" effort="10" velocity="1"/>
+    <mimic joint="left_finger" multiplier="-1" offset="0"/>
+  </joint>
+</robot>)";
+        }
+
+        // Mixed valid + typo key fails instead of silently ignoring typo.
+        const std::filesystem::path mixed_pose = dir.path / "mixed.yaml";
+        {
+            std::ofstream f(mixed_pose);
+            f << "left_finger: 0.01\nleft_fingr: 0.02\n";
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"get-joint", arm_urdf.string(), "--joint", "left_finger",
+                                    "--pose", mixed_pose.string()},
+                                   out, err) == 1);
+            const json j = json::parse(out.str());
+            CHECK(j["ok"] == false);
+            CHECK(j["error"]["code"] == "pose_failed");
+            CHECK(j["error"]["message"].get<std::string>().find("left_fingr") != std::string::npos);
+        }
+
+        // Follower-only pose fails naming both the follower and leader joint.
+        const std::filesystem::path follower_pose = dir.path / "follower.yaml";
+        {
+            std::ofstream f(follower_pose);
+            f << "right_finger: -0.01\n";
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"get-joint", arm_urdf.string(), "--joint", "right_finger",
+                                    "--pose", follower_pose.string()},
+                                   out, err) == 1);
+            const json j = json::parse(out.str());
+            CHECK(j["ok"] == false);
+            CHECK(j["error"]["code"] == "pose_failed");
+            const std::string msg = j["error"]["message"].get<std::string>();
+            CHECK(msg.find("right_finger") != std::string::npos);
+            CHECK(msg.find("left_finger") != std::string::npos);
+        }
+
+        // Out-of-range pose clamps AND surfaces a warning; read-only response includes
+        // output_written: false.
+        const std::filesystem::path clamp_pose = dir.path / "clamp.yaml";
+        {
+            std::ofstream f(clamp_pose);
+            f << "left_finger: 0.05\n";
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"get-joint", arm_urdf.string(), "--joint", "left_finger",
+                                    "--pose", clamp_pose.string()},
+                                   out, err) == 0);
+            const json j = json::parse(out.str());
+            CHECK(j["ok"] == true);
+            CHECK(j["output_written"] == false);
+            CHECK(j["result"]["q"].get<double>() == doctest::Approx(0.025));
+            REQUIRE(j.contains("warnings"));
+            REQUIRE(j["warnings"].is_array());
+            REQUIRE(j["warnings"].size() == 1);
+            CHECK(j["warnings"][0].get<std::string>().find("clamped") != std::string::npos);
+            CHECK(j["warnings"][0].get<std::string>().find("left_finger") != std::string::npos);
+        }
+
+        // Read-only validate response also includes output_written: false and check_passed: true.
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"validate", arm_urdf.string(), "--strict"}, out, err) == 0);
+            const json j = json::parse(out.str());
+            CHECK(j["ok"] == true);
+            CHECK(j["output_written"] == false);
+            CHECK(j["check_passed"] == true);
+        }
     }
 }
