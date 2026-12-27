@@ -427,7 +427,7 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
                 fmt::format("joint '{}' in pose file '{}' is not articulated.", name, pose_file);
             return false;
         }
-        if (jt.isMimic()) {
+        if (jt.mimic && !jt.mimic->joint.empty()) {
             error_out = fmt::format(
                 "joint '{}' in pose file '{}' is mimic-driven by '{}'; set '{}' instead.", name,
                 pose_file, jt.mimic->joint, jt.mimic->joint);
