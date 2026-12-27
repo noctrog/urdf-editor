@@ -168,11 +168,13 @@ jobs:
             ninja-build \
             pkg-config \
             libgl1-mesa-dev \
+            libgl1-mesa-dri \
             libgtk-3-dev \
             libxi-dev \
             libxcursor-dev \
             libxinerama-dev \
-            libxrandr-dev
+            libxrandr-dev \
+            xvfb
 
       - name: Configure with coverage
         run: >
@@ -181,15 +183,18 @@ jobs:
           -DURDF_EDITOR_COVERAGE=ON
 
       - name: Build and run unit tests
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          URDF_EDITOR_REQUIRE_GL: "1"
         run: |
           cmake --build build-cov --target unit_tests --parallel
-          ctest --test-dir build-cov --output-on-failure
+          xvfb-run -a -s "-screen 0 1280x720x24" ctest --test-dir build-cov --output-on-failure
 
       - name: Generate coverage report
         run: |
           gcovr -r . build-cov \
-            --filter '^src/(cli|command|import_mesh|robot|robot_analysis|robot_ops|robot_validation|urdf_export|urdf_parse|xacro)\.cc$' \
-            --filter '^include/(cli|command|editor_utils|robot|xacro)\.h$' \
+            --filter '^src/(agent_ipc|agent_protocol|cli|command|import_mesh|robot|robot_analysis|robot_ops|robot_ops_api|robot_validation|scene_renderer|urdf_export|urdf_parse|xacro)\.cc$' \
+            --filter '^include/(agent_ipc|agent_protocol|cli|command|editor_utils|import_mesh|robot|robot_ops_api|scene_renderer|urdf_xml|xacro)\.h$' \
             --txt-metric line \
             --print-summary \
             --txt build-cov/coverage.txt \

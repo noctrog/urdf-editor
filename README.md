@@ -29,7 +29,7 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`) preserving mesh-embedded `.dae`/`.obj` colors & textures when no URDF `<material>` overrides them
-- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `batch`, `export-urdf`) for scripts, CI, and agents
+- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `add-compound`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `render`, `batch`, `export-urdf`) for scripts, CI, and agents
 - Opt-in Live Agent Bridge (`--agent-bridge` or `Tools -> Enable Agent Bridge`) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs of a running GUI session, plus a bundled `SKILL.md` (`urdf-editor skill install`)
 - Full undo/redo for all operations
 - Save to URDF with built-in validation
