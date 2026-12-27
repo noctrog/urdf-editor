@@ -463,7 +463,7 @@ TEST_CASE("ipc::publishTempFile and writeFileAtomically handle conflicts, modes,
     CHECK_FALSE(already_exists);
     CHECK(readTextFile(dest) == "first\n");
 #ifndef _WIN32
-    struct stat st{};
+    struct stat st = {};
     REQUIRE(lstat(dest.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
 #endif
@@ -588,7 +588,7 @@ TEST_CASE("ipc runtime directory validation rejects unsafe paths and tightens lo
         ipc::BridgeServer srv;
         std::string err;
         REQUIRE(srv.start(err, loose_dir));
-        struct stat st{};
+        struct stat st = {};
         REQUIRE(lstat(loose_dir.c_str(), &st) == 0);
         CHECK((st.st_mode & 0777) == 0700);
         srv.stop();
@@ -598,7 +598,7 @@ TEST_CASE("ipc runtime directory validation rejects unsafe paths and tightens lo
     if (geteuid() != 0) {
         std::error_code ec;
         const std::filesystem::path real_tmp = std::filesystem::canonical("/tmp", ec);
-        struct stat tmp_st{};
+        struct stat tmp_st = {};
         if (!ec && lstat(real_tmp.c_str(), &tmp_st) == 0 && S_ISDIR(tmp_st.st_mode) &&
             tmp_st.st_uid != geteuid()) {
             CHECK(ipc::listInstances(real_tmp).empty());

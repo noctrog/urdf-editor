@@ -336,10 +336,13 @@ std::vector<Mesh> LoadMeshesFromFile(const std::string& filename) {
 void OwnedModel::reset() noexcept {
     // Release only GPU textures allocated exclusively for this imported model (never borrowed
     // URDF material textures, shared visual shaders, or raylib's default white texture).
-    const unsigned int default_tex_id = rlGetTextureIdDefault();
-    for (const Texture2D& tex : owned_textures) {
-        if (tex.id != 0 && tex.id != default_tex_id) {
-            UnloadTexture(tex);
+    const bool gl_ready = IsWindowReady();
+    if (gl_ready) {
+        const unsigned int default_tex_id = rlGetTextureIdDefault();
+        for (const Texture2D& tex : owned_textures) {
+            if (tex.id != 0 && tex.id != default_tex_id) {
+                UnloadTexture(tex);
+            }
         }
     }
     owned_textures.clear();
@@ -347,7 +350,41 @@ void OwnedModel::reset() noexcept {
     if (model.meshCount > 0 || model.materialCount > 0 || model.meshes != nullptr ||
         model.materials != nullptr || model.meshMaterial != nullptr || model.bones != nullptr ||
         model.bindPose != nullptr) {
-        UnloadModel(model);
+        if (gl_ready) {
+            UnloadModel(model);
+        } else {
+            // Free CPU buffers directly when no OpenGL context is active; raylib's UnloadMesh()
+            // calls rlUnloadVertexArray() unconditionally once RLGL.ExtSupported.vao has been
+            // latched by an earlier window, which segfaults Mesa/GLX after CloseWindow().
+            if (model.meshes != nullptr) {
+                for (int i = 0; i < model.meshCount; ++i) {
+                    const Mesh& m = model.meshes[i];
+                    RL_FREE(m.vboId);
+                    RL_FREE(m.vertices);
+                    RL_FREE(m.texcoords);
+                    RL_FREE(m.normals);
+                    RL_FREE(m.colors);
+                    RL_FREE(m.tangents);
+                    RL_FREE(m.texcoords2);
+                    RL_FREE(m.indices);
+                    RL_FREE(m.animVertices);
+                    RL_FREE(m.animNormals);
+                    RL_FREE(m.boneWeights);
+                    RL_FREE(m.boneIds);
+                    RL_FREE(m.boneMatrices);
+                }
+            }
+            if (model.materials != nullptr) {
+                for (int i = 0; i < model.materialCount; ++i) {
+                    RL_FREE(model.materials[i].maps);
+                }
+            }
+            RL_FREE(model.meshes);
+            RL_FREE(model.materials);
+            RL_FREE(model.meshMaterial);
+            RL_FREE(model.bones);
+            RL_FREE(model.bindPose);
+        }
     }
     model = Model{};
 }

@@ -772,9 +772,7 @@ TEST_CASE("LoadSceneFromFile: empty, corrupt, and unsupported files return empty
     const std::filesystem::path bad_stl = dir.path / "corrupt.stl";
     const std::filesystem::path unsupported = dir.path / "mesh.unsupported_ext";
 
-    {
-        std::ofstream out(empty_obj);
-    }
+    std::ofstream(empty_obj).close();
     {
         std::ofstream out(bad_dae);
         out << "<COLLADA><unclosed_tag";

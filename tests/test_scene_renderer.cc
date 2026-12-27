@@ -273,7 +273,7 @@ TEST_CASE("render::prepareRenderRequest rejects all invalid arguments and destin
         expectErr(nullptr, args, "no_robot");
     }
 
-    for (const auto [w, h] : std::vector<std::pair<int, int>>{
+    for (const auto& [w, h] : std::vector<std::pair<int, int>>{
              {agent::kMinRenderDim - 1, 256},
              {256, agent::kMinRenderDim - 1},
              {agent::kMaxRenderDim + 1, 256},

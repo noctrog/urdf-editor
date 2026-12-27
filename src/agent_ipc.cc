@@ -290,7 +290,7 @@ bool validateSecureRuntimeDir(const std::filesystem::path& dir, std::string& err
     }
     return true;
 #else
-    struct stat st{};
+    struct stat st = {};
     if (lstat(dir.c_str(), &st) != 0) {
         error_out = fmt::format("Cannot stat runtime directory '{}': {}", dir.string(),
                                 std::strerror(errno));
@@ -328,7 +328,7 @@ bool ensureSecureRuntimeDir(const std::filesystem::path& dir, std::string& error
         return false;
     }
 #ifndef _WIN32
-    struct stat st{};
+    struct stat st = {};
     if (lstat(dir.c_str(), &st) != 0) {
         error_out = fmt::format("Cannot stat runtime directory '{}': {}", dir.string(),
                                 std::strerror(errno));
@@ -360,7 +360,7 @@ std::optional<InstanceInfo> readRegistryFile(const std::filesystem::path& path,
                                              const std::filesystem::path& runtime_dir,
                                              bool require_filename_match) {
 #ifndef _WIN32
-    struct stat st{};
+    struct stat st = {};
     if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
         return std::nullopt;
     }
@@ -453,7 +453,7 @@ bool verifyPeerOwner(int fd) {
     if (getpeereid(fd, &peer_uid, &peer_gid) != 0) return false;
     return peer_uid == geteuid();
 #elif defined(__linux__)
-    struct ucred cred{};
+    struct ucred cred = {};
     socklen_t len = sizeof(cred);
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return false;
     return cred.uid == geteuid();
@@ -476,7 +476,7 @@ ssize_t sendNoSigpipe(int fd, const char* data, size_t len) {
 void removeOwnedSocketIfPresent(const std::filesystem::path& sock_path,
                                 const std::filesystem::path& expected_dir) {
     if (sock_path.parent_path() != expected_dir) return;
-    struct stat st{};
+    struct stat st = {};
     if (lstat(sock_path.c_str(), &st) != 0) return;
     if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return;
     std::error_code rm_ec;
@@ -1113,7 +1113,7 @@ struct BridgeServer::Impl {
         c->pipe = CreateNamedPipeA(
             endpoint.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            static_cast<DWORD>(kMaxClients), 65536, 65536, 0, has_sec ? &sec_attrs : nullptr);
+            static_cast<DWORD>(kMaxClients + 1), 65536, 65536, 0, has_sec ? &sec_attrs : nullptr);
         if (c->pipe == INVALID_HANDLE_VALUE) {
             CloseHandle(c->ev);
             error_out =
@@ -1444,6 +1444,19 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
     // Phase 1: advance non-blocking I/O and classify ready frames across all clients before any
     // synchronous handler executes so a slow handler cannot expire another client's read deadline.
     bool has_listener = false;
+    auto ensureWinListener = [&]() {
+        if (!has_listener && impl_->clients.size() <= kMaxClients) {
+            std::string err;
+            if (auto next = impl_->createListeningPipe(err)) {
+                has_listener = (next->state == Impl::PipeClient::State::kConnecting);
+                impl_->clients.push_back(std::move(next));
+            } else {
+                impl_->last_error = err;
+                LOG_F(WARNING, "Agent bridge listener creation failed: %s", err.c_str());
+            }
+        }
+    };
+
     for (size_t i = 0; i < impl_->clients.size();) {
         auto& c = *impl_->clients[i];
         bool want_close = false;
@@ -1455,7 +1468,10 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                     (void)GetOverlappedResult(c.pipe, &c.ov, &ignored, FALSE);
                     c.io_pending = false;
                 }
-                Impl::finalizeClosedClient(c);
+                if (!has_listener && impl_->clients.size() == 1) {
+                    ensureWinListener();
+                }
+                Impl::finalizeClosedClient(*impl_->clients[i]);
                 impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;
             }
@@ -1572,7 +1588,13 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         }
 
         if (want_close) {
-            if (Impl::requestCloseOrCancel(c)) {
+            // Keep at least one named-pipe instance open in the kernel so concurrent CreateFileA()
+            // clients never see ERROR_FILE_NOT_FOUND between closing the last handle and creating
+            // the replacement listener.
+            if (!has_listener && impl_->clients.size() == 1) {
+                ensureWinListener();
+            }
+            if (Impl::requestCloseOrCancel(*impl_->clients[i])) {
                 impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;
             }
@@ -1598,7 +1620,10 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
             }
         }
         if (want_close) {
-            if (Impl::requestCloseOrCancel(c)) {
+            if (!has_listener && impl_->clients.size() == 1) {
+                ensureWinListener();
+            }
+            if (Impl::requestCloseOrCancel(*impl_->clients[i])) {
                 impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;
             }
@@ -1606,15 +1631,7 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         ++i;
     }
 
-    if (!has_listener && impl_->clients.size() < kMaxClients) {
-        std::string err;
-        if (auto next = impl_->createListeningPipe(err)) {
-            impl_->clients.push_back(std::move(next));
-        } else {
-            impl_->last_error = err;
-            LOG_F(WARNING, "Agent bridge listener creation failed: %s", err.c_str());
-        }
-    }
+    ensureWinListener();
 #else
     auto flushPosixWrite = [](Impl::PosixClient& c,
                               std::chrono::steady_clock::time_point now) -> bool {
