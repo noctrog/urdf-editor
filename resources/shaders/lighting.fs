@@ -63,7 +63,10 @@ void main()
             lightDot += lights[i].color.rgb*NdotL;
 
             float specCo = 0.0;
-            if (NdotL > 0.0) specCo = pow(max(0.0, dot(viewD, reflect(-(light), normal))), 16.0); // 16 refers to shine
+            if (NdotL > 0.0) {
+                float lightLum = max(lights[i].color.r, max(lights[i].color.g, lights[i].color.b));
+                specCo = pow(max(0.0, dot(viewD, reflect(-(light), normal))), 16.0) * 0.25 * lightLum;
+            }
             specular += specCo;
         }
     }

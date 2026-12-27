@@ -9,12 +9,22 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
 - **Headless CLI** (`urdf-editor <command> ...`): operates on `.urdf`/`.xacro` files on disk (or `--new`) without opening a visible window, including windowless PNG capture via `render`.
 - **Live GUI Bridge** (`urdf-editor live <command> ...`): drives a running `urdf-editor` instance over local IPC with undoable edits and offscreen PNG renders (supports `--agent-bridge --headless` for a persistent hidden background session).
 
+## Conventions & Semantics
+
+- **Units & frames:** meters, radians, kg, kg*m^2, Z-up, URDF fixed-axis XYZ / intrinsic ZYX RPY. `--new` creates a root link named `base_link`. Joint position `q = 0` corresponds to the joint's `<origin>`.
+- **Camera axes (`render`):** `front` looks from `+X` toward origin (screen-right is `+Y`); `back` from `-X` (screen-right `-Y`); `right` from `-Y` (screen-right `+X`); `left` from `+Y`; `top` from `+Z` (screen-right `+X`); `iso` from `(+1, -1, +1)`.
+- **Pose YAML (`--pose`):** flat key-value mapping, e.g. `shoulder_joint: 0.4`.
+- **Exit codes & JSON flags:**
+  - `0`: command succeeded and semantic checks passed.
+  - `1`: command error, IPC error, or semantic check failed (`validate` / `self-collision` return `ok: true, check_passed: false` with full JSON diagnostics on `stdout`). Always inspect `stdout` JSON even on exit `1`.
+  - `2`: CLI flag/usage error on `stderr`.
+  - Headless writes include `output_written: true|false` (`false` on `--dry-run`, failed batches, or failed checks — never assume a failed batch wrote to disk).
+
 ## Workflow
 
-1. **Discover capabilities and instances:**
-   - Run `urdf-editor capabilities` for supported commands, units (meters, radians, kg, kg*m^2, URDF XYZ fixed-axis / intrinsic ZYX RPY), and protocol version.
-   - For an open GUI window, run `urdf-editor live list` to get `pid`, `file`, and `robot_name`. Pass `--pid <pid>` (or set `URDF_EDITOR_PID`) if multiple windows are open.
-   - Launch with the bridge enabled: `urdf-editor --agent-bridge [path/to/robot.urdf]` (add `--headless` for a persistent hidden background session with no visible window).
+1. **Discover exact schemas and instances:**
+   - Run `urdf-editor capabilities` for complete nested `types` (`geometry`: `box|cylinder|sphere|mesh`; `visual_patch_op`: `append|update|remove`; `origin`; `link_patch`; `joint_patch`), `command_args`, `camera_axes`, and limits.
+   - For a live bridge, run `urdf-editor live list` (`--pid <pid>` or `URDF_EDITOR_PID` if multiple are open). Launch with `urdf-editor --agent-bridge [--headless] [path/to/robot.urdf]`.
 
 2. **Inspect before editing:**
    - Live: `live status`, `live tree`, `live get-link --link <name>`, `live get-joint --joint <name>`, `live get-transform --link <name>`, `live bounds`, `live get-pose`.
@@ -22,48 +32,59 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
 
 3. **Apply minimal edits:**
    - **Pass `--expected-doc <document_id> --expected-rev <document_revision>`** on live mutations so concurrent user edits fail with `conflict`.
-   - Use `batch` (`--file` or `--stdin`) for multi-step edits: headless `batch` loads and writes once atomically; live `batch` runs sequentially, halts on failed `validate`/`self-collision` (`stop_on_check_failure: true` by default), and reports `failed_index`.
+   - Use `batch` (`--file` or `--stdin`, add `--summary` / `"summary": true` on large batches to omit bulky per-step mutation echoes): headless `batch` loads and writes once atomically; `stop_on_check_failure` defaults to `true`.
    - Headless mutations require `-o <out.urdf>` (with `--overwrite` to replace), `--in-place` (`.urdf`/`.xml` only, never `.xacro`), or `--dry-run`.
-   - Target links and joints explicitly with `--link <name>` / `--joint <name>` (separate URDF namespaces).
+   - Use `mirror-subtree` to mirror an authored left/right limb (reflects origins, joint axes, inertias, and returns explicit old→new name maps).
    - `compute-inertia` and `fit-collision` preview by default; pass `--apply` to write to the link.
 
 4. **Verify numerically and visually:**
-   - Run `validate --strict` and `self-collision`. Check `coverage.tested_pairs` on `self-collision` to confirm collision geometry was actually tested.
-   - Use `get-transform` and `bounds` to check joint alignment and dimensions.
-   - Capture offscreen PNG screenshots in headless mode (`urdf-editor render robot.urdf -o /tmp/check.png [--pose pose.yaml] [--overwrite] --view iso`) or live mode (`urdf-editor live render -o /tmp/check.png [--overwrite] --view iso`). Views: `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, or `--eye x,y,z --target x,y,z`; `--overlays visuals,collisions,frames,inertials,grid,xray,self-collisions`; `--focus <link>`; `--size WxH` in 64–4096. Rendering leaves the user's camera and overlays unchanged.
+   - Run `validate --strict` and `self-collision` (check `coverage.tested_pairs > 0`).
+   - Capture PNG screenshots via `urdf-editor render robot.urdf -o /tmp/check.png [--pose pose.yaml] [--overwrite] --view iso` (or `live render`).
+   - Framing controls: `--ortho|--persp`, `--ortho-height <m>`, `--fov <deg>`, `--margin <0..0.45>` (default `0.08`), `--bg <#RRGGBB|r,g,b>`, `--focus <link>`, `--eye x,y,z --target x,y,z`, `--overlays visuals,collisions,frames,inertials,grid,xray,self-collisions`, `--size WxH` (64–4096). Check `result.framing.clipped` and `clipped_edges` to detect cropped parts numerically.
 
 5. **Save only when requested:**
    - Live edits stay unsaved (undoable with `Cmd/Ctrl+Z`) until `urdf-editor live save [path]`.
    - Never overwrite `.xacro` sources with expanded XML.
 
-## JSON Protocol Example (`batch` or `request`)
+## Complete Minimal Batch Example (`urdf-editor batch --new bot --file build.json -o bot.urdf --summary`)
 
 ```json
 {
+  "summary": true,
   "commands": [
+    {"cmd": "material-add", "args": {"name": "ivory", "rgba": [0.92, 0.91, 0.87, 1.0]}},
+    {
+      "cmd": "update-link",
+      "args": {
+        "link": "base_link",
+        "patch": {
+          "visuals": [{"op": "append", "geometry": {"type": "box", "size": [0.24, 0.30, 0.36]}, "material": "ivory"}],
+          "collisions": [{"op": "append", "geometry": {"type": "box", "size": [0.24, 0.30, 0.36]}}]
+        }
+      }
+    },
     {
       "cmd": "add-joint",
       "args": {
         "parent": "base_link",
-        "name": "camera_joint",
-        "child_link": "camera_link",
-        "type": "fixed",
-        "origin": {"xyz": [0.2, 0.0, 0.15], "rpy": [0.0, 0.0, 0.0]},
-        "child_visuals": [
-          {"geometry": {"type": "box", "size": [0.05, 0.08, 0.04]}}
-        ]
+        "name": "left_shoulder",
+        "child_link": "left_arm",
+        "type": "revolute",
+        "origin": {"xyz": [0.0, 0.18, 0.12], "rpy": [0.0, 0.0, 0.0]},
+        "axis": [0, 1, 0],
+        "limit": {"lower": -1.57, "upper": 1.57, "effort": 25.0, "velocity": 2.0},
+        "dynamics": {"damping": 0.2, "friction": 0.05},
+        "child_visuals": [{"origin": {"xyz": [0.0, 0.0, -0.15]}, "geometry": {"type": "cylinder", "radius": 0.04, "length": 0.30}, "material": "ivory"}]
       }
     },
-    {
-      "cmd": "compute-inertia",
-      "args": {"link": "camera_link", "from": "visual", "index": 0, "mass": 0.25, "apply": true}
-    },
-    {
-      "cmd": "fit-collision",
-      "args": {"link": "camera_link", "visual_index": 0, "shape": "box", "apply": true}
-    }
+    {"cmd": "fit-collision", "args": {"link": "left_arm", "visual_index": 0, "shape": "copy", "apply": true}},
+    {"cmd": "compute-inertia", "args": {"link": "base_link", "from": "collision", "index": 0, "mass": 8.0, "apply": true}},
+    {"cmd": "compute-inertia", "args": {"link": "left_arm", "from": "collision", "index": 0, "mass": 1.5, "apply": true}},
+    {"cmd": "mirror-subtree", "args": {"link": "left_arm", "axis": "y", "find": "left_", "replace": "right_"}},
+    {"cmd": "validate", "args": {"strict": true}},
+    {"cmd": "self-collision", "args": {}}
   ]
 }
 ```
 
-Run `urdf-editor --help` or `urdf-editor live --help` for the full command list and flags.
+Run `urdf-editor --help`, `urdf-editor live --help`, or `urdf-editor capabilities` for all flags and nested schemas.

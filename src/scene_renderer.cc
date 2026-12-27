@@ -27,8 +27,13 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr float kAmbientLightIntensity = 3.0F;
-const Vector3 kLightDirection = {1.0F, 1.0F, 1.0F};
+constexpr float kAmbientLightIntensity = 2.6F;
+const Vector3 kKeyLightDirection = {1.2F, 0.8F, 1.5F};
+const Vector3 kFillLightDirection = {-1.2F, -1.0F, 0.7F};
+const Vector3 kRimLightDirection = {0.3F, -1.2F, -0.6F};
+constexpr Color kKeyLightColor = {195, 195, 195, 255};
+constexpr Color kFillLightColor = {115, 120, 130, 255};
+constexpr Color kRimLightColor = {65, 68, 72, 255};
 
 constexpr int kGridSlices = 10;
 constexpr float kGridSpacing = 1.0F;
@@ -185,9 +190,12 @@ Shader createLightingShader() {
                    SHADER_UNIFORM_VEC4);
 
     // Reset rlights' global counter so repeated shader creations (e.g. headless sessions) bind
-    // light 0 consistently.
+    // three-point studio lights consistently (key + fill + rim).
     lightsCount = 0;
-    (void)CreateLight(LIGHT_DIRECTIONAL, kLightDirection, Vector3Zero(), WHITE, shader);
+    (void)CreateLight(LIGHT_DIRECTIONAL, kKeyLightDirection, Vector3Zero(), kKeyLightColor, shader);
+    (void)CreateLight(LIGHT_DIRECTIONAL, kFillLightDirection, Vector3Zero(), kFillLightColor,
+                      shader);
+    (void)CreateLight(LIGHT_DIRECTIONAL, kRimLightDirection, Vector3Zero(), kRimLightColor, shader);
     return shader;
 }
 
@@ -408,12 +416,88 @@ bool renderOffscreenPng(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robo
 
 namespace {
 
+struct FramingReport {
+    bool valid = false;
+    float u_min = 0.0F;
+    float v_min = 0.0F;
+    float u_max = 0.0F;
+    float v_max = 0.0F;
+    bool clipped = false;
+    std::vector<std::string> clipped_edges;
+};
+
 struct PreparedRender {
     Camera cam{};
     SceneRenderParams opts;
     std::set<const urdf::LinkNode*> colliding_links;
     size_t skipped_bounds_geometries = 0;
+    FramingReport framing;
 };
+
+// Projects all 8 corners of bounds into normalized viewport coordinates [0, 1] x [0, 1]
+// (origin top-left) and detects any edge/near-plane clipping.
+FramingReport computeFramingReport(const Camera& cam, float aspect, const ops::BoundsInfo& bounds) {
+    FramingReport rep;
+    if (!bounds.valid) return rep;
+
+    const Vector3 forward = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, cam.up));
+    const Vector3 cam_up = Vector3CrossProduct(right, forward);
+
+    const float xs[2] = {bounds.min_pt.x, bounds.max_pt.x};
+    const float ys[2] = {bounds.min_pt.y, bounds.max_pt.y};
+    const float zs[2] = {bounds.min_pt.z, bounds.max_pt.z};
+
+    bool any_projected = false;
+    bool clipped_near = false;
+    const float tan_half_fov = std::tan((cam.fovy * DEG2RAD) * 0.5F);
+    const float ortho_half_h = cam.fovy * 0.5F;
+    const float ortho_half_w = ortho_half_h * aspect;
+
+    for (float x : xs) {
+        for (float y : ys) {
+            for (float z : zs) {
+                const Vector3 rel = Vector3Subtract({x, y, z}, cam.position);
+                const float x_cam = Vector3DotProduct(rel, right);
+                const float y_cam = Vector3DotProduct(rel, cam_up);
+                const float z_cam = Vector3DotProduct(rel, forward);
+                if (z_cam <= 0.01F) {
+                    clipped_near = true;
+                    continue;
+                }
+                const float half_h =
+                    (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_h : (z_cam * tan_half_fov);
+                const float half_w =
+                    (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_w : (half_h * aspect);
+                if (half_h <= 1e-6F || half_w <= 1e-6F) continue;
+                const float su = 0.5F + 0.5F * (x_cam / half_w);
+                const float sv = 0.5F - 0.5F * (y_cam / half_h);
+                if (!any_projected) {
+                    rep.u_min = rep.u_max = su;
+                    rep.v_min = rep.v_max = sv;
+                    any_projected = true;
+                } else {
+                    rep.u_min = std::min(rep.u_min, su);
+                    rep.u_max = std::max(rep.u_max, su);
+                    rep.v_min = std::min(rep.v_min, sv);
+                    rep.v_max = std::max(rep.v_max, sv);
+                }
+            }
+        }
+    }
+
+    rep.valid = any_projected || clipped_near;
+    constexpr float kClipEps = 1e-4F;
+    if (any_projected) {
+        if (rep.u_min < -kClipEps) rep.clipped_edges.emplace_back("left");
+        if (rep.u_max > 1.0F + kClipEps) rep.clipped_edges.emplace_back("right");
+        if (rep.v_min < -kClipEps) rep.clipped_edges.emplace_back("top");
+        if (rep.v_max > 1.0F + kClipEps) rep.clipped_edges.emplace_back("bottom");
+    }
+    if (clipped_near) rep.clipped_edges.emplace_back("near");
+    rep.clipped = !rep.clipped_edges.empty();
+    return rep;
+}
 
 // Pure-CPU validation and camera/overlay preparation for 'render' (runs before touching OpenGL).
 std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robot,
@@ -426,6 +510,26 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return hookErr("invalid_argument",
                        fmt::format("Render dimensions must be between {} and {} pixels.",
                                    agent::kMinRenderDim, agent::kMaxRenderDim));
+    }
+    if (!std::isfinite(args.margin) || args.margin < 0.0F || args.margin >= 0.45F) {
+        return hookErr("invalid_argument", "'margin' must be a finite number in [0.0, 0.45).",
+                       "margin");
+    }
+    if (args.ortho_height && (!std::isfinite(*args.ortho_height) || *args.ortho_height <= 0.0F)) {
+        return hookErr("invalid_argument", "'ortho_height' must be a positive finite number.",
+                       "ortho_height");
+    }
+    if (args.fov_deg &&
+        (!std::isfinite(*args.fov_deg) || *args.fov_deg <= 1.0F || *args.fov_deg >= 170.0F)) {
+        return hookErr("invalid_argument", "'fov_deg' must be between 1 and 170 degrees.",
+                       "fov_deg");
+    }
+    if (args.ortho_height && args.projection != "ortho") {
+        return hookErr("invalid_argument", "'ortho_height' requires orthographic projection.",
+                       "ortho_height");
+    }
+    if (args.fov_deg && args.projection != "persp") {
+        return hookErr("invalid_argument", "'fov_deg' requires perspective projection.", "fov_deg");
     }
 
     std::error_code ec;
@@ -448,19 +552,44 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
     if (!bounds_res.ok) {
         return hookErr(bounds_res.error.code, bounds_res.error.message, "focus");
     }
-    out.skipped_bounds_geometries = bounds_res.value->skipped_geometries;
-    const Vector3 center = bounds_res.value->valid ? bounds_res.value->center : Vector3Zero();
-    const float radius = bounds_res.value->valid
-                             ? std::max(0.25F, Vector3Length(bounds_res.value->size) * 0.5F)
-                             : 1.0F;
+    const ops::BoundsInfo bounds = *bounds_res.value;
+    out.skipped_bounds_geometries = bounds.skipped_geometries;
+    const Vector3 center = bounds.valid ? bounds.center : Vector3Zero();
     const float aspect =
         static_cast<float>(args.width) / static_cast<float>(std::max(args.height, 1));
-    const float ortho_fovy = std::max(0.5F, (radius * 2.7F) / std::min(aspect, 1.0F));
+    const float fill = std::clamp(1.0F - 2.0F * args.margin, 0.1F, 1.0F);
+    const float persp_fov = args.fov_deg.value_or(45.0F);
 
     out.cam = {};
     out.cam.up = {0.0F, 0.0F, 1.0F};
-    out.cam.fovy = 45.0F;
+    out.cam.fovy = persp_fov;
     out.cam.projection = (args.projection == "ortho") ? CAMERA_ORTHOGRAPHIC : CAMERA_PERSPECTIVE;
+
+    auto projectedExtents = [&](const Vector3& view_dir, float& half_w, float& half_h,
+                                float& half_d) {
+        const Vector3 right = Vector3Normalize(Vector3CrossProduct(view_dir, out.cam.up));
+        const Vector3 cam_up = Vector3CrossProduct(right, view_dir);
+        half_w = 0.0F;
+        half_h = 0.0F;
+        half_d = 0.0F;
+        if (!bounds.valid) {
+            half_w = half_h = half_d = 0.5F;
+            return;
+        }
+        const float xs[2] = {bounds.min_pt.x, bounds.max_pt.x};
+        const float ys[2] = {bounds.min_pt.y, bounds.max_pt.y};
+        const float zs[2] = {bounds.min_pt.z, bounds.max_pt.z};
+        for (float x : xs) {
+            for (float y : ys) {
+                for (float z : zs) {
+                    const Vector3 d = Vector3Subtract({x, y, z}, center);
+                    half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)));
+                    half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)));
+                    half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)));
+                }
+            }
+        }
+    };
 
     if (args.eye) {
         const Vector3 eye = *args.eye;
@@ -478,7 +607,15 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         out.cam.position = eye;
         out.cam.target = target;
         if (out.cam.projection == CAMERA_ORTHOGRAPHIC) {
-            out.cam.fovy = ortho_fovy;
+            if (args.ortho_height) {
+                out.cam.fovy = *args.ortho_height;
+            } else {
+                float hw = 0.0F;
+                float hh = 0.0F;
+                float hd = 0.0F;
+                projectedExtents(view_dir, hw, hh, hd);
+                out.cam.fovy = std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
+            }
         }
     } else {
         const auto preset = parsePresetName(args.view);
@@ -488,22 +625,56 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                 "Unknown view preset. Use iso, front, back, left, right, top, or bottom.", "view");
         }
         const Vector3 dir = cameraPresetDirection(*preset);
-        const float half_fov_rad = (out.cam.fovy * DEG2RAD) * 0.5F;
-        const float v_fit = radius / std::tan(half_fov_rad);
-        const float h_fit = radius / (std::tan(half_fov_rad) * std::min(aspect, 1.0F));
-        const float dist = std::max(v_fit, h_fit) * 1.35F;
+        const Vector3 view_dir = Vector3Negate(dir);
+        float hw = 0.0F;
+        float hh = 0.0F;
+        float hd = 0.0F;
+        projectedExtents(view_dir, hw, hh, hd);
         out.cam.target = center;
-        out.cam.position = Vector3Add(center, Vector3Scale(dir, dist));
+
         if (out.cam.projection == CAMERA_ORTHOGRAPHIC) {
-            out.cam.fovy = ortho_fovy;
-            const float standoff = std::max(out.cam.fovy * 2.0F, 5.0F);
+            const float auto_h = std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
+            out.cam.fovy = args.ortho_height.value_or(auto_h);
+            const float standoff = std::max({out.cam.fovy * 2.0F, hd * 2.0F + 2.0F, 5.0F});
             out.cam.position = Vector3Add(center, Vector3Scale(dir, standoff));
+        } else {
+            const Vector3 right = Vector3Normalize(Vector3CrossProduct(view_dir, out.cam.up));
+            const Vector3 cam_up = Vector3CrossProduct(right, view_dir);
+            const float tan_y = std::tan((persp_fov * DEG2RAD) * 0.5F) * fill;
+            const float tan_x = tan_y * aspect;
+            float dist = 0.25F;
+            if (bounds.valid) {
+                const float xs[2] = {bounds.min_pt.x, bounds.max_pt.x};
+                const float ys[2] = {bounds.min_pt.y, bounds.max_pt.y};
+                const float zs[2] = {bounds.min_pt.z, bounds.max_pt.z};
+                for (float x : xs) {
+                    for (float y : ys) {
+                        for (float z : zs) {
+                            const Vector3 d = Vector3Subtract({x, y, z}, center);
+                            const float u = std::abs(Vector3DotProduct(d, right));
+                            const float v = std::abs(Vector3DotProduct(d, cam_up));
+                            const float w = Vector3DotProduct(d, view_dir);
+                            dist = std::max(dist, u / tan_x - w);
+                            dist = std::max(dist, v / tan_y - w);
+                            dist = std::max(dist, 0.05F - w);
+                        }
+                    }
+                }
+            } else {
+                dist = 1.5F;
+            }
+            out.cam.position = Vector3Add(center, Vector3Scale(dir, dist));
         }
     }
+
+    out.framing = computeFramingReport(out.cam, aspect, bounds);
 
     // Default offscreen overlays to visuals + grid unless caller specifies an explicit set.
     out.opts = SceneRenderParams{};
     out.opts.show_collisions = false;
+    if (args.background) {
+        out.opts.background = *args.background;
+    }
     out.colliding_links.clear();
 
     if (args.overlays) {
@@ -551,16 +722,36 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                        already_exists ? "output" : "");
     }
 
+    const bool is_ortho = (prep.cam.projection == CAMERA_ORTHOGRAPHIC);
+    json cam_json = {
+        {"eye", json::array({prep.cam.position.x, prep.cam.position.y, prep.cam.position.z})},
+        {"target", json::array({prep.cam.target.x, prep.cam.target.y, prep.cam.target.z})},
+        {"up", json::array({prep.cam.up.x, prep.cam.up.y, prep.cam.up.z})},
+        {"fovy", prep.cam.fovy},
+        {"projection", is_ortho ? "ortho" : "persp"},
+    };
+    if (is_ortho) {
+        cam_json["ortho_height"] = prep.cam.fovy;
+    } else {
+        cam_json["fov_deg"] = prep.cam.fovy;
+    }
+
+    json framing_json = {
+        {"valid", prep.framing.valid},
+        {"clipped", prep.framing.clipped},
+        {"clipped_edges", prep.framing.clipped_edges},
+    };
+    if (prep.framing.valid) {
+        framing_json["screen_min"] = json::array({prep.framing.u_min, prep.framing.v_min});
+        framing_json["screen_max"] = json::array({prep.framing.u_max, prep.framing.v_max});
+    }
+
     json res = {
         {"output", args.output},
         {"width", args.width},
         {"height", args.height},
-        {"camera",
-         {{"eye", json::array({prep.cam.position.x, prep.cam.position.y, prep.cam.position.z})},
-          {"target", json::array({prep.cam.target.x, prep.cam.target.y, prep.cam.target.z})},
-          {"up", json::array({prep.cam.up.x, prep.cam.up.y, prep.cam.up.z})},
-          {"fovy", prep.cam.fovy},
-          {"projection", prep.cam.projection == CAMERA_ORTHOGRAPHIC ? "ortho" : "persp"}}},
+        {"camera", std::move(cam_json)},
+        {"framing", std::move(framing_json)},
         {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
     };
     return hookOk(res);

@@ -90,15 +90,16 @@ bool isMutatingSubcommand(const std::string& cmd) {
 int commandOptionArity(const std::string& cmd, const std::string& flag) {
     if (flag == "--focus") return (cmd == "render") ? 1 : 0;
     static const std::set<std::string> kValueFlags = {
-        "--args",     "--args-file",     "--link",       "--joint",
-        "--parent",   "--name",          "--child-link", "--type",
-        "--old-name", "--new-name",      "--axis",       "--xyz",
-        "--rpy",      "--find",          "--replace",    "--mirror-mesh-scale",
-        "--patch",    "--patch-file",    "--from",       "--index",
-        "--visual",   "--replace-index", "--mass",       "--shape",
-        "--rgba",     "--texture",       "--set",        "--yaml",
-        "--steps",    "--file",          "--view",       "--eye",
-        "--target",   "--overlays",      "--size",       "--xacro-arg",
+        "--args",         "--args-file",     "--link",       "--joint",
+        "--parent",       "--name",          "--child-link", "--type",
+        "--old-name",     "--new-name",      "--axis",       "--xyz",
+        "--rpy",          "--find",          "--replace",    "--mirror-mesh-scale",
+        "--patch",        "--patch-file",    "--from",       "--index",
+        "--visual",       "--replace-index", "--mass",       "--shape",
+        "--rgba",         "--texture",       "--set",        "--yaml",
+        "--steps",        "--file",          "--view",       "--eye",
+        "--target",       "--overlays",      "--size",       "--margin",
+        "--ortho-height", "--fov",           "--bg",         "--xacro-arg",
     };
     return kValueFlags.count(flag) > 0 ? 1 : 0;
 }
@@ -401,12 +402,14 @@ void printLiveUsage(std::ostream& out) {
         << "  live select (--link L | --joint J | --none) [--focus]\n"
         << "  live render -o <out.png> [--overwrite] [--view "
            "iso|front|back|left|right|top|bottom]\n"
-        << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--focus L]\n"
-        << "              [--overlays visuals,collisions,frames,inertials,grid,xray] [--size "
-           "WxH]\n\n"
+        << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--ortho-height M]\n"
+        << "              [--fov DEG] [--margin F] [--bg #RRGGBB|r,g,b] [--focus L]\n"
+        << "              [--overlays "
+           "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
+        << "              [--size WxH]\n\n"
         << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
-        << "Use `--args <json>` or `--args-file <path|->` to pass arbitrary structured JSON "
-           "args.\n";
+        << "Use `--args <json>`, `--args-file <path|->`, `--file <path>`, `--stdin`, or "
+           "`--summary` (for batch).\n";
 }
 
 // Parses typed flags for a subcommand into `args_json`. Returns 0 on success, 2 on usage error.
@@ -450,6 +453,7 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--ignore-warnings", {"ignore_warnings", true}},
         {"--overwrite", {"overwrite", true}},
         {"--none", {"none", true}},
+        {"--summary", {"summary", true}},
     };
     static const std::map<std::string, const char*> kUintFlags = {
         {"--index", "index"},
@@ -670,6 +674,32 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 if (!item.empty()) ov.push_back(item);
             }
             args_json["overlays"] = std::move(ov);
+        } else if (tok == "--margin" || tok == "--ortho-height" || tok == "--fov") {
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            double val = 0.0;
+            if (!parseSingleDouble(*v, val)) {
+                err << "Error: " << tok << " expects a finite number.\n";
+                return 2;
+            }
+            const char* key = (tok == "--margin")         ? "margin"
+                              : (tok == "--ortho-height") ? "ortho_height"
+                                                          : "fov_deg";
+            args_json[key] = val;
+        } else if (tok == "--bg") {
+            auto v = needVal("--bg");
+            if (!v) return 2;
+            if (!v->empty() && (*v)[0] == '#') {
+                args_json["background"] = *v;
+            } else {
+                json arr;
+                if (parseCsvDoubles(*v, 4, arr) || parseCsvDoubles(*v, 3, arr)) {
+                    args_json["background"] = std::move(arr);
+                } else {
+                    err << "Error: --bg expects '#RRGGBB', '#RRGGBBAA', or r,g,b[,a] in [0,1].\n";
+                    return 2;
+                }
+            }
         } else if (tok == "--size") {
             auto v = needVal("--size");
             if (!v) return 2;
@@ -1362,22 +1392,42 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     const agent::DispatchResult dr =
         agent::executeRequest(req_json_str, ctx, hooks, /*pretty=*/true);
 
+    auto emitAnnotatedJson = [&](const std::string& raw_json, bool output_written,
+                                 std::optional<bool> check_passed) -> int {
+        json env = json::parse(raw_json, nullptr, /*allow_exceptions=*/false);
+        if (!env.is_discarded() && env.is_object()) {
+            if (needs_persistence || !write_dest.empty() || effective_cmd == "render" ||
+                effective_cmd == "batch") {
+                env["output_written"] = output_written;
+            }
+            if (check_passed.has_value()) {
+                env["check_passed"] = *check_passed;
+            }
+            out << env.dump(2) << '\n';
+        } else {
+            out << raw_json << '\n';
+        }
+        return flushOutput(out, err);
+    };
+
     if (!dr.ok) {
-        out << dr.json << '\n';
-        out.flush();
+        (void)emitAnnotatedJson(dr.json, /*output_written=*/false, std::nullopt);
         return 1;
     }
 
     // Evaluate semantic check outcomes (validate / self-collision, including batch steps)
     // BEFORE persisting any file or returning stdout early.
     const json parsed_resp = json::parse(dr.json, nullptr, /*allow_exceptions=*/false);
+    const bool is_check_cmd = (effective_cmd == "validate" || effective_cmd == "self-collision" ||
+                               effective_cmd == "batch");
     const bool checks_ok = !parsed_resp.is_discarded() && responsePassesSemanticChecks(parsed_resp);
     if (!checks_ok) {
-        out << dr.json << '\n';
-        out.flush();
+        (void)emitAnnotatedJson(dr.json, /*output_written=*/false,
+                                is_check_cmd ? std::optional<bool>(false) : std::nullopt);
         return 1;
     }
 
+    bool output_written = (effective_cmd == "render");
     if (!dry_run && !write_dest.empty()) {
         if (write_dest == "-") {
             out << urdf::exportRobotToString(*robot);
@@ -1397,12 +1447,14 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
                 << '\n';
             return 1;
         }
+        output_written = true;
         if (effective_cmd == "export-urdf") {
             json exported_resp = {
                 {"protocol", agent::kProtocolVersion},
                 {"ok", true},
                 {"cmd", "export-urdf"},
                 {"changed", false},
+                {"output_written", true},
                 {"result", {{"exported", write_dest}}},
             };
             out << exported_resp.dump(2) << '\n';
@@ -1410,8 +1462,8 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         }
     }
 
-    out << dr.json << '\n';
-    return flushOutput(out, err);
+    return emitAnnotatedJson(dr.json, output_written,
+                             is_check_cmd ? std::optional<bool>(true) : std::nullopt);
 }
 
 }  // namespace
@@ -1474,16 +1526,29 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  Pose/View: set-pose, render, select (live)\n"
         << "  Session:   live list, live status, live new, live open, live reload,\n"
         << "             live save, live undo, live redo, batch, request\n\n"
-        << "Headless options:\n"
-        << "  --new [name]              Start from a new empty robot instead of a file\n"
-        << "  --pose <file.yaml>        Apply joint positions from YAML before running\n"
+        << "Headless & input options:\n"
+        << "  --new [name]              Start from a new empty robot (default root: base_link)\n"
+        << "  --pose <file.yaml>        Apply joint positions from flat YAML (joint: value)\n"
         << "  --xacro-arg <name=value>  Pass a <xacro:arg> override for .xacro inputs\n"
+        << "  --args <json>             Pass structured JSON args for any subcommand\n"
+        << "  --args-file <path|->      Read structured JSON args from file or stdin\n"
+        << "  --file <path> | --stdin   Batch/request JSON input source\n"
+        << "  --summary                 Omit per-step mutation payloads in batch output\n"
         << "  -o, --output <out|->      Write URDF (or PNG for 'render'); '-' writes raw XML\n"
         << "  --in-place                Overwrite the input .urdf/.xml file atomically\n"
         << "  --overwrite               Allow -o to replace an existing file\n"
         << "  --dry-run                 Validate & return result JSON without writing\n\n"
+        << "Render options (headless 'render' and 'live render'):\n"
+        << "  --view iso|front|back|left|right|top|bottom   Preset camera view\n"
+        << "  --eye x,y,z --target x,y,z                    Explicit camera placement\n"
+        << "  --ortho|--persp [--ortho-height M|--fov DEG]  Projection & scale/FOV\n"
+        << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08)\n"
+        << "  --bg #RRGGBB|r,g,b        Background color (default LIGHTGRAY)\n"
+        << "  --focus <link>            Frame a specific link instead of the whole robot\n"
+        << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
+        << "  --size WxH                Image dimensions in 64..4096 (default 1024x768)\n\n"
         << "Run '" << prog_name << " live --help' or '" << prog_name
-        << " capabilities' for live IPC and schema details.\n";
+        << " capabilities' for live IPC and full nested JSON schemas.\n";
 }
 
 int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,

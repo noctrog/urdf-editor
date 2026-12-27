@@ -57,6 +57,10 @@ struct RenderSceneArgs {
     std::optional<Vector3> eye;
     std::optional<Vector3> target;
     std::optional<std::vector<std::string>> overlays;
+    float margin = 0.08F;
+    std::optional<float> ortho_height;
+    std::optional<float> fov_deg;
+    std::optional<Color> background;
     bool overwrite = false;
 };
 

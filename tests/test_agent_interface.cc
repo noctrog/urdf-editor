@@ -1239,7 +1239,7 @@ TEST_CASE("Command invariants: empty patches, mimic rename/clone, overflow, batc
         CHECK(aj.contains("child_link"));
         CHECK(aj.contains("child_visuals"));
         CHECK_FALSE(aj.contains("parent_link"));
-        CHECK(cap["command_args"]["render"]["width"] == "int[64..4096]?");
+        CHECK(cap["command_args"]["render"]["width"] == "int[64..4096]?(default 1024)");
 
         auto add_dr = agent::executeRequest(
             R"({"cmd":"add-joint","args":{"parent":"base","name":"contract_j","child_link":"contract_l","type":"fixed","child_visuals":[{"geometry":{"type":"box","size":[0.1,0.1,0.1]}}]}})",
@@ -1504,5 +1504,129 @@ TEST_CASE("Headless render CLI routing, flag validation, and overwrite guards") 
                                out, err) == 1);
         const json resp = json::parse(out.str());
         CHECK(resp["error"]["code"] == "invalid_argument");
+    }
+
+    // New render camera options reject invalid ranges/combinations before GL init.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--margin", "0.5"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--persp", "--ortho-height", "1.5"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--ortho", "--fov", "35"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_path.string(), "-o", (dir.path / "x.png").string(),
+                                "--bg", "#ZZZZZZ"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+}
+
+TEST_CASE("Capabilities nested types, batch summary, and headless output_written/check_passed") {
+    // 1. Capabilities advertises nested types, camera axes, exit codes, and new render/batch args.
+    const json cap = json::parse(agent::buildCapabilitiesJson(false));
+    REQUIRE(cap.contains("types"));
+    CHECK(cap["types"]["geometry"].contains("box"));
+    CHECK(cap["types"]["geometry"].contains("cylinder"));
+    CHECK(cap["types"]["geometry"].contains("sphere"));
+    CHECK(cap["types"]["geometry"].contains("mesh"));
+    CHECK(cap["types"]["visual_patch_op"]["op"] == "append|update|remove");
+    CHECK(cap["units"]["default_root_link"] == "base_link");
+    CHECK(cap.contains("camera_axes"));
+    CHECK(cap.contains("exit_codes"));
+    CHECK(cap["command_args"]["render"].contains("ortho_height"));
+    CHECK(cap["command_args"]["render"].contains("fov_deg"));
+    CHECK(cap["command_args"]["render"].contains("margin"));
+    CHECK(cap["command_args"]["render"].contains("background"));
+    CHECK(cap["command_args"]["batch"].contains("summary"));
+
+    // 2. Batch --summary omits bulky mutation results while preserving check results.
+    TempDir dir("urdf_ux_batch");
+    const std::filesystem::path batch_file = dir.path / "build.json";
+    const std::filesystem::path out_urdf = dir.path / "out.urdf";
+    {
+        std::ofstream f(batch_file);
+        f << R"({"commands":[
+            {"cmd":"rename-robot","args":{"name":"sum_bot"}},
+            {"cmd":"update-link","args":{"link":"base_link","patch":{"visuals":[{"op":"append","geometry":{"type":"box","size":[0.2,0.2,0.2]}}]}}},
+            {"cmd":"validate","args":{"strict":true}}
+        ]})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", "--new", "--file", batch_file.string(), "--summary", "--dry-run"}, out,
+                  err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["check_passed"] == true);
+        const auto& steps = resp["result"]["steps"];
+        REQUIRE(steps.size() == 3);
+        CHECK_FALSE(steps[0].contains("result"));
+        CHECK_FALSE(steps[1].contains("result"));
+        CHECK(steps[2].contains("result"));
+        CHECK(steps[2]["result"]["valid"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", "--new", "--file", batch_file.string(), "--summary", "-o",
+                                out_urdf.string()},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == true);
+        CHECK(resp["check_passed"] == true);
+        CHECK(std::filesystem::exists(out_urdf));
+    }
+
+    // 3. Failed batch reports output_written: false and does not create the destination file.
+    const std::filesystem::path bad_batch = dir.path / "bad.json";
+    const std::filesystem::path bad_out = dir.path / "should_not_exist.urdf";
+    {
+        std::ofstream f(bad_batch);
+        f << R"({"commands":[
+            {"cmd":"rename-robot","args":{"name":"partial"}},
+            {"cmd":"update-link","args":{"link":"base_link","patch":{"visuals":[{"op":"add"}]}}}
+        ]})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", "--new", "--file", bad_batch.string(), "-o", bad_out.string()}, out,
+                  err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["output_written"] == false);
+        CHECK_FALSE(std::filesystem::exists(bad_out));
+    }
+
+    // 4. Failed semantic check reports ok: true, check_passed: false with exit 1.
+    const std::filesystem::path warn_urdf = dir.path / "warn.urdf";
+    {
+        std::ofstream f(warn_urdf);
+        f << R"(<robot name="w"><link name="base_link"><inertial><mass value="0"/><inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/></inertial></link></robot>)";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"validate", warn_urdf.string(), "--strict"}, out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["check_passed"] == false);
     }
 }

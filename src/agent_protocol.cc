@@ -964,16 +964,16 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         return finishHook(hooks.on_select(parsed), /*sync_robot_after=*/false);
     }
     if (cmd == "render") {
-        if (auto unk = rejectUnknownKeys(args,
-                                         {"output", "width", "height", "view", "projection",
-                                          "focus", "eye", "target", "overlays", "overwrite"},
-                                         "args")) {
+        if (auto unk = rejectUnknownKeys(
+                args,
+                {"output", "width", "height", "view", "projection", "focus", "eye", "target",
+                 "overlays", "margin", "ortho_height", "fov_deg", "background", "overwrite"},
+                "args")) {
             return failOp(*unk);
         }
         if (!hooks.on_render) {
             return fail("render_unavailable",
-                        "Offscreen rendering requires a live GUI instance with an active OpenGL "
-                        "context.");
+                        "Offscreen rendering requires an active OpenGL context.");
         }
         RenderSceneArgs parsed;
         ops::OpError err;
@@ -986,8 +986,69 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                                  "height", err)) ||
             !readOptString(args, "view", parsed.view, err) ||
             !readOptString(args, "projection", parsed.projection, err) ||
+            !readOptFloat(args, "margin", parsed.margin, "", err) ||
             !readOptBool(args, "overwrite", parsed.overwrite, err)) {
             return failOp(err);
+        }
+        if (args.contains("ortho_height")) {
+            float oh = 0.0F;
+            if (!readStrictFloat(args["ortho_height"], oh, "ortho_height", err)) return failOp(err);
+            parsed.ortho_height = oh;
+        }
+        if (args.contains("fov_deg")) {
+            float fov = 0.0F;
+            if (!readStrictFloat(args["fov_deg"], fov, "fov_deg", err)) return failOp(err);
+            parsed.fov_deg = fov;
+        }
+        if (args.contains("background")) {
+            const json& bg = args["background"];
+            auto toByte = [](float f) -> unsigned char {
+                return static_cast<unsigned char>(std::lround(std::clamp(f, 0.0F, 1.0F) * 255.0F));
+            };
+            if (bg.is_string()) {
+                const std::string hex = bg.get<std::string>();
+                auto parseHexByte = [&](size_t pos, unsigned char& out_b) -> bool {
+                    auto hexVal = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                        return -1;
+                    };
+                    const int hi = hexVal(hex[pos]);
+                    const int lo = hexVal(hex[pos + 1]);
+                    if (hi < 0 || lo < 0) return false;
+                    out_b = static_cast<unsigned char>((hi << 4) | lo);
+                    return true;
+                };
+                unsigned char r = 0;
+                unsigned char g = 0;
+                unsigned char b = 0;
+                unsigned char a = 255;
+                const bool ok_len = (hex.size() == 7 || hex.size() == 9) && hex[0] == '#';
+                if (!ok_len || !parseHexByte(1, r) || !parseHexByte(3, g) || !parseHexByte(5, b) ||
+                    (hex.size() == 9 && !parseHexByte(7, a))) {
+                    return fail("invalid_argument",
+                                "'background' hex string must be '#RRGGBB' or '#RRGGBBAA'.",
+                                "background");
+                }
+                parsed.background = Color{r, g, b, a};
+            } else if (bg.is_array() && (bg.size() == 3 || bg.size() == 4)) {
+                float c[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+                for (size_t i = 0; i < bg.size(); ++i) {
+                    if (!readStrictFloat(bg[i], c[i], fmt::format("background[{}]", i), err)) {
+                        return failOp(err);
+                    }
+                    if (c[i] < 0.0F || c[i] > 1.0F) {
+                        return fail("invalid_argument",
+                                    "'background' color channels must be in [0, 1].", "background");
+                    }
+                }
+                parsed.background = Color{toByte(c[0]), toByte(c[1]), toByte(c[2]), toByte(c[3])};
+            } else {
+                return fail("invalid_argument",
+                            "'background' must be [r,g,b], [r,g,b,a] in [0,1], or '#RRGGBB'.",
+                            "background");
+            }
         }
         if (parsed.projection != "persp" && parsed.projection != "ortho") {
             return fail("invalid_argument", "'projection' must be 'persp' or 'ortho'.",
@@ -1031,14 +1092,15 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         if (in_batch) {
             return fail("invalid_argument", "Nested 'batch' commands are not allowed.", "commands");
         }
-        if (auto unk = rejectUnknownKeys(args, {"commands", "stop_on_check_failure"}, "args")) {
+        if (auto unk =
+                rejectUnknownKeys(args, {"commands", "stop_on_check_failure", "summary"}, "args")) {
             return failOp(*unk);
         }
         bool stop_on_check_failure = true;
+        bool summary = false;
         ops::OpError batch_err;
-        if (args.contains("stop_on_check_failure") &&
-            !readStrictBool(args["stop_on_check_failure"], stop_on_check_failure,
-                            "stop_on_check_failure", batch_err)) {
+        if (!readOptBool(args, "stop_on_check_failure", stop_on_check_failure, batch_err) ||
+            !readOptBool(args, "summary", summary, batch_err)) {
             return failOp(batch_err);
         }
         if (!args.contains("commands") || !args["commands"].is_array()) {
@@ -1123,8 +1185,14 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 {"cmd", sub_cmd},
                 {"ok", true},
                 {"changed", sr.changed},
-                {"result", std::move(sr.result)},
             };
+            const bool keep_result = !summary || sub_cmd == "validate" ||
+                                     sub_cmd == "self-collision" || sub_cmd == "render" ||
+                                     sub_cmd == "bounds" || sub_cmd == "stats" ||
+                                     sub_cmd == "get-transform";
+            if (keep_result) {
+                step_entry["result"] = std::move(sr.result);
+            }
             if (!sr.warnings.empty()) step_entry["warnings"] = std::move(sr.warnings);
             steps_out.push_back(std::move(step_entry));
         }
@@ -2087,17 +2155,78 @@ std::string buildCapabilitiesJson(bool pretty) {
          {{"link", "string?"}, {"joint", "string?"}, {"none", "bool?"}, {"focus", "bool?"}}},
         {"render",
          {{"output", "string(.png)"},
-          {"width", fmt::format("int[{}..{}]?", kMinRenderDim, kMaxRenderDim)},
-          {"height", fmt::format("int[{}..{}]?", kMinRenderDim, kMaxRenderDim)},
-          {"view", "iso|front|back|left|right|top|bottom?"},
-          {"projection", "persp|ortho?"},
+          {"width", fmt::format("int[{}..{}]?(default 1024)", kMinRenderDim, kMaxRenderDim)},
+          {"height", fmt::format("int[{}..{}]?(default 768)", kMinRenderDim, kMaxRenderDim)},
+          {"view", "iso|front|back|left|right|top|bottom?(default iso)"},
+          {"projection", "persp|ortho?(default persp)"},
           {"focus", "string?"},
-          {"eye", "[x,y,z]?"},
-          {"target", "[x,y,z]?"},
+          {"eye", "vec3?"},
+          {"target", "vec3?"},
           {"overlays", "[visuals|collisions|frames|inertials|grid|xray|self-collisions]?"},
-          {"overwrite", "bool?"}}},
+          {"margin", "float[0..0.45)?(default 0.08)"},
+          {"ortho_height", "float>0?(ortho only, meters)"},
+          {"fov_deg", "float(1..170)?(persp only, default 45)"},
+          {"background", "render_background?(default LIGHTGRAY)"},
+          {"overwrite", "bool?(default false)"}}},
         {"batch",
-         {{"commands", "[{cmd,args?}]"}, {"stop_on_check_failure", "bool?(default true)"}}},
+         {{"commands", "[{cmd,args?}]"},
+          {"stop_on_check_failure", "bool?(default true)"},
+          {"summary", "bool?(default false; omits per-step mutation results)"}}},
+    };
+    json types = {
+        {"vec3", "[x, y, z] finite numbers"},
+        {"origin", {{"xyz", "vec3?(default [0,0,0])"}, {"rpy", "vec3?(default [0,0,0])"}}},
+        {"geometry",
+         {{"box", {{"type", "box"}, {"size", "[sx, sy, sz] > 0"}}},
+          {"cylinder", {{"type", "cylinder"}, {"radius", "float>0"}, {"length", "float>0"}}},
+          {"sphere", {{"type", "sphere"}, {"radius", "float>0"}}},
+          {"mesh",
+           {{"type", "mesh"},
+            {"filename", "string(non-empty)"},
+            {"scale", "vec3?(non-zero, default [1,1,1])"}}}}},
+        {"inertia",
+         {{"ixx", "float>=0"},
+          {"iyy", "float>=0"},
+          {"izz", "float>=0"},
+          {"ixy", "float?(default 0)"},
+          {"ixz", "float?(default 0)"},
+          {"iyz", "float?(default 0)"}}},
+        {"inertial", {{"origin", "origin?"}, {"mass", "float>0"}, {"inertia", "inertia?"}}},
+        {"visual",
+         {{"name", "string?"},
+          {"origin", "origin?"},
+          {"geometry", "geometry"},
+          {"material", "string?(global material name)"}}},
+        {"collision", {{"name", "string?"}, {"origin", "origin?"}, {"geometry", "geometry"}}},
+        {"visual_patch_op",
+         {{"op", "append|update|remove"},
+          {"index", "uint(required for update/remove; forbidden for append)"},
+          {"name", "string|null?(append/update)"},
+          {"origin", "origin|null?(append/update)"},
+          {"geometry", "geometry?(append defaults to unit box; update)"},
+          {"material", "string|null?(append/update)"}}},
+        {"collision_patch_op",
+         {{"op", "append|update|remove"},
+          {"index", "uint(required for update/remove; forbidden for append)"},
+          {"name", "string|null?(append/update)"},
+          {"origin", "origin|null?(append/update)"},
+          {"geometry", "geometry?(append defaults to unit box; update)"}}},
+        {"link_patch",
+         {{"inertial", "inertial|null?"},
+          {"visuals", "[visual_patch_op]?"},
+          {"collisions", "[collision_patch_op]?"}}},
+        {"joint_patch",
+         {{"type", "revolute|continuous|prismatic|fixed|floating|planar?"},
+          {"origin", "origin|null?"},
+          {"axis", "vec3|null?"},
+          {"limit", "{lower,upper,effort,velocity}|null?"},
+          {"dynamics", "{damping,friction}|null?"},
+          {"mimic", "{joint,multiplier?,offset?}|null?"},
+          {"calibration", "{rising?,falling?}|null?"},
+          {"safety_controller",
+           "{k_velocity?,k_position?,soft_lower_limit?,soft_upper_limit?}|null?"}}},
+        {"render_background", "'#RRGGBB', '#RRGGBBAA', [r,g,b], or [r,g,b,a] in [0,1]"},
+        {"pose_yaml", "Flat YAML mapping 'joint_name: <radians_or_meters>'"},
     };
     json cap = {
         {"protocol", kProtocolVersion},
@@ -2106,7 +2235,30 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"angle", "radians"},
           {"mass", "kilograms"},
           {"inertia", "kg*m^2"},
-          {"euler", "URDF fixed-axis XYZ / intrinsic ZYX (R = Rz(yaw)*Ry(pitch)*Rx(roll))"}}},
+          {"euler", "URDF fixed-axis XYZ / intrinsic ZYX (R = Rz(yaw)*Ry(pitch)*Rx(roll))"},
+          {"default_root_link", "base_link"}}},
+        {"camera_axes",
+         {{"up", "+Z"},
+          {"front", "camera at +X looking toward origin (screen-right is +Y)"},
+          {"back", "camera at -X looking toward origin (screen-right is -Y)"},
+          {"right", "camera at -Y looking toward origin (screen-right is +X)"},
+          {"left", "camera at +Y looking toward origin (screen-right is -X)"},
+          {"top", "camera at +Z looking down (screen-right is +X)"},
+          {"bottom", "camera at -Z looking up"},
+          {"iso", "camera at normalized (+1, -1, +1)"}}},
+        {"exit_codes",
+         {{"0", "Command succeeded and semantic checks (validate/self-collision) passed"},
+          {"1",
+           "Command failed, IPC error, or semantic check returned valid=false / "
+           "collision_free=false (inspect stdout JSON)"},
+          {"2", "CLI flag or usage error (inspect stderr)"}}},
+        {"modes",
+         {{"headless",
+           "All inspect/structure/edit/view(except select)/batch commands, including "
+           "windowless 'render'"},
+          {"live",
+           "All commands including session (status/new/open/reload/save/undo/redo) and "
+           "select over local IPC"}}},
         {"limits", {{"max_request_bytes", kMaxRequestBytes}, {"max_batch_steps", kMaxBatchSteps}}},
         {"commands",
          {
@@ -2123,6 +2275,7 @@ std::string buildCapabilitiesJson(bool pretty) {
              {"view", json::array({"set-pose", "select", "render"})},
              {"batch", json::array({"batch"})},
          }},
+        {"types", std::move(types)},
         {"command_args", std::move(schemas)},
         {"concurrency",
          {{"expected_document_id", "optional string; fails with code 'conflict' if mismatched"},
