@@ -415,4 +415,22 @@ inline std::map<std::string, float> parseJointPositionsYaml(const std::string& t
     return out;
 }
 
+// Returns true if paths a and b refer to the same file on disk (handling symlinks/hardlinks when
+// both exist, and falling back to weakly_canonical / lexical normalization otherwise).
+inline bool pathsReferToSameFile(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a == "-" || b == "-") return false;
+    std::error_code ec;
+    const std::filesystem::path pa(a);
+    const std::filesystem::path pb(b);
+    if (std::filesystem::exists(pa, ec) && !ec && std::filesystem::exists(pb, ec) && !ec) {
+        if (std::filesystem::equivalent(pa, pb, ec) && !ec) return true;
+    }
+    std::error_code ec1;
+    std::error_code ec2;
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(pa, ec1);
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(pb, ec2);
+    if (!ec1 && !ec2) return ca == cb;
+    return pa.lexically_normal() == pb.lexically_normal();
+}
+
 }  // namespace editor

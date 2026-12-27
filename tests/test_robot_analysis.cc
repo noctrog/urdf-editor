@@ -265,3 +265,351 @@ TEST_CASE("CommandBuffer::revision increments on execute, undo, redo, and reset"
     buf.reset();
     CHECK(buf.revision() > r3);
 }
+
+TEST_CASE(
+    "detectSelfCollisionsDetailed: reports penetration depth, normal, contact point, and "
+    "collision indices") {
+    // 1. Sphere vs Sphere: r=0.5 at x=0 and x=0.8 -> depth=0.2, normal=(+1,0,0), contact=(0.4,0,0).
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        urdf::Link la("link_a");
+        urdf::Collision ca;
+        ca.geometry = urdf::Geometry(urdf::Sphere(0.5F));
+        la.collision.push_back(ca);
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "link_a", "fixed"),
+                                                    root, nullptr);
+        auto na = std::make_shared<urdf::LinkNode>(la, ja);
+        ja->child = na;
+        root->children.push_back(ja);
+
+        urdf::Link lb("link_b");
+        urdf::Collision cb;
+        cb.geometry = urdf::Geometry(urdf::Sphere(0.5F));
+        lb.collision.push_back(cb);
+        urdf::Joint jb_def("jb", "base", "link_b", "fixed");
+        jb_def.origin = urdf::Origin({0.8F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        auto nb = std::make_shared<urdf::LinkNode>(lb, jb);
+        jb->child = nb;
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        const auto& p = rep.pairs[0];
+        CHECK(p.link_a->link.name == "link_a");
+        CHECK(p.link_b->link.name == "link_b");
+        CHECK(p.collision_index_a == 0);
+        CHECK(p.collision_index_b == 0);
+        CHECK(p.penetration_depth == doctest::Approx(0.2F).epsilon(1e-3));
+        CHECK(p.normal.x == doctest::Approx(1.0F).epsilon(1e-3));
+        CHECK(p.normal.y == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(p.normal.z == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(p.contact_point.x == doctest::Approx(0.4F).epsilon(1e-3));
+    }
+
+    // 2. OBB vs Sphere (outside center and inside center) preserving A -> B normal orientation.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "box_link", "fixed"),
+                                                    root, nullptr);
+        auto na = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("box_link", Vector3{2.0F, 2.0F, 2.0F}), ja);
+        ja->child = na;
+        root->children.push_back(ja);
+
+        urdf::Link sph_link("sph_link");
+        urdf::Collision cs;
+        cs.geometry = urdf::Geometry(urdf::Sphere(0.3F));
+        sph_link.collision.push_back(cs);
+        urdf::Joint jb_def("jb", "base", "sph_link", "prismatic");
+        jb_def.axis = urdf::Axis(Vector3{1.0F, 0.0F, 0.0F});
+        jb_def.origin = urdf::Origin({1.2F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        auto nb = std::make_shared<urdf::LinkNode>(sph_link, jb);
+        jb->child = nb;
+        root->children.push_back(jb);
+
+        // Outside: box ends at x=1.0, sphere center at x=1.2 with r=0.3 -> depth=0.1, normal=+X.
+        robot->forwardKinematics();
+        auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.1F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.x == doctest::Approx(1.0F).epsilon(1e-3));
+        CHECK(rep.pairs[0].contact_point.x == doctest::Approx(0.95F).epsilon(1e-3));
+
+        // Inside: move sphere center to x=0.7 -> nearest face x=1.0 (dist 0.3) -> depth=0.6, +X.
+        jb->q = -0.5F;
+        robot->forwardKinematics();
+        rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.6F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.x == doctest::Approx(1.0F).epsilon(1e-3));
+    }
+
+    // 3. Multiple collision shapes per link: reports the deepest overlapping shape indices.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        urdf::Link la("link_a");
+        urdf::Collision ca0;
+        ca0.origin = urdf::Origin({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        ca0.geometry = urdf::Geometry(urdf::Box(Vector3{1.0F, 1.0F, 1.0F}));
+        urdf::Collision ca1;
+        ca1.origin = urdf::Origin({0.0F, 2.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        ca1.geometry = urdf::Geometry(urdf::Box(Vector3{1.0F, 1.0F, 1.0F}));
+        la.collision.push_back(ca0);
+        la.collision.push_back(ca1);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "link_a", "fixed"),
+                                                    root, nullptr);
+        auto na = std::make_shared<urdf::LinkNode>(la, ja);
+        ja->child = na;
+        root->children.push_back(ja);
+
+        urdf::Link lb("link_b");
+        urdf::Collision cb0;
+        // Overlaps ca0 by 0.05 m in X (X in [0.45, 1.45] vs [-0.5, 0.5]).
+        cb0.origin = urdf::Origin({0.95F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        cb0.geometry = urdf::Geometry(urdf::Box(Vector3{1.0F, 1.0F, 1.0F}));
+        urdf::Collision cb1;
+        // Overlaps ca1 by 0.25 m in Y (Y in [2.25, 3.25] vs [1.5, 2.5]).
+        cb1.origin = urdf::Origin({0.0F, 2.75F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        cb1.geometry = urdf::Geometry(urdf::Box(Vector3{1.0F, 1.0F, 1.0F}));
+        lb.collision.push_back(cb0);
+        lb.collision.push_back(cb1);
+
+        auto jb = std::make_shared<urdf::JointNode>(urdf::Joint("jb", "base", "link_b", "fixed"),
+                                                    root, nullptr);
+        auto nb = std::make_shared<urdf::LinkNode>(lb, jb);
+        jb->child = nb;
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        const auto& p = rep.pairs[0];
+        CHECK(p.collision_index_a == 1);
+        CHECK(p.collision_index_b == 1);
+        CHECK(p.penetration_depth == doctest::Approx(0.25F).epsilon(1e-3));
+        CHECK(p.normal.x == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(p.normal.y == doctest::Approx(1.0F).epsilon(1e-3));
+        CHECK(p.normal.z == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(p.contact_point.y == doctest::Approx(2.375F).epsilon(1e-3));
+    }
+
+    // 4. Rotated interior sphere far from origin: local-space classification prevents world-space
+    // cancellation drift.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        urdf::Joint ja_def("ja", "base", "box_link", "fixed");
+        ja_def.origin = urdf::Origin({100.0F, 100.0F, 100.0F}, {0.0F, 0.0F, PI * 0.25F});
+        auto ja = std::make_shared<urdf::JointNode>(ja_def, root, nullptr);
+        auto na = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("box_link", Vector3{2.0F, 2.0F, 2.0F}), ja);
+        ja->child = na;
+        root->children.push_back(ja);
+
+        urdf::Link sph_link("sph_link");
+        urdf::Collision cs;
+        cs.geometry = urdf::Geometry(urdf::Sphere(0.2F));
+        sph_link.collision.push_back(cs);
+        urdf::Joint jb_def("jb", "base", "sph_link", "fixed");
+        jb_def.origin = urdf::Origin({100.4F, 100.3F, 100.1F}, {0.0F, 0.0F, 0.0F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        auto nb = std::make_shared<urdf::LinkNode>(sph_link, jb);
+        jb->child = nb;
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        // Local x = (0.4 + 0.3)/sqrt(2) = 0.49497 -> face dist = 0.50503 -> depth = 0.70503.
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.70503F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.x == doctest::Approx(0.70711F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.y == doctest::Approx(0.70711F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.z == doctest::Approx(0.0F).epsilon(1e-3));
+    }
+
+    // 5. Tiny sphere completely inside a 2m box must not be missed by contact epsilon.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "box_link", "fixed"),
+                                                    root, nullptr);
+        auto na = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("box_link", Vector3{2.0F, 2.0F, 2.0F}), ja);
+        ja->child = na;
+        root->children.push_back(ja);
+
+        urdf::Link sph_link("tiny_sph");
+        urdf::Collision cs;
+        cs.geometry = urdf::Geometry(urdf::Sphere(0.00005F));
+        sph_link.collision.push_back(cs);
+        auto jb = std::make_shared<urdf::JointNode>(urdf::Joint("jb", "base", "tiny_sph", "fixed"),
+                                                    root, nullptr);
+        auto nb = std::make_shared<urdf::LinkNode>(sph_link, jb);
+        jb->child = nb;
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(1.00005F).epsilon(1e-3));
+    }
+
+    // 6. Nearly concentric spheres preserve exact separation direction down to sub-micron offset.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        urdf::Link la("s1");
+        urdf::Collision ca;
+        ca.geometry = urdf::Geometry(urdf::Sphere(0.5F));
+        la.collision.push_back(ca);
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "s1", "fixed"), root,
+                                                    nullptr);
+        ja->child = std::make_shared<urdf::LinkNode>(la, ja);
+        root->children.push_back(ja);
+
+        urdf::Link lb("s2");
+        urdf::Collision cb;
+        cb.geometry = urdf::Geometry(urdf::Sphere(0.5F));
+        lb.collision.push_back(cb);
+        urdf::Joint jb_def("jb", "base", "s2", "fixed");
+        jb_def.origin = urdf::Origin({-5e-7F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        jb->child = std::make_shared<urdf::LinkNode>(lb, jb);
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].normal.x == doctest::Approx(-1.0F).epsilon(1e-4));
+    }
+
+    // 7. Skewed crossing OBBs: face-clipped contact witness lands inside the real intersection near
+    // (2, 0, 0), not between box centers.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "bar_a", "fixed"),
+                                                    root, nullptr);
+        ja->child =
+            std::make_shared<urdf::LinkNode>(makeBoxLink("bar_a", Vector3{6.0F, 0.2F, 0.2F}), ja);
+        root->children.push_back(ja);
+
+        urdf::Joint jb_def("jb", "base", "bar_b", "fixed");
+        jb_def.origin = urdf::Origin({0.0F, -2.0F, 0.0F}, {0.0F, 0.0F, PI * 0.25F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        jb->child =
+            std::make_shared<urdf::LinkNode>(makeBoxLink("bar_b", Vector3{6.0F, 0.2F, 0.2F}), jb);
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        const Vector3 cp = rep.pairs[0].contact_point;
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.2F).epsilon(1e-3));
+        CHECK(cp.x == doctest::Approx(2.0F).epsilon(0.05));
+        CHECK(std::abs(cp.y) <= 0.1F + 1e-4F);
+        CHECK(std::abs(cp.z) <= 0.1F + 1e-4F);
+        // Verify contact point also lies inside bar_b (origin (0,-2,0), yaw pi/4, half
+        // (3,0.1,0.1)).
+        const float dx = cp.x;
+        const float dy = cp.y + 2.0F;
+        const float c = std::cos(-PI * 0.25F);
+        const float s = std::sin(-PI * 0.25F);
+        const float b_local_x = dx * c - dy * s;
+        const float b_local_y = dx * s + dy * c;
+        CHECK(std::abs(b_local_x) <= 3.0F + 1e-4F);
+        CHECK(std::abs(b_local_y) <= 0.1F + 1e-4F);
+    }
+
+    // 8. Near-parallel SAT boxes: direct cross-product length avoids 5 mm depth error at small yaw.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "b1", "fixed"), root,
+                                                    nullptr);
+        ja->child =
+            std::make_shared<urdf::LinkNode>(makeBoxLink("b1", Vector3{2.0F, 2.0F, 1.0F}), ja);
+        root->children.push_back(ja);
+
+        urdf::Joint jb_def("jb", "base", "b2", "fixed");
+        jb_def.origin = urdf::Origin({0.0F, 0.0F, 0.5F}, {0.0F, 0.0F, 0.001025F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        jb->child =
+            std::make_shared<urdf::LinkNode>(makeBoxLink("b2", Vector3{2.0F, 2.0F, 1.0F}), jb);
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.5F).epsilon(1e-4));
+        CHECK(rep.pairs[0].normal.z == doctest::Approx(1.0F).epsilon(1e-4));
+    }
+
+    // 9. Nearly-parallel slender 10m bars separated by 0.212 mm must NOT report a false collision
+    // (double-precision cross-axis avoids dropping small-angle separating axes).
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "bar_a", "fixed"),
+                                                    root, nullptr);
+        ja->child = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("bar_a", Vector3{10.0F, 0.02F, 0.02F}), ja);
+        root->children.push_back(ja);
+
+        urdf::Joint jb_def("jb", "base", "bar_b", "fixed");
+        jb_def.origin = urdf::Origin({0.0F, 0.02015F, 0.02015F}, {0.0F, 0.00006F, 0.00006F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        jb->child = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("bar_b", Vector3{10.0F, 0.02F, 0.02F}), jb);
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        CHECK(urdf::detectSelfCollisionsDetailed(*robot).pairs.empty());
+    }
+
+    // 10. Nearly-parallel overlapping slender 10m bars: edge-edge SAT witness must land near the
+    // center crossing (0, 0.0099, 0.0099), not jump to the endpoint x = -5.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+
+        auto ja = std::make_shared<urdf::JointNode>(urdf::Joint("ja", "base", "bar_a", "fixed"),
+                                                    root, nullptr);
+        ja->child = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("bar_a", Vector3{10.0F, 0.02F, 0.02F}), ja);
+        root->children.push_back(ja);
+
+        urdf::Joint jb_def("jb", "base", "bar_b", "fixed");
+        jb_def.origin = urdf::Origin({0.0F, 0.0198F, 0.0198F}, {0.0F, 0.00008F, 0.00008F});
+        auto jb = std::make_shared<urdf::JointNode>(jb_def, root, nullptr);
+        jb->child = std::make_shared<urdf::LinkNode>(
+            makeBoxLink("bar_b", Vector3{10.0F, 0.02F, 0.02F}), jb);
+        root->children.push_back(jb);
+
+        robot->forwardKinematics();
+        const auto rep = urdf::detectSelfCollisionsDetailed(*robot);
+        REQUIRE(rep.pairs.size() == 1);
+        CHECK(rep.pairs[0].penetration_depth == doctest::Approx(0.0002828F).epsilon(1e-3));
+        CHECK(rep.pairs[0].normal.y == doctest::Approx(0.7071F).epsilon(1e-2));
+        CHECK(rep.pairs[0].normal.z == doctest::Approx(0.7071F).epsilon(1e-2));
+        CHECK(rep.pairs[0].contact_point.x == doctest::Approx(0.0F).epsilon(0.05));
+        CHECK(rep.pairs[0].contact_point.y == doctest::Approx(0.0099F).epsilon(0.002));
+        CHECK(rep.pairs[0].contact_point.z == doctest::Approx(0.0099F).epsilon(0.002));
+    }
+}

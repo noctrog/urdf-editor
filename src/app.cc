@@ -69,7 +69,7 @@ void App::run() {
 
     if (headless_) {
         while (!bWindowShouldClose_ && !g_headless_stop_requested) {
-            glfwPollEvents();
+            PollInputEvents();
             pollAgentBridge();
             if (WindowShouldClose()) {
                 bWindowShouldClose_ = true;
@@ -94,26 +94,39 @@ void App::setup() {
         g_headless_stop_requested = 0;
         std::signal(SIGINT, handleHeadlessStopSignal);
         std::signal(SIGTERM, handleHeadlessStopSignal);
-        SetTraceLogLevel(LOG_WARNING);
-        SetConfigFlags(FLAG_WINDOW_HIDDEN | FLAG_MSAA_4X_HINT);
-        InitWindow(64, 64, "URDF Editor (Headless)");
-        if (!IsWindowReady()) {
-            LOG_F(ERROR,
-                  "Failed to initialize hidden OpenGL context (on a displayless Linux server, "
-                  "run under xvfb-run).");
+        std::string init_err;
+        if (!render::initHiddenGlWindow("URDF Editor (Headless)", LOG_WARNING, init_err)) {
+            LOG_F(ERROR, "%s", init_err.c_str());
+            exit_code_ = 1;
             bWindowShouldClose_ = true;
             return;
         }
         window_initialized_ = true;
-        shader_ = render::createLightingShader();
+        if (!render::createLightingShader(shader_, init_err)) {
+            LOG_F(ERROR, "%s", init_err.c_str());
+            exit_code_ = 1;
+            bWindowShouldClose_ = true;
+            return;
+        }
         camera_ = {};
         resetCamera();
         bWindowShouldClose_ = false;
         if (!initial_file_path_.empty()) {
-            loadFile(initial_file_path_);
+            std::string load_err;
+            const bool is_xacro = editor::isXacroPath(initial_file_path_);
+            if (!loadDocumentFromDisk(initial_file_path_, is_xacro, {}, /*silent_errors=*/true,
+                                      /*record_recent=*/false, &load_err)) {
+                LOG_F(ERROR, "Failed to load initial file '%s': %s", initial_file_path_.c_str(),
+                      load_err.c_str());
+            }
         }
         if (start_agent_bridge_) {
             setAgentBridgeEnabled(true);
+            if (!agent_bridge_ || !agent_bridge_->isRunning()) {
+                exit_code_ = 1;
+                bWindowShouldClose_ = true;
+                return;
+            }
         }
         return;
     }
@@ -128,6 +141,12 @@ void App::setup() {
 #endif
     InitWindow(kDefaultScreenWidth, kDefaultScreenHeight, "URDF Editor");
     window_initialized_ = IsWindowReady();
+    if (!window_initialized_) {
+        LOG_F(ERROR, "Failed to initialize editor window.");
+        exit_code_ = 1;
+        bWindowShouldClose_ = true;
+        return;
+    }
 
     // Flush immediate tiling-WM configure events and sync raylib if the WM resized
     // the window before raylib registered its WindowSizeCallback inside InitWindow().
@@ -146,7 +165,13 @@ void App::setup() {
         }
     }
 
-    shader_ = render::createLightingShader();
+    std::string shader_err;
+    if (!render::createLightingShader(shader_, shader_err)) {
+        LOG_F(ERROR, "%s", shader_err.c_str());
+        exit_code_ = 1;
+        bWindowShouldClose_ = true;
+        return;
+    }
 
     // Define the camera to look into our 3d world
     camera_ = {};
@@ -464,7 +489,7 @@ void App::newRobot() {
     analysis_.clear();
     xml_preview_.invalidate();
     command_buffer_.reset();
-    urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("root"), nullptr);
+    urdf::LinkNodePtr root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
     robot_ = std::make_shared<urdf::Robot>(root);
     std::error_code cwd_ec;
     const auto cwd = std::filesystem::current_path(cwd_ec);

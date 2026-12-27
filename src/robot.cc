@@ -312,6 +312,25 @@ uint64_t Robot::poseRevision() const { return pose_revision_; }
 // For each child joint, w_T_child = w_T_parent * p_T_joint * j_T_child,
 // where p_T_joint is the joint origin and j_T_child is the joint motion.
 // Visual and collision origins are then composed in the child-link frame.
+namespace {
+
+void updateLinkModelTransforms(const LinkNodePtr& node) {
+    for (size_t i = 0; i < node->visual_models.size() && i < node->link.visual.size(); ++i) {
+        const auto& origin = node->link.visual[i].origin;
+        const Matrix l_t_v = origin ? origin->toMatrix() : MatrixIdentity();
+        const Matrix v_t_geometry = geometryLocalTransform(node->link.visual[i].geometry);
+        node->visual_models[i]->transform = MatMul(node->w_T_l, MatMul(l_t_v, v_t_geometry));
+    }
+    for (size_t i = 0; i < node->collision_models.size() && i < node->link.collision.size(); ++i) {
+        const auto& origin = node->link.collision[i].origin;
+        const Matrix l_t_col = origin ? origin->toMatrix() : MatrixIdentity();
+        const Matrix col_t_geometry = geometryLocalTransform(node->link.collision[i].geometry);
+        node->collision_models[i]->transform = MatMul(node->w_T_l, MatMul(l_t_col, col_t_geometry));
+    }
+}
+
+}  // namespace
+
 void Robot::forwardKinematics() {
     if (!root_) return;
 
@@ -358,23 +377,7 @@ void Robot::forwardKinematics() {
         return {static_cast<float>(eff), false};
     };
 
-    auto update_link_models = [](const LinkNodePtr& node) {
-        for (size_t i = 0; i < node->visual_models.size() && i < node->link.visual.size(); ++i) {
-            const Matrix l_t_v = originToMatrix(node->link.visual[i].origin);
-            const Matrix v_t_geometry = geometryLocalTransform(node->link.visual[i].geometry);
-            node->visual_models[i]->transform = MatMul(node->w_T_l, MatMul(l_t_v, v_t_geometry));
-        }
-
-        for (size_t i = 0; i < node->collision_models.size() && i < node->link.collision.size();
-             ++i) {
-            const Matrix l_t_col = originToMatrix(node->link.collision[i].origin);
-            const Matrix col_t_geometry = geometryLocalTransform(node->link.collision[i].geometry);
-            node->collision_models[i]->transform =
-                MatMul(node->w_T_l, MatMul(l_t_col, col_t_geometry));
-        }
-    };
-
-    update_link_models(root_);
+    updateLinkModelTransforms(root_);
 
     std::function<void(LinkNodePtr&)> recursion = [&](LinkNodePtr& node) {
         const Matrix& w_t_p = node->w_T_l;
@@ -408,7 +411,7 @@ void Robot::forwardKinematics() {
             joint_node->child->w_T_l = w_t_c;
             // Model transforms include their origin in the link frame and, for
             // meshes, the local scale specified by the URDF geometry.
-            update_link_models(joint_node->child);
+            updateLinkModelTransforms(joint_node->child);
 
             recursion(joint_node->child);
         }
@@ -416,6 +419,11 @@ void Robot::forwardKinematics() {
 
     recursion(root_);
     ++pose_revision_;
+}
+
+void Robot::syncModelTransforms() const {
+    if (!root_) return;
+    forEveryLink(updateLinkModelTransforms);
 }
 
 Matrix Robot::originToMatrix(const std::optional<Origin>& origin) {
@@ -736,14 +744,16 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
     const bool effective_xray = options.show_visuals && options.xray_visuals;
 
     if (options.show_visuals) {
+        // Porter-Duff SRC_OVER alpha keeps opaque GUI FBOs at alpha=1.0 (no double-blending in
+        // rlImGuiImageRect) while giving translucent materials and X-ray exact straight-alpha
+        // accumulation over transparent offscreen backgrounds.
+        rlDrawRenderBatchActive();
         if (effective_xray) {
-            rlDrawRenderBatchActive();
             rlDisableDepthMask();
-            // Preserve FBO alpha = 1.0 so rlImGuiImageRect does not double-blend X-Ray pixels.
-            rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ZERO, RL_ONE,
-                                      RL_FUNC_ADD, RL_FUNC_ADD);
-            BeginBlendMode(BLEND_CUSTOM_SEPARATE);
         }
+        rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ONE,
+                                  RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
+        BeginBlendMode(BLEND_CUSTOM_SEPARATE);
         auto draw_visuals = [&](const LinkNodePtr& link) {
             const bool is_hovered = highlighted.get() == link.get();
             const Color tint =
@@ -754,9 +764,9 @@ void Robot::draw(const LinkNodePtr& highlighted, const LinkNodePtr& selected,
             }
         };
         forEveryLink(draw_visuals);
+        EndBlendMode();
+        rlDrawRenderBatchActive();
         if (effective_xray) {
-            EndBlendMode();
-            rlDrawRenderBatchActive();
             rlEnableDepthMask();
         }
     }

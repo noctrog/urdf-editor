@@ -206,9 +206,9 @@ struct Inertia {
 // Stores a link's mass, inertia tensor, and center-of-mass pose.
 struct Inertial {
     Inertial() = default;
-    Inertial(const char* xyz, const char* rpy, float mass = 0.0F, float ixx = 0.0F,
-             float iyy = 0.0F, float izz = 0.0F, float ixy = 0.0F, float ixz = 0.0F,
-             float iyz = 0.0F);
+    explicit Inertial(const char* xyz, const char* rpy = nullptr, float mass = 0.0F,
+                      float ixx = 0.0F, float iyy = 0.0F, float izz = 0.0F, float ixy = 0.0F,
+                      float ixz = 0.0F, float iyz = 0.0F);
 
     bool operator==(const Inertial& other) const {
         return origin == other.origin && mass == other.mass && inertia == other.inertia;
@@ -487,6 +487,9 @@ class Robot {
 
     // Recomputes world transforms for every link, visual, and collision model.
     void forwardKinematics();
+    // Syncs GPU model transforms from existing world link transforms without advancing
+    // pose_revision_.
+    void syncModelTransforms() const;
     // Returns a monotonic revision incremented on every forwardKinematics() call.
     uint64_t poseRevision() const;
 
@@ -674,10 +677,17 @@ bool validateCpuMeshFile(const std::string& resolved_path);
 // Computes link/joint/DOF counts, total mass, and overall world-space bounding box.
 RobotStats computeRobotStats(const Robot& robot);
 
-// Two non-adjacent links whose collision geometries overlap at the current robot pose.
+// Two non-adjacent links whose collision geometries overlap at the current robot pose,
+// with the deepest overlapping shape pair's indices, penetration depth (m), unit separation
+// normal (pointing from link_a toward link_b), and estimated world contact point (m).
 struct SelfCollisionPair {
     LinkNodePtr link_a;
     LinkNodePtr link_b;
+    size_t collision_index_a = 0;
+    size_t collision_index_b = 0;
+    float penetration_depth = 0.0F;
+    Vector3 normal{0.0F, 0.0F, 0.0F};
+    Vector3 contact_point{0.0F, 0.0F, 0.0F};
 };
 
 // Detailed self-collision result including coverage metrics and any skipped collision geometries.

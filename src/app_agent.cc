@@ -4,13 +4,9 @@
 #include <fmt/format.h>
 #include <robot_ops_api.h>
 
-#include <algorithm>
-#include <cctype>
-#include <cmath>
 #include <filesystem>
 #include <loguru.hpp>
 #include <nlohmann/json.hpp>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,24 +14,6 @@
 namespace {
 
 using json = nlohmann::json;
-
-bool pathsSameFile(const std::string& a, const std::string& b) {
-    if (a.empty() || b.empty()) return false;
-    std::error_code ec1;
-    std::error_code ec2;
-    const auto ca = std::filesystem::weakly_canonical(std::filesystem::path(a), ec1);
-    const auto cb = std::filesystem::weakly_canonical(std::filesystem::path(b), ec2);
-    if (!ec1 && !ec2) return ca == cb;
-    return std::filesystem::path(a).lexically_normal() ==
-           std::filesystem::path(b).lexically_normal();
-}
-
-bool hasPngExtension(const std::string& path) {
-    std::string ext = std::filesystem::path(path).extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".png";
-}
 
 agent::HookResult hookErr(std::string code, std::string msg, std::string field = "") {
     agent::HookResult hr;
@@ -110,6 +88,7 @@ std::string App::handleAgentRequest(const std::string& request_json) {
     hooks.get_active_robot = [this]() { return robot_; };
 
     hooks.check_busy = [this]() -> std::optional<std::string> {
+        if (headless_) return std::nullopt;
         if (hasOpenModal()) {
             return "Editor has an active modal dialog; dismiss it and retry.";
         }
@@ -252,13 +231,14 @@ std::string App::handleAgentRequest(const std::string& request_json) {
 
         // Never overwrite an active .xacro source or any .xacro file with expanded URDF XML.
         if (editor::isXacroPath(target_path) ||
-            (!doc_.xacro_source.empty() && pathsSameFile(target_path, doc_.xacro_source))) {
+            (!doc_.xacro_source.empty() &&
+             editor::pathsReferToSameFile(target_path, doc_.xacro_source))) {
             return hookErr("invalid_argument",
                            "Refusing to overwrite a .xacro source with expanded URDF XML.", "path");
         }
 
         const bool same_as_current =
-            !doc_.file_path.empty() && pathsSameFile(target_path, doc_.file_path);
+            !doc_.file_path.empty() && editor::pathsReferToSameFile(target_path, doc_.file_path);
         std::error_code ec;
         const bool dest_exists = std::filesystem::exists(target_path, ec);
         if (ec) {
@@ -359,15 +339,15 @@ std::string App::handleAgentRequest(const std::string& request_json) {
 
     hooks.on_render = [this](const agent::RenderSceneArgs& args) -> agent::HookResult {
         if (!robot_) return hookErr("no_robot", "No robot is loaded.");
-        if (!hasPngExtension(args.output)) {
-            return hookErr("invalid_argument", "Render 'output' must have a .png extension.",
-                           "output");
-        }
-        if ((!doc_.file_path.empty() && pathsSameFile(args.output, doc_.file_path)) ||
-            (!doc_.xacro_source.empty() && pathsSameFile(args.output, doc_.xacro_source))) {
-            return hookErr("invalid_argument",
-                           "Refusing to overwrite the active robot source file with a render.",
-                           "output");
+        for (const std::string& out_path : render::expandRenderOutputPaths(args)) {
+            if ((!doc_.file_path.empty() &&
+                 editor::pathsReferToSameFile(out_path, doc_.file_path)) ||
+                (!doc_.xacro_source.empty() &&
+                 editor::pathsReferToSameFile(out_path, doc_.xacro_source))) {
+                return hookErr("invalid_argument",
+                               "Refusing to overwrite the active robot source file with a render.",
+                               "output");
+            }
         }
         return render::executeRenderCommand(capture_fb_, robot_, shader_, args, &camera_.position);
     };

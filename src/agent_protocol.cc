@@ -964,11 +964,12 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         return finishHook(hooks.on_select(parsed), /*sync_robot_after=*/false);
     }
     if (cmd == "render") {
-        if (auto unk = rejectUnknownKeys(
-                args,
-                {"output", "width", "height", "view", "projection", "focus", "eye", "target",
-                 "overlays", "margin", "ortho_height", "fov_deg", "background", "overwrite"},
-                "args")) {
+        if (auto unk =
+                rejectUnknownKeys(args,
+                                  {"output", "width", "height", "view", "views", "projection",
+                                   "focus", "eye", "target", "overlays", "margin", "ortho_height",
+                                   "fov_deg", "background", "overwrite"},
+                                  "args")) {
             return failOp(*unk);
         }
         if (!hooks.on_render) {
@@ -977,6 +978,8 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         }
         RenderSceneArgs parsed;
         ops::OpError err;
+        parsed.explicit_size = args.contains("width") || args.contains("height");
+        parsed.explicit_view = args.contains("view");
         if (!requireString(args, "output", parsed.output, err, "output", /*non_empty=*/true) ||
             (args.contains("width") &&
              !readStrictIntRange(args["width"], kMinRenderDim, kMaxRenderDim, parsed.width, "width",
@@ -989,6 +992,26 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             !readOptFloat(args, "margin", parsed.margin, "", err) ||
             !readOptBool(args, "overwrite", parsed.overwrite, err)) {
             return failOp(err);
+        }
+        if (args.contains("views")) {
+            if (!args["views"].is_array() || args["views"].empty()) {
+                return fail("invalid_argument", "'views' must be a non-empty array of view names.",
+                            "views");
+            }
+            if (args["views"].size() > 7) {
+                return fail("invalid_argument", "'views' supports at most 7 view presets.",
+                            "views");
+            }
+            std::vector<std::string> vs;
+            vs.reserve(args["views"].size());
+            for (size_t i = 0; i < args["views"].size(); ++i) {
+                std::string s;
+                if (!readStrictString(args["views"][i], s, fmt::format("views[{}]", i), err)) {
+                    return failOp(err);
+                }
+                vs.push_back(std::move(s));
+            }
+            parsed.views = std::move(vs);
         }
         if (args.contains("ortho_height")) {
             float oh = 0.0F;
@@ -1186,10 +1209,15 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 {"ok", true},
                 {"changed", sr.changed},
             };
-            const bool keep_result = !summary || sub_cmd == "validate" ||
-                                     sub_cmd == "self-collision" || sub_cmd == "render" ||
-                                     sub_cmd == "bounds" || sub_cmd == "stats" ||
-                                     sub_cmd == "get-transform";
+            static const std::set<std::string> kReadOnlyResultCmds = {
+                "status",    "capabilities",  "tree",           "get-robot",     "get-link",
+                "get-joint", "get-materials", "get-pose",       "get-transform", "bounds",
+                "validate",  "stats",         "self-collision", "export-urdf",   "render",
+            };
+            const bool is_preview =
+                !sr.changed && (sub_cmd == "compute-inertia" || sub_cmd == "fit-collision");
+            const bool keep_result =
+                !summary || kReadOnlyResultCmds.count(sub_cmd) > 0 || is_preview;
             if (keep_result) {
                 step_entry["result"] = std::move(sr.result);
             }
@@ -1403,9 +1431,20 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         if (auto unk = rejectUnknownKeys(args, {}, "args")) return failOp(*unk);
         const urdf::SelfCollisionReport rep = urdf::detectSelfCollisionsDetailed(*ctx.robot);
         json pairs = json::array();
+        json contacts = json::array();
         for (const auto& p : rep.pairs) {
-            pairs.push_back(json::array(
-                {p.link_a ? p.link_a->link.name : "", p.link_b ? p.link_b->link.name : ""}));
+            const std::string name_a = p.link_a ? p.link_a->link.name : "";
+            const std::string name_b = p.link_b ? p.link_b->link.name : "";
+            pairs.push_back(json::array({name_a, name_b}));
+            contacts.push_back({
+                {"link_a", name_a},
+                {"link_b", name_b},
+                {"collision_index_a", p.collision_index_a},
+                {"collision_index_b", p.collision_index_b},
+                {"penetration_depth", p.penetration_depth},
+                {"normal", vec3ToJson(p.normal)},
+                {"contact_point", vec3ToJson(p.contact_point)},
+            });
         }
         out.ok = true;
         out.result = json{
@@ -1414,6 +1453,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             {"algorithm", "obb_sphere_sat"},
             {"count", rep.pairs.size()},
             {"pairs", std::move(pairs)},
+            {"contacts", std::move(contacts)},
             {"skipped_geometries", rep.skipped_geometries},
             {"coverage",
              {{"links_with_collision", rep.links_with_collision},
@@ -2154,10 +2194,14 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"select",
          {{"link", "string?"}, {"joint", "string?"}, {"none", "bool?"}, {"focus", "bool?"}}},
         {"render",
-         {{"output", "string(.png)"},
+         {{"output",
+           "string(.png; include '{view}' with 'views' for per-view files, else contact sheet)"},
           {"width", fmt::format("int[{}..{}]?(default 1024)", kMinRenderDim, kMaxRenderDim)},
           {"height", fmt::format("int[{}..{}]?(default 768)", kMinRenderDim, kMaxRenderDim)},
           {"view", "iso|front|back|left|right|top|bottom?(default iso)"},
+          {"views",
+           "[iso|front|back|left|right|top|bottom]?(1..7 unique presets; default tile 640x480 for "
+           "contact sheet)"},
           {"projection", "persp|ortho?(default persp)"},
           {"focus", "string?"},
           {"eye", "vec3?"},

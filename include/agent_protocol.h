@@ -51,7 +51,10 @@ struct RenderSceneArgs {
     std::string output;
     int width = 1024;
     int height = 768;
+    bool explicit_size = false;
     std::string view = "iso";
+    bool explicit_view = false;
+    std::optional<std::vector<std::string>> views;
     std::string projection = "persp";
     std::optional<std::string> focus_link;
     std::optional<Vector3> eye;
@@ -68,7 +71,8 @@ struct RenderSceneArgs {
 struct HookResult {
     bool ok = false;
     bool changed = false;
-    std::string result_json;  // JSON object string serialized into "result" when ok == true.
+    bool wrote_files = false;  // True when the hook published at least one file to disk.
+    std::string result_json;   // JSON object string serialized into "result" when ok == true.
     std::string error_code;
     std::string error_field;
     std::string error_message;

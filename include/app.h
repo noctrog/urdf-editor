@@ -34,6 +34,9 @@ class App {
     // Runs the application event loop until the user closes the window.
     void run();
 
+    // Process exit code (non-zero if headless initialization or agent bridge startup fails).
+    int exitCode() const { return exit_code_; }
+
    private:
     // Initializes the window, renderer, UI integration, and initial robot.
     void setup();
@@ -224,9 +227,9 @@ class App {
     std::shared_ptr<urdf::Robot> robot_;
     CommandBuffer command_buffer_;
 
-    Camera camera_;
-    Shader shader_;
-    Shader outline_shader_;
+    Camera camera_{};
+    Shader shader_{};
+    Shader outline_shader_{};
     int outline_loc_width_ = -1;
     int outline_loc_viewport_ = -1;
     int outline_loc_color_ = -1;
@@ -462,6 +465,7 @@ class App {
     std::string initial_file_path_;
     bool start_agent_bridge_{false};
     bool headless_{false};
+    int exit_code_{0};
     bool window_initialized_{false};
     bool rlimgui_initialized_{false};
     bool gizmo_initialized_{false};
@@ -478,7 +482,7 @@ class App {
     std::vector<std::string> recent_files_;
     std::filesystem::path recent_files_path_;
 
-    RGizmo gizmo_;
+    RGizmo gizmo_{};
 
     // Tracks active gizmo snap state across drag frames.
     RGizmoState prev_gizmo_state_ = RGIZMO_STATE_COLD;

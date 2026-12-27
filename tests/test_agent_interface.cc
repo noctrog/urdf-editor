@@ -5,7 +5,9 @@
 #include <doctest/doctest.h>
 #include <robot.h>
 #include <robot_ops_api.h>
+#include <scene_renderer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1628,5 +1630,403 @@ TEST_CASE("Capabilities nested types, batch summary, and headless output_written
         const json resp = json::parse(out.str());
         CHECK(resp["ok"] == true);
         CHECK(resp["check_passed"] == false);
+    }
+}
+
+TEST_CASE("Self-collision penetration JSON diagnostics and multi-view render validation") {
+    const json cap = json::parse(agent::buildCapabilitiesJson(false));
+    CHECK(cap["command_args"]["render"].contains("views"));
+
+    TempDir dir("urdf_mv_col");
+    const std::filesystem::path col_urdf = dir.path / "col.urdf";
+    {
+        std::ofstream f(col_urdf);
+        f << R"(
+            <robot name="col_bot">
+                <link name="base"/>
+                <link name="a">
+                    <collision><geometry><box size="1 1 1"/></geometry></collision>
+                </link>
+                <link name="b">
+                    <collision><geometry><box size="1 1 1"/></geometry></collision>
+                </link>
+                <joint name="ja" type="fixed">
+                    <parent link="base"/><child link="a"/>
+                    <origin xyz="0 0 0"/>
+                </joint>
+                <joint name="jb" type="fixed">
+                    <parent link="base"/><child link="b"/>
+                    <origin xyz="0.8 0 0"/>
+                </joint>
+            </robot>
+        )";
+    }
+
+    // 1. self-collision JSON includes pairs AND rich contacts diagnostics.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", col_urdf.string()}, out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["check_passed"] == false);
+        CHECK(resp["result"]["count"] == 1);
+        REQUIRE(resp["result"]["contacts"].is_array());
+        REQUIRE(resp["result"]["contacts"].size() == 1);
+        const auto& c = resp["result"]["contacts"][0];
+        CHECK(c["link_a"] == "a");
+        CHECK(c["link_b"] == "b");
+        CHECK(c["collision_index_a"] == 0);
+        CHECK(c["collision_index_b"] == 0);
+        CHECK(c["penetration_depth"].get<float>() == doctest::Approx(0.2F).epsilon(1e-3));
+        CHECK(c["normal"][0].get<float>() == doctest::Approx(1.0F).epsilon(1e-3));
+        CHECK(c["normal"][1].get<float>() == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(c["normal"][2].get<float>() == doctest::Approx(0.0F).epsilon(1e-3));
+        CHECK(c["contact_point"][0].get<float>() == doctest::Approx(0.4F).epsilon(1e-3));
+    }
+
+    // 2. Multi-view render pure-CPU validation checks (reject bad inputs before GL init).
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o", (dir.path / "s.png").string(),
+                                "--views", "iso,bogus"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o", (dir.path / "s.png").string(),
+                                "--views", "iso,front,iso"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o", (dir.path / "s.png").string(),
+                                "--views", "iso,front", "--eye", "1,1,1"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o", (dir.path / "s.png").string(),
+                                "--views", "iso,front", "--view", "back"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        // 2x2 contact sheet with 2500x2500 tiles -> 5000x5000 exceeds kMaxRenderDim (4096).
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o", (dir.path / "s.png").string(),
+                                "--views", "iso,front,right,back", "--size", "2500x2500"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        // Template mode refuses non-.png output extension.
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o",
+                                (dir.path / "out_{view}.jpg").string(), "--views", "iso,front"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        // Template mode checks file_exists across every expanded path before rendering.
+        const std::filesystem::path existing = dir.path / "out_front.png";
+        {
+            std::ofstream f(existing);
+            f << "existing";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", col_urdf.string(), "-o",
+                                (dir.path / "out_{view}.png").string(), "--views", "iso,front"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "file_exists");
+    }
+}
+
+TEST_CASE("Render dry-run guards, pure-CPU framing/clipping, summary inspect, and GL integration") {
+    TempDir dir("urdf_render_hardening");
+    const std::filesystem::path urdf_path = dir.path / "bot.urdf";
+    {
+        std::ofstream f(urdf_path);
+        f << R"(
+            <robot name="bot">
+                <link name="base_link">
+                    <visual><geometry><box size="0.4 0.6 1.0"/></geometry></visual>
+                    <collision><geometry><box size="0.4 0.6 1.0"/></geometry></collision>
+                </link>
+            </robot>
+        )";
+    }
+
+    // 1. P0: --dry-run refuses PNG writes in both raw 'request' and 'batch' steps.
+    const std::filesystem::path existing_png = dir.path / "keep.png";
+    {
+        std::ofstream f(existing_png);
+        f << "DO_NOT_OVERWRITE";
+    }
+    {
+        std::ostringstream out, err;
+        const std::string raw_req =
+            json{{"cmd", "render"},
+                 {"args", {{"output", existing_png.string()}, {"overwrite", true}}}}
+                .dump();
+        CHECK(cli::runHeadless({"request", urdf_path.string(), "--dry-run", "--json", raw_req}, out,
+                               err) == 2);
+    }
+    {
+        const std::filesystem::path batch_file = dir.path / "dry_render_batch.json";
+        {
+            std::ofstream f(batch_file);
+            f << json{
+                {"commands",
+                 json::array({
+                     {{"cmd", "rename-robot"}, {"args", {{"name", "x"}}}},
+                     {{"cmd", "render"},
+                      {"args", {{"output", existing_png.string()}, {"overwrite", true}}}},
+                 })}}.dump();
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", urdf_path.string(), "--file", batch_file.string(), "--dry-run"}, out,
+                  err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["error"]["code"] == "dry_run");
+        std::ifstream verify_in(existing_png);
+        std::string content;
+        std::getline(verify_in, content);
+        CHECK(content == "DO_NOT_OVERWRITE");
+    }
+
+    // 2. Batch --summary preserves read-only inspect results while omitting mutation payloads,
+    // and stop-on-failure validation failure reports check_passed: false.
+    {
+        const std::filesystem::path batch_file = dir.path / "sum_inspect.json";
+        {
+            std::ofstream f(batch_file);
+            f << R"({"commands":[
+                {"cmd":"rename-robot","args":{"name":"renamed"}},
+                {"cmd":"tree"},
+                {"cmd":"get-link","args":{"link":"base_link"}},
+                {"cmd":"compute-inertia","args":{"link":"base_link","from":"visual","index":0,"mass":2.0}}
+            ]})";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_path.string(), "--file", batch_file.string(),
+                                "--summary", "--dry-run"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        const auto& steps = resp["result"]["steps"];
+        REQUIRE(steps.size() == 4);
+        CHECK_FALSE(steps[0].contains("result"));
+        CHECK(steps[1].contains("result"));
+        CHECK(steps[1]["result"]["robot"] == "renamed");
+        CHECK(steps[2].contains("result"));
+        CHECK(steps[2]["result"]["name"] == "base_link");
+        CHECK(steps[3].contains("result"));
+        CHECK(steps[3]["result"].contains("inertial"));
+        CHECK(steps[3]["result"]["applied"] == false);
+    }
+    {
+        const std::filesystem::path warn_urdf = dir.path / "warn_batch.urdf";
+        {
+            std::ofstream f(warn_urdf);
+            f << R"(<robot name="w"><link name="base_link"><inertial><mass value="0"/><inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/></inertial></link></robot>)";
+        }
+        const std::filesystem::path batch_file = dir.path / "fail_check.json";
+        {
+            std::ofstream f(batch_file);
+            f << R"({"commands":[
+                {"cmd":"rename-robot","args":{"name":"w2"}},
+                {"cmd":"validate","args":{"strict":true}}
+            ]})";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", warn_urdf.string(), "--file", batch_file.string(), "--dry-run"}, out,
+                  err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "validation_failed");
+        REQUIRE(resp.contains("check_passed"));
+        CHECK(resp["check_passed"] == false);
+    }
+
+    // 3. Pure-CPU prepareRenderRequest: far-plane clipping, auto-extended clip planes for large
+    // ortho_height, shared ortho scale, ambiguous arg rejection, directory & duplicate template
+    // destination rejection.
+    auto built = urdf::buildRobot(urdf_path.string().c_str());
+    REQUIRE(built.value.has_value());
+    urdf::RobotPtr robot = *built.value;
+    robot->forwardKinematics();
+
+    {
+        agent::RenderSceneArgs args;
+        args.output = (dir.path / "ortho_big.png").string();
+        args.projection = "ortho";
+        args.ortho_height = 600.0F;
+        render::PreparedRender prep;
+        CHECK_FALSE(render::prepareRenderRequest(robot, args, prep).has_value());
+        REQUIRE(prep.views.size() == 1);
+        CHECK(prep.views[0].far_clip > 1200.0);
+        CHECK_FALSE(prep.views[0].framing.clipped);
+    }
+    {
+        agent::RenderSceneArgs args;
+        args.output = (dir.path / "far_eye.png").string();
+        args.eye = Vector3{2000.0F, 0.0F, 0.0F};
+        args.target = Vector3{0.0F, 0.0F, 0.0F};
+        render::PreparedRender prep;
+        CHECK_FALSE(render::prepareRenderRequest(robot, args, prep).has_value());
+        REQUIRE(prep.views.size() == 1);
+        CHECK(prep.views[0].framing.clipped);
+        CHECK(std::find(prep.views[0].framing.clipped_edges.begin(),
+                        prep.views[0].framing.clipped_edges.end(),
+                        "far") != prep.views[0].framing.clipped_edges.end());
+    }
+    {
+        agent::RenderSceneArgs args;
+        args.output = (dir.path / "sheet.png").string();
+        args.views = std::vector<std::string>{"iso", "front", "right", "back"};
+        args.projection = "ortho";
+        render::PreparedRender prep;
+        CHECK_FALSE(render::prepareRenderRequest(robot, args, prep).has_value());
+        CHECK(prep.mode == render::RenderMode::kContactSheet);
+        CHECK(prep.grid_cols == 2);
+        CHECK(prep.grid_rows == 2);
+        CHECK(prep.tile_width == 640);
+        CHECK(prep.tile_height == 480);
+        REQUIRE(prep.views.size() == 4);
+        for (size_t i = 1; i < prep.views.size(); ++i) {
+            CHECK(prep.views[i].cam.fovy == doctest::Approx(prep.views[0].cam.fovy));
+        }
+    }
+    {
+        // Reject ambiguous target without eye and view with eye.
+        agent::RenderSceneArgs args;
+        args.output = (dir.path / "a.png").string();
+        args.target = Vector3{0.0F, 0.0F, 0.0F};
+        render::PreparedRender prep;
+        auto err = render::prepareRenderRequest(robot, args, prep);
+        REQUIRE(err.has_value());
+        CHECK(err->error_code == "invalid_argument");
+
+        args.eye = Vector3{2.0F, 0.0F, 0.0F};
+        args.explicit_view = true;
+        err = render::prepareRenderRequest(robot, args, prep);
+        REQUIRE(err.has_value());
+        CHECK(err->error_code == "invalid_argument");
+    }
+    {
+        // Reject directory destination even with overwrite=true, and duplicate resolved templates.
+        const std::filesystem::path dir_as_png = dir.path / "subdir.png";
+        std::filesystem::create_directory(dir_as_png);
+        agent::RenderSceneArgs args;
+        args.output = dir_as_png.string();
+        args.overwrite = true;
+        render::PreparedRender prep;
+        auto err = render::prepareRenderRequest(robot, args, prep);
+        REQUIRE(err.has_value());
+        CHECK(err->error_code == "invalid_argument");
+
+        agent::RenderSceneArgs dup_args;
+        dup_args.output = (dir.path / "{view}" / ".." / "same.png").string();
+        dup_args.views = std::vector<std::string>{"iso", "front"};
+        err = render::prepareRenderRequest(robot, dup_args, prep);
+        REQUIRE(err.has_value());
+        CHECK(err->error_code == "invalid_argument");
+    }
+
+    // 4. Real OpenGL integration test (skips ONLY when no display backend is available).
+    {
+        render::HeadlessRenderSession session;
+        auto gl_built = urdf::buildRobot(urdf_path.string().c_str());
+        REQUIRE(gl_built.value.has_value());
+        urdf::RobotPtr gl_robot = *gl_built.value;
+        gl_robot->forwardKinematics();
+        const uint64_t pose_rev_before = gl_robot->poseRevision();
+
+        agent::RenderSceneArgs sheet_args;
+        sheet_args.output = (dir.path / "alpha_sheet.png").string();
+        sheet_args.views = std::vector<std::string>{"iso", "front", "right", "back"};
+        sheet_args.projection = "ortho";
+        sheet_args.width = 160;
+        sheet_args.height = 120;
+        sheet_args.explicit_size = true;
+        sheet_args.background = Color{0, 0, 0, 0};
+        sheet_args.overlays = std::vector<std::string>{"xray"};
+        const agent::HookResult hr = session.render(gl_robot, sheet_args);
+        if (!hr.ok && hr.error_code == "gl_unavailable") {
+            // Displayless CI host without Xvfb: skip GL-only assertions cleanly.
+        } else {
+            REQUIRE(hr.ok);
+            CHECK(hr.wrote_files);
+            // Read-only render must not advance pose_revision.
+            CHECK(gl_robot->poseRevision() == pose_rev_before);
+            Image img = LoadImage(sheet_args.output.c_str());
+            REQUIRE(img.data != nullptr);
+            CHECK(img.width == 320);
+            CHECK(img.height == 240);
+            // Uncovered corner inside first tile must stay transparent (alpha == 0).
+            const Color bg_px = GetImageColor(img, 155, 115);
+            CHECK(bg_px.a == 0);
+            // Straight-alpha X-ray robot pixels must retain bright un-premultiplied RGB + alpha.
+            const Color center_px = GetImageColor(img, 80, 60);
+            CHECK(center_px.a >= 70);
+            CHECK(center_px.r >= 100);
+            UnloadImage(img);
+
+            // Translucent 50%-alpha red material over transparent black must keep ~50% alpha
+            // (not squared 25% alpha) and un-premultiplied bright red RGB.
+            const std::filesystem::path trans_urdf = dir.path / "trans.urdf";
+            {
+                std::ofstream f(trans_urdf);
+                f << R"(
+                    <robot name="trans">
+                        <material name="half_red"><color rgba="1 0 0 0.5"/></material>
+                        <link name="base_link">
+                            <visual>
+                                <geometry><box size="1 1 1"/></geometry>
+                                <material name="half_red"/>
+                            </visual>
+                        </link>
+                    </robot>
+                )";
+            }
+            auto trans_built = urdf::buildRobot(trans_urdf.string().c_str());
+            REQUIRE(trans_built.value.has_value());
+            urdf::RobotPtr trans_robot = *trans_built.value;
+            trans_robot->forwardKinematics();
+            agent::RenderSceneArgs trans_args;
+            trans_args.output = (dir.path / "trans.png").string();
+            trans_args.view = "front";
+            trans_args.width = 128;
+            trans_args.height = 128;
+            trans_args.explicit_size = true;
+            trans_args.background = Color{0, 0, 0, 0};
+            trans_args.overlays = std::vector<std::string>{"visuals"};
+            const agent::HookResult hr_trans = session.render(trans_robot, trans_args);
+            REQUIRE(hr_trans.ok);
+            Image timg = LoadImage(trans_args.output.c_str());
+            REQUIRE(timg.data != nullptr);
+            const Color tpx = GetImageColor(timg, 64, 64);
+            CHECK(tpx.a >= 110);
+            CHECK(tpx.r >= 120);
+            UnloadImage(timg);
+
+            // Second render with different dimensions tests FBO resize + '{view}' template files.
+            agent::RenderSceneArgs files_args;
+            files_args.output = (dir.path / "view_{view}.png").string();
+            files_args.views = std::vector<std::string>{"front", "right"};
+            files_args.width = 128;
+            files_args.height = 96;
+            files_args.explicit_size = true;
+            const agent::HookResult hr2 = session.render(gl_robot, files_args);
+            REQUIRE(hr2.ok);
+            CHECK(std::filesystem::exists(dir.path / "view_front.png"));
+            CHECK(std::filesystem::exists(dir.path / "view_right.png"));
+        }
     }
 }

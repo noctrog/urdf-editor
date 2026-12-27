@@ -90,16 +90,17 @@ bool isMutatingSubcommand(const std::string& cmd) {
 int commandOptionArity(const std::string& cmd, const std::string& flag) {
     if (flag == "--focus") return (cmd == "render") ? 1 : 0;
     static const std::set<std::string> kValueFlags = {
-        "--args",         "--args-file",     "--link",       "--joint",
-        "--parent",       "--name",          "--child-link", "--type",
-        "--old-name",     "--new-name",      "--axis",       "--xyz",
-        "--rpy",          "--find",          "--replace",    "--mirror-mesh-scale",
-        "--patch",        "--patch-file",    "--from",       "--index",
-        "--visual",       "--replace-index", "--mass",       "--shape",
-        "--rgba",         "--texture",       "--set",        "--yaml",
-        "--steps",        "--file",          "--view",       "--eye",
-        "--target",       "--overlays",      "--size",       "--margin",
-        "--ortho-height", "--fov",           "--bg",         "--xacro-arg",
+        "--args",      "--args-file",     "--link",       "--joint",
+        "--parent",    "--name",          "--child-link", "--type",
+        "--old-name",  "--new-name",      "--axis",       "--xyz",
+        "--rpy",       "--find",          "--replace",    "--mirror-mesh-scale",
+        "--patch",     "--patch-file",    "--from",       "--index",
+        "--visual",    "--replace-index", "--mass",       "--shape",
+        "--rgba",      "--texture",       "--set",        "--yaml",
+        "--steps",     "--file",          "--view",       "--views",
+        "--eye",       "--target",        "--overlays",   "--size",
+        "--margin",    "--ortho-height",  "--fov",        "--bg",
+        "--xacro-arg",
     };
     return kValueFlags.count(flag) > 0 ? 1 : 0;
 }
@@ -133,7 +134,17 @@ void normalizeLiveRequestPaths(json& obj) {
         if (!p.empty()) args["path"] = makeAbsolutePath(p);
     } else if (cmd == "render" && args.contains("output") && args["output"].is_string()) {
         const std::string p = args["output"].get<std::string>();
-        if (!p.empty()) args["output"] = makeAbsolutePath(p);
+        if (!p.empty()) {
+            if (p.find("{view}") != std::string::npos) {
+                // Keep placeholder path segments intact before server-side expansion so patterns
+                // like '{view}/../out.png' are not collapsed ahead of validation.
+                std::error_code ec;
+                const auto abs = std::filesystem::absolute(std::filesystem::path(p), ec);
+                args["output"] = ec ? p : abs.string();
+            } else {
+                args["output"] = makeAbsolutePath(p);
+            }
+        }
     } else if (cmd == "export-urdf" && args.contains("target_dir") &&
                args["target_dir"].is_string()) {
         const std::string p = args["target_dir"].get<std::string>();
@@ -143,25 +154,6 @@ void normalizeLiveRequestPaths(json& obj) {
             normalizeLiveRequestPaths(step);
         }
     }
-}
-
-// Returns true if paths a and b refer to the same file on disk (including symlinks/hardlinks).
-bool pathsResolveToSameFile(const std::string& a, const std::string& b) {
-    if (a.empty() || b.empty() || a == "-" || b == "-") return false;
-    std::error_code ec;
-    const std::filesystem::path pa(a);
-    const std::filesystem::path pb(b);
-    if (std::filesystem::exists(pa, ec) && !ec && std::filesystem::exists(pb, ec) && !ec) {
-        if (std::filesystem::equivalent(pa, pb, ec) && !ec) return true;
-    }
-    ec.clear();
-    const std::filesystem::path ca = std::filesystem::weakly_canonical(pa, ec);
-    std::error_code ec2;
-    const std::filesystem::path cb = std::filesystem::weakly_canonical(pb, ec2);
-    if (!ec && !ec2) {
-        return ca == cb;
-    }
-    return pa.lexically_normal() == pb.lexically_normal();
 }
 
 // Returns true when val is empty or looks like another flag instead of an option operand.
@@ -402,8 +394,10 @@ void printLiveUsage(std::ostream& out) {
         << "  live select (--link L | --joint J | --none) [--focus]\n"
         << "  live render -o <out.png> [--overwrite] [--view "
            "iso|front|back|left|right|top|bottom]\n"
+        << "              [--views iso,front,right,back] (contact sheet, or '{view}' in -o for "
+           "separate files)\n"
         << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--ortho-height M]\n"
-        << "              [--fov DEG] [--margin F] [--bg #RRGGBB|r,g,b] [--focus L]\n"
+        << "              [--fov DEG] [--margin F] [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus L]\n"
         << "              [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
         << "              [--size WxH]\n\n"
@@ -663,17 +657,17 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
             args_json[tok == "--eye" ? "eye" : "target"] = std::move(arr);
         } else if (tok == "--ortho" || tok == "--persp") {
             args_json["projection"] = (tok == "--ortho") ? "ortho" : "persp";
-        } else if (tok == "--overlays") {
-            auto v = needVal("--overlays");
+        } else if (tok == "--overlays" || tok == "--views") {
+            auto v = needVal(tok.c_str());
             if (!v) return 2;
-            json ov = json::array();
+            json list = json::array();
             std::istringstream iss(*v);
             std::string item;
             while (std::getline(iss, item, ',')) {
                 item = editor::trimWhitespace(item);
-                if (!item.empty()) ov.push_back(item);
+                if (!item.empty()) list.push_back(item);
             }
-            args_json["overlays"] = std::move(ov);
+            args_json[tok == "--overlays" ? "overlays" : "views"] = std::move(list);
         } else if (tok == "--margin" || tok == "--ortho-height" || tok == "--fov") {
             auto v = needVal(tok.c_str());
             if (!v) return 2;
@@ -1262,7 +1256,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         req_json_str = envelope.dump();
     }
 
-    if (cmd == "render" && (in_place || dry_run)) {
+    if (effective_cmd == "render" && (in_place || dry_run)) {
         err << "Error: --in-place and --dry-run do not apply to 'render' (pass -o <out.png>).\n";
         return 2;
     }
@@ -1290,17 +1284,17 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     const std::string write_dest = in_place ? input_file : output_file;
     if (!dry_run && !write_dest.empty() && write_dest != "-") {
         if (!in_place) {
-            if (!input_file.empty() && pathsResolveToSameFile(input_file, write_dest)) {
+            if (!input_file.empty() && editor::pathsReferToSameFile(input_file, write_dest)) {
                 err << "Error: output path must not overwrite the input file (use --in-place to "
                        "modify a URDF in place).\n";
                 return 2;
             }
-            if (!pose_file.empty() && pathsResolveToSameFile(pose_file, write_dest)) {
+            if (!pose_file.empty() && editor::pathsReferToSameFile(pose_file, write_dest)) {
                 err << "Error: output path must not overwrite the pose file.\n";
                 return 2;
             }
             for (const std::string& extra_in : extra_input_files) {
-                if (pathsResolveToSameFile(extra_in, write_dest)) {
+                if (editor::pathsReferToSameFile(extra_in, write_dest)) {
                     err << "Error: output path must not overwrite input file '" << extra_in
                         << "'.\n";
                     return 2;
@@ -1366,28 +1360,46 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     CommandBuffer history;
     ops::EditContext ctx{robot, &history, Shader{}};
     agent::ExecutionHooks hooks;
+    bool any_render_written = false;
     hooks.on_render = [&](const agent::RenderSceneArgs& render_args) -> agent::HookResult {
-        auto rejectOverwrite = [](const std::string& msg) {
+        auto rejectRender = [](const std::string& code, const std::string& msg,
+                               const std::string& field = "output") {
             agent::HookResult hr;
             hr.ok = false;
-            hr.error_code = "invalid_argument";
-            hr.error_field = "output";
+            hr.error_code = code;
+            hr.error_field = field;
             hr.error_message = msg;
             return hr;
         };
-        if (!input_file.empty() && pathsResolveToSameFile(render_args.output, input_file)) {
-            return rejectOverwrite("Refusing to overwrite the input file with a render.");
+        if (dry_run) {
+            return rejectRender("dry_run", "Refusing to write render PNG during --dry-run.", "");
         }
-        if (!pose_file.empty() && pathsResolveToSameFile(render_args.output, pose_file)) {
-            return rejectOverwrite("Refusing to overwrite the pose file with a render.");
-        }
-        for (const std::string& extra_in : extra_input_files) {
-            if (pathsResolveToSameFile(render_args.output, extra_in)) {
-                return rejectOverwrite(
-                    fmt::format("Refusing to overwrite input file '{}' with a render.", extra_in));
+        for (const std::string& out_path : render::expandRenderOutputPaths(render_args)) {
+            if (!input_file.empty() && editor::pathsReferToSameFile(out_path, input_file)) {
+                return rejectRender("invalid_argument",
+                                    "Refusing to overwrite the input file with a render.");
+            }
+            if (!pose_file.empty() && editor::pathsReferToSameFile(out_path, pose_file)) {
+                return rejectRender("invalid_argument",
+                                    "Refusing to overwrite the pose file with a render.");
+            }
+            if (!write_dest.empty() && write_dest != "-" &&
+                editor::pathsReferToSameFile(out_path, write_dest)) {
+                return rejectRender("invalid_argument",
+                                    "Refusing to overwrite the URDF output file with a render.");
+            }
+            for (const std::string& extra_in : extra_input_files) {
+                if (editor::pathsReferToSameFile(out_path, extra_in)) {
+                    return rejectRender(
+                        "invalid_argument",
+                        fmt::format("Refusing to overwrite input file '{}' with a render.",
+                                    extra_in));
+                }
             }
         }
-        return render_session.render(robot, render_args, &ctx.shader);
+        agent::HookResult hr = render_session.render(robot, render_args, &ctx.shader);
+        if (hr.wrote_files) any_render_written = true;
+        return hr;
     };
     const agent::DispatchResult dr =
         agent::executeRequest(req_json_str, ctx, hooks, /*pretty=*/true);
@@ -1397,7 +1409,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         json env = json::parse(raw_json, nullptr, /*allow_exceptions=*/false);
         if (!env.is_discarded() && env.is_object()) {
             if (needs_persistence || !write_dest.empty() || effective_cmd == "render" ||
-                effective_cmd == "batch") {
+                effective_cmd == "batch" || any_render_written) {
                 env["output_written"] = output_written;
             }
             if (check_passed.has_value()) {
@@ -1410,24 +1422,34 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         return flushOutput(out, err);
     };
 
+    const json parsed_resp = json::parse(dr.json, nullptr, /*allow_exceptions=*/false);
+    const bool is_check_cmd = (effective_cmd == "validate" || effective_cmd == "self-collision" ||
+                               effective_cmd == "batch");
+
     if (!dr.ok) {
-        (void)emitAnnotatedJson(dr.json, /*output_written=*/false, std::nullopt);
+        std::optional<bool> failed_check;
+        if (effective_cmd == "batch" && !parsed_resp.is_discarded() &&
+            parsed_resp.contains("error") && parsed_resp["error"].is_object() &&
+            parsed_resp["error"].contains("code") && parsed_resp["error"]["code"].is_string()) {
+            const std::string ec = parsed_resp["error"]["code"].get<std::string>();
+            if (ec == "validation_failed" || ec == "collision_failed") {
+                failed_check = false;
+            }
+        }
+        (void)emitAnnotatedJson(dr.json, /*output_written=*/any_render_written, failed_check);
         return 1;
     }
 
     // Evaluate semantic check outcomes (validate / self-collision, including batch steps)
     // BEFORE persisting any file or returning stdout early.
-    const json parsed_resp = json::parse(dr.json, nullptr, /*allow_exceptions=*/false);
-    const bool is_check_cmd = (effective_cmd == "validate" || effective_cmd == "self-collision" ||
-                               effective_cmd == "batch");
     const bool checks_ok = !parsed_resp.is_discarded() && responsePassesSemanticChecks(parsed_resp);
     if (!checks_ok) {
-        (void)emitAnnotatedJson(dr.json, /*output_written=*/false,
+        (void)emitAnnotatedJson(dr.json, /*output_written=*/any_render_written,
                                 is_check_cmd ? std::optional<bool>(false) : std::nullopt);
         return 1;
     }
 
-    bool output_written = (effective_cmd == "render");
+    bool output_written = any_render_written;
     if (!dry_run && !write_dest.empty()) {
         if (write_dest == "-") {
             out << urdf::exportRobotToString(*robot);
@@ -1436,15 +1458,15 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         bool already_exists = false;
         if (!urdf::exportRobot(*robot, write_dest, /*allow_replace=*/in_place || overwrite,
                                &already_exists)) {
-            out << agent::makeErrorResponseJson(
-                       "", cmd, already_exists ? "file_exists" : "write_failed",
-                       already_exists
-                           ? fmt::format("Output file '{}' already exists (pass --overwrite to "
-                                         "replace it).",
-                                         write_dest)
-                           : fmt::format("Failed to write URDF to '{}'.", write_dest),
-                       "", "", history.revision(), robot->poseRevision(), /*pretty=*/true)
-                << '\n';
+            const std::string err_json = agent::makeErrorResponseJson(
+                "", cmd, already_exists ? "file_exists" : "write_failed",
+                already_exists ? fmt::format("Output file '{}' already exists (pass --overwrite "
+                                             "to replace it).",
+                                             write_dest)
+                               : fmt::format("Failed to write URDF to '{}'.", write_dest),
+                "", "", history.revision(), robot->poseRevision(), /*pretty=*/true);
+            (void)emitAnnotatedJson(err_json, /*output_written=*/any_render_written,
+                                    is_check_cmd ? std::optional<bool>(true) : std::nullopt);
             return 1;
         }
         output_written = true;
@@ -1540,13 +1562,16 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  --dry-run                 Validate & return result JSON without writing\n\n"
         << "Render options (headless 'render' and 'live render'):\n"
         << "  --view iso|front|back|left|right|top|bottom   Preset camera view\n"
+        << "  --views iso,front,right,back                  Multi-view contact sheet (or '{view}' "
+           "in -o)\n"
         << "  --eye x,y,z --target x,y,z                    Explicit camera placement\n"
         << "  --ortho|--persp [--ortho-height M|--fov DEG]  Projection & scale/FOV\n"
         << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08)\n"
-        << "  --bg #RRGGBB|r,g,b        Background color (default LIGHTGRAY)\n"
+        << "  --bg #RRGGBB[AA]|r,g,b[,a]  Background color (default LIGHTGRAY)\n"
         << "  --focus <link>            Frame a specific link instead of the whole robot\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
-        << "  --size WxH                Image dimensions in 64..4096 (default 1024x768)\n\n"
+        << "  --size WxH                Image/tile dimensions in 64..4096 (default 1024x768; "
+           "640x480/tile on contact sheets)\n\n"
         << "Run '" << prog_name << " live --help' or '" << prog_name
         << " capabilities' for live IPC and full nested JSON schemas.\n";
 }

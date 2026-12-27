@@ -20,7 +20,7 @@ auto main(int argc, char* argv[]) -> int {
 
         App app(argc, argv);
         app.run();
-        return 0;
+        return app.exitCode();
     } catch (const std::exception& e) {
         std::cerr << "Fatal error: " << e.what() << '\n';
         return 1;

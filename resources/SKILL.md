@@ -18,7 +18,7 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
   - `0`: command succeeded and semantic checks passed.
   - `1`: command error, IPC error, or semantic check failed (`validate` / `self-collision` return `ok: true, check_passed: false` with full JSON diagnostics on `stdout`). Always inspect `stdout` JSON even on exit `1`.
   - `2`: CLI flag/usage error on `stderr`.
-  - Headless writes include `output_written: true|false` (`false` on `--dry-run`, failed batches, or failed checks — never assume a failed batch wrote to disk).
+  - Headless responses include `output_written: true|false` reflecting actual disk writes (failed batches never write the final URDF, though earlier completed `render` steps may have written PNGs; `--dry-run` forbids all writes).
 
 ## Workflow
 
@@ -32,15 +32,16 @@ description: Inspect, edit, validate, analyze, and render URDF/Xacro robot model
 
 3. **Apply minimal edits:**
    - **Pass `--expected-doc <document_id> --expected-rev <document_revision>`** on live mutations so concurrent user edits fail with `conflict`.
-   - Use `batch` (`--file` or `--stdin`, add `--summary` / `"summary": true` on large batches to omit bulky per-step mutation echoes): headless `batch` loads and writes once atomically; `stop_on_check_failure` defaults to `true`.
+   - Use `batch` (`--file` or `--stdin`, add `--summary` / `"summary": true` on large batches to omit bulky per-step mutation echoes): headless `batch` loads once and writes the final URDF atomically only if all steps and checks pass (`stop_on_check_failure` defaults to `true`); any `render` step publishes its PNG when reached.
    - Headless mutations require `-o <out.urdf>` (with `--overwrite` to replace), `--in-place` (`.urdf`/`.xml` only, never `.xacro`), or `--dry-run`.
    - Use `mirror-subtree` to mirror an authored left/right limb (reflects origins, joint axes, inertias, and returns explicit old→new name maps).
    - `compute-inertia` and `fit-collision` preview by default; pass `--apply` to write to the link.
 
 4. **Verify numerically and visually:**
-   - Run `validate --strict` and `self-collision` (check `coverage.tested_pairs > 0`).
+   - Run `validate --strict` and `self-collision` (check `coverage.tested_pairs > 0`; cylinders and meshes use OBB bounds). When collisions occur, inspect `result.contacts` for `collision_index_a`/`collision_index_b`, `penetration_depth` (m), unit separation `normal` (`link_a -> link_b`), and `contact_point`.
    - Capture PNG screenshots via `urdf-editor render robot.urdf -o /tmp/check.png [--pose pose.yaml] [--overwrite] --view iso` (or `live render`).
-   - Framing controls: `--ortho|--persp`, `--ortho-height <m>`, `--fov <deg>`, `--margin <0..0.45>` (default `0.08`), `--bg <#RRGGBB|r,g,b>`, `--focus <link>`, `--eye x,y,z --target x,y,z`, `--overlays visuals,collisions,frames,inertials,grid,xray,self-collisions`, `--size WxH` (64–4096). Check `result.framing.clipped` and `clipped_edges` to detect cropped parts numerically.
+   - Multi-view capture in one pass: pass `--views iso,front,right,back` to render a labeled contact sheet (default `640x480` tiles, total sheet `<= 4096x4096`, shared orthographic scale with `--ortho`) or include `{view}` in `-o /tmp/check_{view}.png` to write separate per-view files.
+   - Framing controls: `--ortho` (with optional `--ortho-height <m>`) or `--persp` (with optional `--fov <deg>`), `--margin <0..0.45>` (default `0.08`), `--bg <#RRGGBB[AA]|r,g,b[,a]>`, `--focus <link>`, `--eye x,y,z [--target x,y,z]`, `--overlays visuals,collisions,frames,inertials,grid,xray,self-collisions`, `--size WxH` (64–4096). Check `result.framing` (or `result.views[i].framing`) `clipped` and `clipped_edges` (`left|right|top|bottom|near|far`) to detect cropped parts numerically.
 
 5. **Save only when requested:**
    - Live edits stay unsaved (undoable with `Cmd/Ctrl+Z`) until `urdf-editor live save [path]`.

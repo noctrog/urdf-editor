@@ -570,12 +570,187 @@ namespace {
 
 // World-space oriented bounding box or sphere used for pairwise self-collision SAT checks.
 struct WorldCollisionShape {
+    size_t collision_index = 0;
     Vector3 center{};
     Vector3 axes[3]{};
     float half[3]{};
     float bound_radius = 0.0F;
     bool is_sphere = false;
 };
+
+// Narrow-phase contact diagnostics returned when two collision shapes overlap.
+struct ContactInfo {
+    bool colliding = false;
+    float depth = 0.0F;
+    Vector3 normal{0.0F, 0.0F, 0.0F};         // Unit vector pointing A -> B
+    Vector3 contact_point{0.0F, 0.0F, 0.0F};  // World-space contact witness point
+};
+
+// Clips convex polygon poly against half-space dot(p, plane_n) <= plane_d (Sutherland-Hodgman).
+std::vector<Vector3> clipPolygonAgainstPlane(const std::vector<Vector3>& poly,
+                                             const Vector3& plane_n, float plane_d) {
+    std::vector<Vector3> out;
+    if (poly.empty()) return out;
+    out.reserve(poly.size() + 1);
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const Vector3& cur = poly[i];
+        const Vector3& prev = poly[(i + poly.size() - 1) % poly.size()];
+        const float d_cur = Vector3DotProduct(cur, plane_n) - plane_d;
+        const float d_prev = Vector3DotProduct(prev, plane_n) - plane_d;
+        const bool cur_in = (d_cur <= 1e-5F);
+        const bool prev_in = (d_prev <= 1e-5F);
+        if (cur_in != prev_in) {
+            const float denom = d_prev - d_cur;
+            if (std::abs(denom) > 1e-12F) {
+                const float t = std::clamp(d_prev / denom, 0.0F, 1.0F);
+                out.push_back(Vector3Lerp(prev, cur, t));
+            }
+        }
+        if (cur_in) out.push_back(cur);
+    }
+    return out;
+}
+
+// Computes the contact witness point for a face-axis OBB overlap by clipping the most anti-parallel
+// incident face of inc against the 4 side planes of ref's reference face.
+Vector3 computeFaceContactPoint(const WorldCollisionShape& ref, int ref_axis, const Vector3& ref_n,
+                                const WorldCollisionShape& inc, float depth) {
+    // Pick the face on inc whose outward normal is most anti-parallel to ref_n.
+    int inc_axis = 0;
+    float best_abs_dot = -1.0F;
+    float best_dot = 0.0F;
+    for (int k = 0; k < 3; ++k) {
+        const float d = Vector3DotProduct(inc.axes[k], ref_n);
+        if (std::abs(d) > best_abs_dot) {
+            best_abs_dot = std::abs(d);
+            best_dot = d;
+            inc_axis = k;
+        }
+    }
+    const float inc_sign = (best_dot > 0.0F) ? -1.0F : 1.0F;
+    const int iu = (inc_axis + 1) % 3;
+    const int iv = (inc_axis + 2) % 3;
+    const Vector3 inc_center =
+        Vector3Add(inc.center, Vector3Scale(inc.axes[inc_axis], inc_sign * inc.half[inc_axis]));
+    const Vector3 u_vec = Vector3Scale(inc.axes[iu], inc.half[iu]);
+    const Vector3 v_vec = Vector3Scale(inc.axes[iv], inc.half[iv]);
+
+    std::vector<Vector3> poly = {
+        Vector3Add(Vector3Add(inc_center, u_vec), v_vec),
+        Vector3Add(Vector3Subtract(inc_center, u_vec), v_vec),
+        Vector3Subtract(Vector3Subtract(inc_center, u_vec), v_vec),
+        Vector3Subtract(Vector3Add(inc_center, u_vec), v_vec),
+    };
+
+    const int ru = (ref_axis + 1) % 3;
+    const int rv = (ref_axis + 2) % 3;
+    const float center_u = Vector3DotProduct(ref.center, ref.axes[ru]);
+    const float center_v = Vector3DotProduct(ref.center, ref.axes[rv]);
+    poly = clipPolygonAgainstPlane(poly, ref.axes[ru], center_u + ref.half[ru]);
+    poly = clipPolygonAgainstPlane(poly, Vector3Negate(ref.axes[ru]), -center_u + ref.half[ru]);
+    poly = clipPolygonAgainstPlane(poly, ref.axes[rv], center_v + ref.half[rv]);
+    poly = clipPolygonAgainstPlane(poly, Vector3Negate(ref.axes[rv]), -center_v + ref.half[rv]);
+
+    const float ref_face_d = Vector3DotProduct(ref.center, ref_n) + ref.half[ref_axis];
+    Vector3 sum = Vector3Zero();
+    int count = 0;
+    for (const Vector3& pt : poly) {
+        const float pen = ref_face_d - Vector3DotProduct(pt, ref_n);
+        if (pen >= -1e-4F) {
+            // Shift halfway from the incident face back toward the reference face along ref_n.
+            sum = Vector3Add(sum, Vector3Add(pt, Vector3Scale(ref_n, 0.5F * std::max(0.0F, pen))));
+            ++count;
+        }
+    }
+    if (count > 0) {
+        return Vector3Scale(sum, 1.0F / static_cast<float>(count));
+    }
+    // Numerical fallback if polygon clipped away at grazing angle.
+    return Vector3Add(inc_center, Vector3Scale(ref_n, 0.5F * depth));
+}
+
+// Computes the midpoint of the closest pair of points between segments [p1,q1] and [p2,q2] in
+// double precision so nearly parallel elongated edges do not suffer cancellation.
+Vector3 closestSegmentsMidpoint(const Vector3& p1, const Vector3& q1, const Vector3& p2,
+                                const Vector3& q2) {
+    const double d1x = static_cast<double>(q1.x) - p1.x;
+    const double d1y = static_cast<double>(q1.y) - p1.y;
+    const double d1z = static_cast<double>(q1.z) - p1.z;
+    const double d2x = static_cast<double>(q2.x) - p2.x;
+    const double d2y = static_cast<double>(q2.y) - p2.y;
+    const double d2z = static_cast<double>(q2.z) - p2.z;
+    const double rx = static_cast<double>(p1.x) - p2.x;
+    const double ry = static_cast<double>(p1.y) - p2.y;
+    const double rz = static_cast<double>(p1.z) - p2.z;
+
+    const double a = d1x * d1x + d1y * d1y + d1z * d1z;
+    const double e = d2x * d2x + d2y * d2y + d2z * d2z;
+    const double f = d2x * rx + d2y * ry + d2z * rz;
+    const double c = d1x * rx + d1y * ry + d1z * rz;
+    const double b = d1x * d2x + d1y * d2y + d1z * d2z;
+    const double denom = a * e - b * b;
+
+    double s = 0.0;
+    double t = 0.0;
+    if (a <= 1e-18 && e <= 1e-18) {
+        s = 0.0;
+        t = 0.0;
+    } else if (a <= 1e-18) {
+        s = 0.0;
+        t = std::clamp(f / e, 0.0, 1.0);
+    } else if (e <= 1e-18) {
+        t = 0.0;
+        s = std::clamp(-c / a, 0.0, 1.0);
+    } else if (denom <= 1e-12 * a * e) {
+        // Nearly parallel segments: pick the midpoint of segment 2's projection onto segment 1.
+        const double t0 = std::clamp(-c / a, 0.0, 1.0);
+        const double t1 = std::clamp((b - c) / a, 0.0, 1.0);
+        s = 0.5 * (t0 + t1);
+        t = std::clamp((b * s + f) / e, 0.0, 1.0);
+    } else {
+        s = std::clamp((b * f - c * e) / denom, 0.0, 1.0);
+        t = (b * s + f) / e;
+        if (t < 0.0) {
+            t = 0.0;
+            s = std::clamp(-c / a, 0.0, 1.0);
+        } else if (t > 1.0) {
+            t = 1.0;
+            s = std::clamp((b - c) / a, 0.0, 1.0);
+        }
+    }
+
+    const double c1x = p1.x + d1x * s;
+    const double c1y = p1.y + d1y * s;
+    const double c1z = p1.z + d1z * s;
+    const double c2x = p2.x + d2x * t;
+    const double c2y = p2.y + d2y * t;
+    const double c2z = p2.z + d2z * t;
+    return Vector3{static_cast<float>(0.5 * (c1x + c2x)), static_cast<float>(0.5 * (c1y + c2y)),
+                   static_cast<float>(0.5 * (c1z + c2z))};
+}
+
+Vector3 computeEdgeContactPoint(const WorldCollisionShape& a, int axis_a,
+                                const WorldCollisionShape& b, int axis_b, const Vector3& normal) {
+    auto supportingEdge = [](const WorldCollisionShape& box, int edge_axis, const Vector3& dir,
+                             Vector3& out_p, Vector3& out_q) {
+        Vector3 mid = box.center;
+        for (int k = 0; k < 3; ++k) {
+            if (k == edge_axis) continue;
+            const float sign = (Vector3DotProduct(dir, box.axes[k]) >= 0.0F) ? 1.0F : -1.0F;
+            mid = Vector3Add(mid, Vector3Scale(box.axes[k], sign * box.half[k]));
+        }
+        const Vector3 half_edge = Vector3Scale(box.axes[edge_axis], box.half[edge_axis]);
+        out_p = Vector3Subtract(mid, half_edge);
+        out_q = Vector3Add(mid, half_edge);
+    };
+    Vector3 p1{};
+    Vector3 q1{};
+    Vector3 p2{};
+    Vector3 q2{};
+    supportingEdge(a, axis_a, normal, p1, q1);
+    supportingEdge(b, axis_b, Vector3Negate(normal), p2, q2);
+    return closestSegmentsMidpoint(p1, q1, p2, q2);
+}
 
 // Transforms the 8 corners of local by world_mat and expands stats's world bounding box.
 // Returns false if any transformed corner overflows finite float range.
@@ -625,19 +800,74 @@ bool expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotS
 }
 
 // Tests whether sphere sph strictly penetrates oriented box obb beyond contact tolerance eps.
-bool testSphereVsObb(const WorldCollisionShape& sph, const WorldCollisionShape& obb, float eps) {
+// Classifies containment directly in OBB-local coordinates to avoid large-coordinate cancellation.
+// Returned normal points from sph toward obb (push obb along +normal to separate).
+ContactInfo testSphereVsObb(const WorldCollisionShape& sph, const WorldCollisionShape& obb,
+                            float eps) {
     const Vector3 d = Vector3Subtract(sph.center, obb.center);
-    Vector3 closest = obb.center;
+    float local[3];
+    float clamped[3];
+    bool inside = true;
     for (int i = 0; i < 3; ++i) {
-        const float proj = std::clamp(Vector3DotProduct(d, obb.axes[i]), -obb.half[i], obb.half[i]);
-        closest = Vector3Add(closest, Vector3Scale(obb.axes[i], proj));
+        local[i] = Vector3DotProduct(d, obb.axes[i]);
+        if (local[i] < -obb.half[i] || local[i] > obb.half[i]) {
+            inside = false;
+        }
+        clamped[i] = std::clamp(local[i], -obb.half[i], obb.half[i]);
     }
-    const float dist = Vector3Distance(sph.center, closest);
-    return dist + eps < sph.bound_radius;
+
+    if (!inside) {
+        auto obbAxesLinear = [&](float c0, float c1, float c2) {
+            return Vector3Add(
+                Vector3Add(Vector3Scale(obb.axes[0], c0), Vector3Scale(obb.axes[1], c1)),
+                Vector3Scale(obb.axes[2], c2));
+        };
+        const float dl0 = clamped[0] - local[0];
+        const float dl1 = clamped[1] - local[1];
+        const float dl2 = clamped[2] - local[2];
+        const float dist = std::sqrt(dl0 * dl0 + dl1 * dl1 + dl2 * dl2);
+        const float depth = sph.bound_radius - dist;
+        if (depth <= eps || !(dist > 0.0F)) return {};
+
+        const Vector3 delta_world = obbAxesLinear(dl0, dl1, dl2);
+        const Vector3 closest_world =
+            Vector3Add(obb.center, obbAxesLinear(clamped[0], clamped[1], clamped[2]));
+
+        ContactInfo info;
+        info.colliding = true;
+        info.depth = depth;
+        info.normal = Vector3Scale(delta_world, 1.0F / dist);
+        info.contact_point = Vector3Add(closest_world, Vector3Scale(info.normal, 0.5F * depth));
+        return info;
+    }
+
+    // Sphere center lies inside or on the OBB surface: exit along the nearest OBB face.
+    int best_axis = 0;
+    float best_face_dist = FLT_MAX;
+    for (int i = 0; i < 3; ++i) {
+        const float face_dist = std::max(0.0F, obb.half[i] - std::abs(local[i]));
+        if (face_dist < best_face_dist) {
+            best_face_dist = face_dist;
+            best_axis = i;
+        }
+    }
+    const float depth = sph.bound_radius + best_face_dist;
+    if (depth <= eps) return {};
+
+    ContactInfo info;
+    info.colliding = true;
+    info.depth = depth;
+    info.normal =
+        (local[best_axis] >= 0.0F) ? Vector3Negate(obb.axes[best_axis]) : obb.axes[best_axis];
+    const Vector3 p_face = Vector3Subtract(sph.center, Vector3Scale(info.normal, best_face_dist));
+    const Vector3 p_sph = Vector3Add(sph.center, Vector3Scale(info.normal, sph.bound_radius));
+    info.contact_point = Vector3Scale(Vector3Add(p_face, p_sph), 0.5F);
+    return info;
 }
 
-// Performs the 15-axis Separating Axis Theorem overlap test between OBBs a and b with margin eps.
-bool testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, float eps) {
+// Performs the 15-axis Separating Axis Theorem overlap test between OBBs a and b with margin eps,
+// returning minimum penetration depth, unit normal (a -> b), and SAT witness contact point.
+ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, float eps) {
     float r[3][3];
     float abs_r[3][3];
     for (int i = 0; i < 3; ++i) {
@@ -654,12 +884,26 @@ bool testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, fl
         Vector3DotProduct(t_world, a.axes[2]),
     };
 
+    enum class SatFeature { kFaceA, kFaceB, kEdgeEdge };
+    SatFeature best_feature = SatFeature::kFaceA;
+    int best_i = 0;
+    int best_j = 0;
+    float best_depth = FLT_MAX;
+    Vector3 best_axis{1.0F, 0.0F, 0.0F};
+
     // Test A's 3 face axes.
     for (int i = 0; i < 3; ++i) {
         const float ra = a.half[i];
         const float rb =
             b.half[0] * abs_r[i][0] + b.half[1] * abs_r[i][1] + b.half[2] * abs_r[i][2];
-        if (std::abs(t[i]) + eps >= ra + rb) return false;
+        const float overlap = (ra + rb) - std::abs(t[i]);
+        if (overlap <= eps) return {};
+        if (overlap < best_depth) {
+            best_depth = overlap;
+            best_axis = a.axes[i];
+            best_feature = SatFeature::kFaceA;
+            best_i = i;
+        }
     }
 
     // Test B's 3 face axes.
@@ -668,36 +912,100 @@ bool testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, fl
             a.half[0] * abs_r[0][j] + a.half[1] * abs_r[1][j] + a.half[2] * abs_r[2][j];
         const float rb = b.half[j];
         const float proj = std::abs(t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j]);
-        if (proj + eps >= ra + rb) return false;
-    }
-
-    // Test the 9 edge cross-product axes A_i x B_j (skipping near-parallel edge pairs).
-    for (int i = 0; i < 3; ++i) {
-        const int i1 = (i + 1) % 3;
-        const int i2 = (i + 2) % 3;
-        for (int j = 0; j < 3; ++j) {
-            const float sin2 = 1.0F - r[i][j] * r[i][j];
-            if (sin2 <= 1e-6F) continue;
-            const float axis_len = std::sqrt(sin2);
-            const int j1 = (j + 1) % 3;
-            const int j2 = (j + 2) % 3;
-            const float ra = a.half[i1] * abs_r[i2][j] + a.half[i2] * abs_r[i1][j];
-            const float rb = b.half[j1] * abs_r[i][j2] + b.half[j2] * abs_r[i][j1];
-            const float proj = std::abs(t[i2] * r[i1][j] - t[i1] * r[i2][j]);
-            if (proj + eps * axis_len >= ra + rb) return false;
+        const float overlap = (ra + rb) - proj;
+        if (overlap <= eps) return {};
+        if (overlap < best_depth) {
+            best_depth = overlap;
+            best_axis = b.axes[j];
+            best_feature = SatFeature::kFaceB;
+            best_j = j;
         }
     }
-    return true;
+
+    // Test the 9 edge cross-product axes A_i x B_j in double precision so slender nearly-parallel
+    // OBBs keep accurate separation and depth down to small angular offsets.
+    constexpr double kEdgeAxisBias = 1e-5;
+    const double twx = static_cast<double>(b.center.x) - a.center.x;
+    const double twy = static_cast<double>(b.center.y) - a.center.y;
+    const double twz = static_cast<double>(b.center.z) - a.center.z;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const double cx = static_cast<double>(a.axes[i].y) * b.axes[j].z -
+                              static_cast<double>(a.axes[i].z) * b.axes[j].y;
+            const double cy = static_cast<double>(a.axes[i].z) * b.axes[j].x -
+                              static_cast<double>(a.axes[i].x) * b.axes[j].z;
+            const double cz = static_cast<double>(a.axes[i].x) * b.axes[j].y -
+                              static_cast<double>(a.axes[i].y) * b.axes[j].x;
+            const double axis_len = std::sqrt(cx * cx + cy * cy + cz * cz);
+            if (axis_len <= 1e-9) continue;
+            const double ax = cx / axis_len;
+            const double ay = cy / axis_len;
+            const double az = cz / axis_len;
+            auto absDot = [&](const Vector3& v) {
+                return std::abs(static_cast<double>(v.x) * ax + static_cast<double>(v.y) * ay +
+                                static_cast<double>(v.z) * az);
+            };
+            const double ra = static_cast<double>(a.half[0]) * absDot(a.axes[0]) +
+                              static_cast<double>(a.half[1]) * absDot(a.axes[1]) +
+                              static_cast<double>(a.half[2]) * absDot(a.axes[2]);
+            const double rb = static_cast<double>(b.half[0]) * absDot(b.axes[0]) +
+                              static_cast<double>(b.half[1]) * absDot(b.axes[1]) +
+                              static_cast<double>(b.half[2]) * absDot(b.axes[2]);
+            const double proj = std::abs(twx * ax + twy * ay + twz * az);
+            const double overlap = (ra + rb) - proj;
+            if (overlap <= static_cast<double>(eps)) return {};
+            if (overlap + kEdgeAxisBias < static_cast<double>(best_depth)) {
+                best_depth = static_cast<float>(overlap);
+                best_axis =
+                    Vector3{static_cast<float>(ax), static_cast<float>(ay), static_cast<float>(az)};
+                best_feature = SatFeature::kEdgeEdge;
+                best_i = i;
+                best_j = j;
+            }
+        }
+    }
+
+    if (Vector3DotProduct(best_axis, t_world) < 0.0F) {
+        best_axis = Vector3Negate(best_axis);
+    }
+
+    ContactInfo info;
+    info.colliding = true;
+    info.depth = best_depth;
+    info.normal = best_axis;
+    if (best_feature == SatFeature::kFaceA) {
+        info.contact_point = computeFaceContactPoint(a, best_i, best_axis, b, best_depth);
+    } else if (best_feature == SatFeature::kFaceB) {
+        info.contact_point =
+            computeFaceContactPoint(b, best_j, Vector3Negate(best_axis), a, best_depth);
+    } else {
+        info.contact_point = computeEdgeContactPoint(a, best_i, b, best_j, best_axis);
+    }
+    return info;
 }
 
 // Broad-phase sphere check followed by narrow-phase sphere/OBB overlap test between a and b.
-bool shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShape& b) {
+ContactInfo shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShape& b) {
     constexpr float kContactEps = 1e-4F;
-    const float center_dist = Vector3Distance(a.center, b.center);
-    if (center_dist + kContactEps >= a.bound_radius + b.bound_radius) return false;
-    if (a.is_sphere && b.is_sphere) return true;
+    const Vector3 diff = Vector3Subtract(b.center, a.center);
+    const float center_dist = Vector3Length(diff);
+    if (center_dist + kContactEps >= a.bound_radius + b.bound_radius) return {};
+    if (a.is_sphere && b.is_sphere) {
+        ContactInfo info;
+        info.colliding = true;
+        info.depth = (a.bound_radius + b.bound_radius) - center_dist;
+        info.normal = (center_dist > 1e-12F) ? Vector3Scale(diff, 1.0F / center_dist)
+                                             : Vector3{1.0F, 0.0F, 0.0F};
+        info.contact_point =
+            Vector3Add(a.center, Vector3Scale(info.normal, a.bound_radius - 0.5F * info.depth));
+        return info;
+    }
     if (a.is_sphere) return testSphereVsObb(a, b, kContactEps);
-    if (b.is_sphere) return testSphereVsObb(b, a, kContactEps);
+    if (b.is_sphere) {
+        ContactInfo info = testSphereVsObb(b, a, kContactEps);
+        if (info.colliding) info.normal = Vector3Negate(info.normal);
+        return info;
+    }
     return testObbVsObb(a, b, kContactEps);
 }
 
@@ -805,6 +1113,7 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
             const Matrix world_mat = MatrixMultiply(col_mat, link->w_T_l);
 
             WorldCollisionShape shape;
+            shape.collision_index = i;
             const Vector3 c_local = Vector3Scale(Vector3Add(local.min_pt, local.max_pt), 0.5F);
             shape.center = Vector3Transform(c_local, world_mat);
             const Vector3 raw_axes[3] = {
@@ -857,17 +1166,24 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
             ++report.tested_pairs;
 
             bool hit = false;
+            ContactInfo deepest;
+            size_t best_col_a = 0;
+            size_t best_col_b = 0;
             for (const auto& sa : collidable[i].shapes) {
                 for (const auto& sb : collidable[j].shapes) {
-                    if (shapesOverlap(sa, sb)) {
+                    const ContactInfo c = shapesOverlap(sa, sb);
+                    if (c.colliding && (!hit || c.depth > deepest.depth)) {
                         hit = true;
-                        break;
+                        deepest = c;
+                        best_col_a = sa.collision_index;
+                        best_col_b = sb.collision_index;
                     }
                 }
-                if (hit) break;
             }
             if (hit) {
-                report.pairs.push_back(SelfCollisionPair{collidable[i].link, collidable[j].link});
+                report.pairs.push_back(SelfCollisionPair{collidable[i].link, collidable[j].link,
+                                                         best_col_a, best_col_b, deepest.depth,
+                                                         deepest.normal, deepest.contact_point});
             }
         }
     }

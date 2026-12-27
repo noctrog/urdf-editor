@@ -385,8 +385,9 @@ void App::drawJointStatesPanel() {
                             selectNode(selected_node_ == pair.link_a ? pair.link_b : pair.link_a);
                         }
                         ImGui::SameLine(0.0F, 0.0F);
-                        const std::string text = fmt::format("  {} <-> {}", pair.link_a->link.name,
-                                                             pair.link_b->link.name);
+                        const std::string text =
+                            fmt::format("  {} <-> {} ({:.1f} mm)", pair.link_a->link.name,
+                                        pair.link_b->link.name, pair.penetration_depth * 1000.0F);
                         ImGui::TextUnformatted(text.c_str());
                         ImGui::PopID();
                         ImGui::PopID();

@@ -6,13 +6,18 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace render {
 
 // Standard camera viewpoints selectable via menu, shortcuts, or agent render presets.
 enum class CameraPreset { kIsometric, kFront, kBack, kLeft, kRight, kTop, kBottom };
+
+// Parses a camera preset name ("iso", "front", "back", "left", "right", "top", "bottom").
+std::optional<CameraPreset> parseCameraPreset(const std::string& name);
 
 // Returns the unit viewing direction from target toward camera for preset.
 Vector3 cameraPresetDirection(CameraPreset preset);
@@ -65,8 +70,12 @@ struct SceneRenderParams {
     Color background = LIGHTGRAY;
 };
 
-// Loads the embedded Phong lighting shader and configures its ambient and directional light.
-Shader createLightingShader();
+// Initializes a hidden OpenGL 3.3 window after pre-probing GLFW so displayless hosts fail
+// cleanly instead of crashing inside raylib 5.5's InitWindow() -> rlglInit().
+bool initHiddenGlWindow(const char* title, int trace_log_level, std::string& error_out);
+
+// Loads and validates the embedded 3-point Phong lighting shader.
+bool createLightingShader(Shader& out_shader, std::string& error_out);
 
 // Draws a Z-up ground reference grid on the XY plane centered at the origin.
 void drawGridZUp(int slices, float spacing);
@@ -86,17 +95,55 @@ void renderScene(const urdf::RobotPtr& robot, Shader lighting_shader,
                  const SceneRenderParams& params,
                  const std::function<void()>& extra_3d_overlays = nullptr);
 
-// Renders robot into capture_fb and exports an atomic PNG.
-// Restores lighting_shader's viewPos uniform to restore_camera_pos when provided.
-bool renderOffscreenPng(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
-                        Shader lighting_shader, const std::string& output_path, const Camera& cam,
-                        int width, int height, const SceneRenderParams& overlay_opts,
-                        std::string& error_out, bool allow_replace = true,
-                        bool* already_exists_out = nullptr,
-                        const Vector3* restore_camera_pos = nullptr);
+// Projected 8-corner AABB viewport framing diagnostics (normalized [0,1]x[0,1], origin top-left).
+struct FramingReport {
+    bool valid = false;
+    float u_min = 0.0F;
+    float v_min = 0.0F;
+    float u_max = 0.0F;
+    float v_max = 0.0F;
+    bool clipped = false;
+    std::vector<std::string> clipped_edges;
+};
 
-// Executes an agent 'render' command: validates destination, computes framing/overlays, renders via
-// renderOffscreenPng, and returns the structured HookResult JSON payload.
+enum class RenderMode { kSingle, kContactSheet, kFiles };
+
+struct PreparedView {
+    std::string name;
+    std::string output;
+    Camera cam{};
+    double near_clip = 0.01;
+    double far_clip = 1000.0;
+    FramingReport framing;
+    Vector3 dir{};
+    float half_d = 0.0F;
+};
+
+struct PreparedRender {
+    RenderMode mode = RenderMode::kSingle;
+    int tile_width = 0;
+    int tile_height = 0;
+    int grid_cols = 1;
+    int grid_rows = 1;
+    std::vector<PreparedView> views;
+    SceneRenderParams opts;
+    bool highlight_self_collisions = false;
+    std::set<const urdf::LinkNode*> colliding_links;
+    size_t skipped_bounds_geometries = 0;
+};
+
+// Pure-CPU validation, destination checks, camera fitting, clip-plane selection, and framing
+// diagnostics for a render request (runs without requiring an OpenGL context).
+std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robot,
+                                                      const agent::RenderSceneArgs& args,
+                                                      PreparedRender& out);
+
+// Expands args.output into all paths a render command will write ('{view}' per preset, else
+// {args.output}).
+std::vector<std::string> expandRenderOutputPaths(const agent::RenderSceneArgs& args);
+
+// Validates destination, computes camera framing/overlays, renders PNG(s), and returns the
+// structured HookResult payload. Restores lighting_shader's viewPos when restore_camera_pos is set.
 agent::HookResult executeRenderCommand(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
                                        Shader lighting_shader, const agent::RenderSceneArgs& args,
                                        const Vector3* restore_camera_pos = nullptr);
@@ -111,10 +158,6 @@ class HeadlessRenderSession {
     HeadlessRenderSession(const HeadlessRenderSession&) = delete;
     HeadlessRenderSession& operator=(const HeadlessRenderSession&) = delete;
 
-    // Ensures the hidden OpenGL context and lighting shader are initialized and robot has GPU
-    // models uploaded. Returns false with a diagnostic message if no GL context can be created.
-    bool ensureReady(const urdf::RobotPtr& robot, Shader& out_shader, std::string& error_out);
-
     // Executes one headless 'render' command on robot using the hidden GL context.
     // When sync_shader_out is non-null, writes the active lighting shader so subsequent mutations
     // in the same batch build GPU models with matching lighting.
@@ -125,6 +168,9 @@ class HeadlessRenderSession {
     void shutdown();
 
    private:
+    bool ensureReady(const urdf::RobotPtr& robot, Shader& out_shader, std::string& error_code_out,
+                     std::string& error_out);
+
     bool window_open_ = false;
     Shader shader_{};
     SceneFramebuffer capture_fb_;
