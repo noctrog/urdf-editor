@@ -1456,7 +1456,7 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
     // synchronous handler executes so a slow handler cannot expire another client's read deadline.
     bool has_listener = false;
     auto ensureWinListener = [&]() {
-        if (!has_listener && impl_->clients.size() <= kMaxClients) {
+        while (!has_listener && impl_->clients.size() <= kMaxClients) {
             std::string err;
             if (auto next = impl_->createListeningPipe(err)) {
                 has_listener = (next->state == Impl::PipeClient::State::kConnecting);
@@ -1464,6 +1464,7 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
             } else {
                 impl_->last_error = err;
                 LOG_F(WARNING, "Agent bridge listener creation failed: %s", err.c_str());
+                break;
             }
         }
     };
@@ -1500,6 +1501,7 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                     c.deadline = io_now + impl_->read_timeout;
                     has_listener = false;
                 } else {
+                    has_listener = false;
                     want_close = true;
                 }
             }

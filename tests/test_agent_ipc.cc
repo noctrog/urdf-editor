@@ -1340,12 +1340,16 @@ TEST_CASE("ipc::BridgeServer lifecycle, metadata retry, framing, errors, and con
                 CHECK(srv.poll(count_handler, /*max_requests=*/0) == 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
+            std::string client_diag = "client still running";
             if (srv.queuedCount() != 1 && client_done.load()) {
                 client_thr.join();
-                INFO("client exited early: ok="
-                     << deferred_res.ok << " code=" << deferred_res.error_code
-                     << " msg=" << deferred_res.error_message << " srv_err=" << srv.lastError());
+                std::ostringstream oss;
+                oss << "client exited early: ok=" << deferred_res.ok
+                    << " code=" << deferred_res.error_code << " msg=" << deferred_res.error_message
+                    << " resp=" << deferred_res.response_json << " srv_err=" << srv.lastError();
+                client_diag = oss.str();
             }
+            INFO(client_diag);
             REQUIRE(srv.queuedCount() == 1);
             CHECK(handler_calls.load() == 0);
             CHECK_FALSE(client_done.load());
