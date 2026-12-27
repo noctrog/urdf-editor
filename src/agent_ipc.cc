@@ -810,12 +810,15 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         ov.hEvent = ev;
         DWORD written = 0;
         const DWORD chunk = static_cast<DWORD>(wire.size() - sent);
-        if (!WriteFile(pipe, wire.data() + sent, chunk, &written, &ov)) {
+        if (!WriteFile(pipe, wire.data() + sent, chunk, nullptr, &ov)) {
             const DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING) {
                 return fail("io_error", fmt::format("Failed to write to pipe (error {}).", err));
             }
             if (!waitIo(ov, written, /*allow_pipe_close=*/false)) return res;
+        } else if (!GetOverlappedResult(pipe, &ov, &written, FALSE)) {
+            return fail("io_error", fmt::format("Failed to retrieve pipe write result (error {}).",
+                                                GetLastError()));
         }
         sent += written;
     }
@@ -827,13 +830,18 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         OVERLAPPED ov{};
         ov.hEvent = ev;
         DWORD got = 0;
-        if (!ReadFile(pipe, chunk_buf, sizeof(chunk_buf), &got, &ov)) {
+        if (!ReadFile(pipe, chunk_buf, sizeof(chunk_buf), nullptr, &ov)) {
             const DWORD err = GetLastError();
             if (isPipeReadClosed(err)) break;
             if (err != ERROR_IO_PENDING) {
                 return fail("io_error", fmt::format("Failed to read from pipe (error {}).", err));
             }
             if (!waitIo(ov, got, /*allow_pipe_close=*/true)) return res;
+        } else if (!GetOverlappedResult(pipe, &ov, &got, FALSE)) {
+            const DWORD err = GetLastError();
+            if (isPipeReadClosed(err)) break;
+            return fail("io_error",
+                        fmt::format("Failed to retrieve pipe read result (error {}).", err));
         }
         if (got == 0) break;
         const size_t prev_len = recv_buf.size();
@@ -1424,7 +1432,10 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
             c.ov.hEvent = c.ev;
             DWORD written = 0;
             const DWORD rem = static_cast<DWORD>(c.write_buf.size() - c.write_offset);
-            if (WriteFile(c.pipe, c.write_buf.data() + c.write_offset, rem, &written, &c.ov)) {
+            if (WriteFile(c.pipe, c.write_buf.data() + c.write_offset, rem, nullptr, &c.ov)) {
+                if (!GetOverlappedResult(c.pipe, &c.ov, &written, FALSE)) {
+                    return true;
+                }
                 c.write_offset += written;
             } else if (GetLastError() == ERROR_IO_PENDING) {
                 c.io_pending = true;
@@ -1520,8 +1531,8 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                     c.ov = {};
                     c.ov.hEvent = c.ev;
                     DWORD got = 0;
-                    if (ReadFile(c.pipe, c.io_buf, sizeof(c.io_buf), &got, &c.ov)) {
-                        if (got == 0) {
+                    if (ReadFile(c.pipe, c.io_buf, sizeof(c.io_buf), nullptr, &c.ov)) {
+                        if (!GetOverlappedResult(c.pipe, &c.ov, &got, FALSE) || got == 0) {
                             want_close = true;
                             break;
                         }
@@ -1571,8 +1582,8 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                     c.ov = {};
                     c.ov.hEvent = c.ev;
                     DWORD got = 0;
-                    if (ReadFile(c.pipe, c.io_buf, sizeof(c.io_buf), &got, &c.ov)) {
-                        if (got == 0) {
+                    if (ReadFile(c.pipe, c.io_buf, sizeof(c.io_buf), nullptr, &c.ov)) {
+                        if (!GetOverlappedResult(c.pipe, &c.ov, &got, FALSE) || got == 0) {
                             want_close = true;
                             break;
                         }

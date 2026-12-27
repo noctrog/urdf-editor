@@ -1335,9 +1335,16 @@ TEST_CASE("ipc::BridgeServer lifecycle, metadata retry, framing, errors, and con
             };
             // Poll with budget=0 until the frame is definitively buffered in the queued state.
             const auto queue_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (srv.queuedCount() < 1 && std::chrono::steady_clock::now() < queue_deadline) {
+            while (srv.queuedCount() < 1 && !client_done.load() &&
+                   std::chrono::steady_clock::now() < queue_deadline) {
                 CHECK(srv.poll(count_handler, /*max_requests=*/0) == 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (srv.queuedCount() != 1 && client_done.load()) {
+                client_thr.join();
+                INFO("client exited early: ok="
+                     << deferred_res.ok << " code=" << deferred_res.error_code
+                     << " msg=" << deferred_res.error_message << " srv_err=" << srv.lastError());
             }
             REQUIRE(srv.queuedCount() == 1);
             CHECK(handler_calls.load() == 0);
