@@ -620,10 +620,22 @@ Inertia computeInertia(float mass, const Geometry& geometry);
 // Mass properties computed from a primitive or closed triangle mesh.
 struct ComputedInertial {
     bool valid = false;
+    bool has_overlap = false;
+    bool overlap_is_approximate = false;
     Vector3 center_of_mass{};
     Inertia inertia{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     float volume = 0.0F;
 };
+
+// Classification of a stored float inertia tensor's physical validity.
+enum class InertiaValidity { kValid, kNotPositiveDefinite, kTriangleViolation };
+
+// Checks in double precision whether the stored float inertia tensor is finite, positive definite
+// (Sylvester's criterion), and satisfies the principal-moment triangle inequality (scale-relative).
+InertiaValidity classifyPhysicalInertia(const Inertia& inertia);
+
+// Returns true iff classifyPhysicalInertia(inertia) == InertiaValidity::kValid.
+bool isPhysicalInertia(const Inertia& inertia);
 
 // Computes exact volume, center of mass, and 3x3 inertia tensor (about CoM) for a closed
 // triangle mesh using the signed-tetrahedron method. Handles both outward and inward winding
@@ -638,6 +650,21 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
 ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
                                          const std::optional<Origin>& geom_origin = std::nullopt,
                                          const Model* loaded_model = nullptr);
+
+// One geometry part for multi-shape inertia combination. When mass_fraction is omitted on all
+// parts, total mass is distributed proportionally to each closed solid's volume. When provided,
+// every part must have a positive mass_fraction summing to 1.0 (within 1e-3, normalized).
+struct InertiaPartSpec {
+    const Geometry* geometry = nullptr;
+    std::optional<Origin> origin;
+    const Model* loaded_model = nullptr;
+    std::optional<float> mass_fraction;
+};
+
+// Combines one or more non-overlapping geometries into a single link-frame ComputedInertial via
+// the parallel-axis theorem (double-precision accumulation).
+ComputedInertial computeCombinedInertial(float total_mass,
+                                         const std::vector<InertiaPartSpec>& parts);
 
 // Strategy for generating a collision element from an existing visual.
 enum class FitCollisionShape { kCopyVisual, kBoundingBox, kBoundingCylinder, kBoundingSphere };

@@ -159,11 +159,94 @@ void unpremultiplyRgbaImage(Image& img) {
     }
 }
 
+// Downsamples a 2x premultiplied RGBA image by 2x2 box averaging. When unpremultiply is true,
+// computes straight-alpha RGB directly from the exact 4-sample integer sums to avoid intermediate
+// 8-bit quantization error on low-alpha edges.
+bool downsampleRgba2x(const Image& src, ScopedImage& dst, bool unpremultiply) {
+    if (src.data == nullptr || src.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 || src.width < 2 ||
+        src.height < 2 || (src.width % 2) != 0 || (src.height % 2) != 0) {
+        return false;
+    }
+    const int dst_w = src.width / 2;
+    const int dst_h = src.height / 2;
+    dst.reset(GenImageColor(dst_w, dst_h, BLANK));
+    if (dst.img.data == nullptr || dst.img.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) {
+        return false;
+    }
+    const auto* s = static_cast<const unsigned char*>(src.data);
+    auto* d = static_cast<unsigned char*>(dst.img.data);
+    const size_t src_stride = static_cast<size_t>(src.width) * 4;
+    for (int y = 0; y < dst_h; ++y) {
+        const unsigned char* row0 = s + static_cast<size_t>(y * 2) * src_stride;
+        const unsigned char* row1 = row0 + src_stride;
+        unsigned char* out_row = d + static_cast<size_t>(y * dst_w) * 4;
+        for (int x = 0; x < dst_w; ++x) {
+            const size_t sx = static_cast<size_t>(x * 2) * 4;
+            unsigned char* op = out_row + static_cast<size_t>(x) * 4;
+            unsigned int sums[4] = {};
+            for (size_t c = 0; c < 4; ++c) {
+                sums[c] = static_cast<unsigned int>(row0[sx + c]) +
+                          static_cast<unsigned int>(row0[sx + 4 + c]) +
+                          static_cast<unsigned int>(row1[sx + c]) +
+                          static_cast<unsigned int>(row1[sx + 4 + c]);
+            }
+            const unsigned char out_a = static_cast<unsigned char>((sums[3] + 2U) / 4U);
+            op[3] = out_a;
+            if (!unpremultiply || sums[3] == 1020U) {
+                for (size_t c = 0; c < 3; ++c) {
+                    op[c] = static_cast<unsigned char>((sums[c] + 2U) / 4U);
+                }
+            } else if (out_a == 0) {
+                op[0] = 0;
+                op[1] = 0;
+                op[2] = 0;
+            } else {
+                const unsigned int half_a = sums[3] / 2U;
+                for (size_t c = 0; c < 3; ++c) {
+                    op[c] = static_cast<unsigned char>(
+                        std::min<unsigned int>(255U, (sums[c] * 255U + half_a) / sums[3]));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Temporarily scales GL line width for supersampled offscreen captures, clamped to the driver's
+// supported GL_ALIASED_LINE_WIDTH_RANGE so OpenGL 3.3 Core Profile (e.g. macOS) never raises
+// GL_INVALID_VALUE.
+struct ScopedLineWidthGuard {
+    float prev = 1.0F;
+    bool changed = false;
+
+    explicit ScopedLineWidthGuard(float target_width) {
+        if (target_width <= 1.0F) return;
+        GLfloat range[2] = {1.0F, 1.0F};
+        glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, range);
+        const float clamped = std::clamp(target_width, range[0], range[1]);
+        prev = rlGetLineWidth();
+        if (clamped != prev) {
+            rlDrawRenderBatchActive();
+            rlSetLineWidth(clamped);
+            changed = true;
+        }
+    }
+
+    ~ScopedLineWidthGuard() {
+        if (changed) {
+            rlDrawRenderBatchActive();
+            rlSetLineWidth(prev);
+        }
+    }
+};
+
 bool captureOffscreenImage(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
                            Shader lighting_shader, const PreparedView& pv, int width, int height,
-                           const SceneRenderParams& overlay_opts, ScopedImage& out_img,
-                           std::string& error_out) {
-    capture_fb.ensureSize(width, height);
+                           int supersample_factor, const SceneRenderParams& overlay_opts,
+                           ScopedImage& out_img, std::string& error_out) {
+    const int cap_w = width * supersample_factor;
+    const int cap_h = height * supersample_factor;
+    capture_fb.ensureSize(cap_w, cap_h);
     if (!capture_fb.valid()) {
         error_out = "Failed to allocate offscreen capture framebuffer.";
         return false;
@@ -171,11 +254,11 @@ bool captureOffscreenImage(SceneFramebuffer& capture_fb, const urdf::RobotPtr& r
 
     SceneRenderParams params = overlay_opts;
     params.camera = pv.cam;
-    params.viewport = {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height)};
+    params.viewport = {0.0F, 0.0F, static_cast<float>(cap_w), static_cast<float>(cap_h)};
     const bool transparent_bg = (params.background.a < 255);
     if (transparent_bg) {
         // Clear with premultiplied background so SRC_OVER blending yields exact premultiplied
-        // RGBA in the FBO before un-premultiplying for straight-alpha PNG output.
+        // RGBA in the FBO before downsampling and un-premultiplying for straight-alpha PNG output.
         const unsigned int a = params.background.a;
         params.background.r = static_cast<unsigned char>((params.background.r * a + 127U) / 255U);
         params.background.g = static_cast<unsigned char>((params.background.g * a + 127U) / 255U);
@@ -185,18 +268,32 @@ bool captureOffscreenImage(SceneFramebuffer& capture_fb, const urdf::RobotPtr& r
     {
         const ScopedClipPlanesGuard clip_guard(pv.near_clip, pv.far_clip);
         BeginTextureMode(capture_fb.target());
-        renderScene(robot, lighting_shader, params);
+        {
+            const ScopedLineWidthGuard line_guard(static_cast<float>(supersample_factor));
+            renderScene(robot, lighting_shader, params);
+        }
         EndTextureMode();
     }
 
-    out_img.reset(LoadImageFromTexture(capture_fb.colorTexture()));
-    if (out_img.img.data == nullptr || out_img.img.width <= 0 || out_img.img.height <= 0) {
+    ScopedImage raw;
+    raw.reset(LoadImageFromTexture(capture_fb.colorTexture()));
+    if (raw.img.data == nullptr || raw.img.width != cap_w || raw.img.height != cap_h) {
         error_out = "Failed to read pixels from offscreen framebuffer.";
         return false;
     }
-    ImageFlipVertical(&out_img.img);
-    if (transparent_bg) {
-        unpremultiplyRgbaImage(out_img.img);
+    ImageFlipVertical(&raw.img);
+
+    if (supersample_factor == 2) {
+        if (!downsampleRgba2x(raw.img, out_img, /*unpremultiply=*/transparent_bg)) {
+            error_out = "Failed to downsample supersampled offscreen image.";
+            return false;
+        }
+    } else {
+        out_img.reset(raw.img);
+        raw.img = {};
+        if (transparent_bg) {
+            unpremultiplyRgbaImage(out_img.img);
+        }
     }
     return true;
 }
@@ -894,6 +991,22 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         }
     }
 
+    const bool can_ssaa =
+        (out.tile_width * 2 <= agent::kMaxRenderDim && out.tile_height * 2 <= agent::kMaxRenderDim);
+    if (args.supersample.has_value()) {
+        if (*args.supersample && !can_ssaa) {
+            return hookErr(
+                "invalid_argument",
+                fmt::format("2x supersampling requires tile dimensions <= {}x{} (got {}x{}).",
+                            agent::kMaxRenderDim / 2, agent::kMaxRenderDim / 2, out.tile_width,
+                            out.tile_height),
+                "supersample");
+        }
+        out.supersample_factor = *args.supersample ? 2 : 1;
+    } else {
+        out.supersample_factor = can_ssaa ? 2 : 1;
+    }
+
     const std::vector<std::string> output_paths = expandRenderOutputPaths(args);
     if (auto err = validateRenderOutputPaths(output_paths, args.overwrite)) {
         return err;
@@ -1101,7 +1214,8 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
         staged_pngs.reserve(prep.views.size());
         for (const PreparedView& pv : prep.views) {
             if (!captureOffscreenImage(capture_fb, robot, lighting_shader, pv, prep.tile_width,
-                                       prep.tile_height, render_opts, captured, io_err)) {
+                                       prep.tile_height, prep.supersample_factor, render_opts,
+                                       captured, io_err)) {
                 return hookErr("render_failed", io_err);
             }
             std::string png_bytes;
@@ -1137,6 +1251,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                     {"output", pv.output},
                     {"width", prep.tile_width},
                     {"height", prep.tile_height},
+                    {"supersample", prep.supersample_factor},
                     {"camera", cameraToJson(pv.cam)},
                     {"framing", framingToJson(pv.framing)},
                     {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
@@ -1160,6 +1275,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                 {"mode", "files"},
                 {"width", prep.tile_width},
                 {"height", prep.tile_height},
+                {"supersample", prep.supersample_factor},
                 {"views", std::move(views_json)},
                 {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
             },
@@ -1184,7 +1300,8 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
     for (size_t i = 0; i < prep.views.size(); ++i) {
         const PreparedView& pv = prep.views[i];
         if (!captureOffscreenImage(capture_fb, robot, lighting_shader, pv, prep.tile_width,
-                                   prep.tile_height, render_opts, captured, io_err)) {
+                                   prep.tile_height, prep.supersample_factor, render_opts, captured,
+                                   io_err)) {
             return hookErr("render_failed", io_err);
         }
 
@@ -1230,6 +1347,7 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
             {"height", sheet_h},
             {"tile_width", prep.tile_width},
             {"tile_height", prep.tile_height},
+            {"supersample", prep.supersample_factor},
             {"grid", json::array({prep.grid_cols, prep.grid_rows})},
             {"views", std::move(views_json)},
             {"skipped_bounds_geometries", prep.skipped_bounds_geometries},

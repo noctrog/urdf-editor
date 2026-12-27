@@ -1963,6 +1963,9 @@ TEST_CASE("Render dry-run guards, pure-CPU framing/clipping, summary inspect, an
         } else {
             REQUIRE(hr.ok);
             CHECK(hr.wrote_files);
+            // Default auto-SSAA enables 2x supersampling when 2*tile <= 4096.
+            const json sheet_meta = json::parse(hr.result_json);
+            CHECK(sheet_meta["supersample"] == 2);
             // Read-only render must not advance pose_revision.
             CHECK(gl_robot->poseRevision() == pose_rev_before);
             Image img = LoadImage(sheet_args.output.c_str());
@@ -2016,17 +2019,543 @@ TEST_CASE("Render dry-run guards, pure-CPU framing/clipping, summary inspect, an
             CHECK(tpx.r >= 120);
             UnloadImage(timg);
 
-            // Second render with different dimensions tests FBO resize + '{view}' template files.
+            // Second render with different dimensions tests FBO resize + '{view}' template files
+            // and explicit supersample=false (1x).
             agent::RenderSceneArgs files_args;
             files_args.output = (dir.path / "view_{view}.png").string();
             files_args.views = std::vector<std::string>{"front", "right"};
             files_args.width = 128;
             files_args.height = 96;
             files_args.explicit_size = true;
+            files_args.supersample = false;
             const agent::HookResult hr2 = session.render(gl_robot, files_args);
             REQUIRE(hr2.ok);
+            const json files_meta = json::parse(hr2.result_json);
+            CHECK(files_meta["supersample"] == 1);
             CHECK(std::filesystem::exists(dir.path / "view_front.png"));
             CHECK(std::filesystem::exists(dir.path / "view_right.png"));
         }
+    }
+}
+
+TEST_CASE("Multi-shape compute-inertia, min-tested-pairs, supersample policy, and add-compound") {
+    // 1. Capabilities advertises all four new features.
+    const json cap = json::parse(agent::buildCapabilitiesJson(false));
+    CHECK(cap["command_args"]["compute-inertia"].contains("indices"));
+    CHECK(cap["command_args"]["compute-inertia"].contains("all"));
+    CHECK(cap["command_args"]["compute-inertia"].contains("mass_fractions"));
+    CHECK(cap["command_args"]["self-collision"].contains("min_tested_pairs"));
+    CHECK(cap["command_args"]["render"].contains("supersample"));
+    CHECK(cap["command_args"].contains("add-compound"));
+    CHECK(cap["types"]["compound_shape"].contains("capsule"));
+    CHECK(cap["types"]["compound_shape"].contains("rounded_box"));
+    CHECK(cap["types"]["compound_shape"].contains("label"));
+
+    TempDir dir("urdf_four_features");
+
+    // 2. Multi-shape compute-inertia via CLI (--all, --indices, --mass-fractions, validation).
+    const std::filesystem::path two_box_urdf = dir.path / "two_box.urdf";
+    {
+        std::ofstream f(two_box_urdf);
+        f << R"(
+            <robot name="two_box">
+                <link name="base_link">
+                    <collision>
+                        <origin xyz="-1 0 0"/>
+                        <geometry><box size="0.2 0.2 0.2"/></geometry>
+                    </collision>
+                    <collision>
+                        <origin xyz="1 0 0"/>
+                        <geometry><box size="0.2 0.2 0.2"/></geometry>
+                    </collision>
+                </link>
+            </robot>
+        )";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"compute-inertia", two_box_urdf.string(), "--link", "base_link",
+                                "--from", "collision", "--all", "--mass", "4.0"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["weighting"] == "volume");
+        CHECK(resp["result"]["used_indices"] == json::array({0, 1}));
+        CHECK(resp["result"]["inertial"]["origin"]["xyz"][0].get<float>() ==
+              doctest::Approx(0.0F).epsilon(1e-4));
+        // Combined Iyy = 4*(0.2^2+0.2^2)/12 + 4*1^2
+        CHECK(resp["result"]["inertial"]["inertia"]["iyy"].get<float>() ==
+              doctest::Approx(4.0F * 0.08F / 12.0F + 4.0F).epsilon(1e-4));
+    }
+    {
+        const std::filesystem::path applied_out = dir.path / "applied_inertia.urdf";
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"compute-inertia", two_box_urdf.string(), "--link", "base_link", "--from",
+                   "collision", "--indices", "0,1", "--mass", "4.0", "--mass-fractions",
+                   "0.75,0.25", "--apply", "-o", applied_out.string()},
+                  out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == true);
+        CHECK(resp["result"]["weighting"] == "mass_fractions");
+        CHECK(resp["result"]["inertial"]["origin"]["xyz"][0].get<float>() ==
+              doctest::Approx(-0.5F).epsilon(1e-4));
+    }
+    // Mutually exclusive / duplicate / bad mass_fractions / trailing comma rejections.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"compute-inertia", two_box_urdf.string(), "--link", "base_link",
+                                "--from", "collision", "--all", "--index", "0", "--mass", "1.0"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"compute-inertia", two_box_urdf.string(), "--link", "base_link",
+                                "--from", "collision", "--indices", "0,0", "--mass", "1.0"},
+                               out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"compute-inertia", two_box_urdf.string(), "--link", "base_link", "--from",
+                   "collision", "--indices", "0,1", "--mass", "1.0", "--mass-fractions", "0.4,0.4"},
+                  out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "invalid_argument");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"compute-inertia", two_box_urdf.string(), "--link", "base_link",
+                                "--indices", "0,1,", "--mass", "1.0"},
+                               out, err) == 2);
+    }
+
+    // 3. self-collision --min-tested-pairs (standalone + batch stop_on_check_failure).
+    const std::filesystem::path sep_urdf = dir.path / "sep.urdf";
+    {
+        std::ofstream f(sep_urdf);
+        f << R"(
+            <robot name="sep_bot">
+                <link name="base"/>
+                <link name="a"><collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision></link>
+                <link name="b"><collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision></link>
+                <joint name="ja" type="fixed"><parent link="base"/><child link="a"/><origin xyz="-1 0 0"/></joint>
+                <joint name="jb" type="fixed"><parent link="base"/><child link="b"/><origin xyz="1 0 0"/></joint>
+            </robot>
+        )";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", sep_urdf.string(), "--min-tested-pairs", "1"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["check_passed"] == true);
+        CHECK(resp["result"]["collision_free"] == true);
+        CHECK(resp["result"]["meets_min_tested_pairs"] == true);
+        CHECK(resp["result"]["min_tested_pairs"] == 1);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", sep_urdf.string(), "--min-tested-pairs", "2"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["check_passed"] == false);
+        CHECK(resp["result"]["collision_free"] == false);
+        CHECK(resp["result"]["meets_min_tested_pairs"] == false);
+        CHECK(resp["result"]["coverage"]["tested_pairs"] == 1);
+    }
+    {
+        const std::filesystem::path min_batch = dir.path / "min_batch.json";
+        std::ofstream f(min_batch);
+        f << R"({"commands":[{"cmd":"self-collision","args":{"min_tested_pairs":2}}]})";
+        f.close();
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", sep_urdf.string(), "--file", min_batch.string(), "--dry-run"}, out,
+                  err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "collision_failed");
+    }
+
+    // 4. Offscreen supersample factor policy (pure CPU).
+    {
+        auto built = urdf::buildRobot(sep_urdf.string().c_str());
+        REQUIRE(built.value.has_value());
+        urdf::RobotPtr robot = *built.value;
+        robot->forwardKinematics();
+
+        agent::RenderSceneArgs a;
+        a.output = (dir.path / "ss.png").string();
+        a.width = 1024;
+        a.height = 768;
+        a.explicit_size = true;
+        render::PreparedRender prep;
+        REQUIRE_FALSE(render::prepareRenderRequest(robot, a, prep).has_value());
+        CHECK(prep.supersample_factor == 2);
+
+        // Large resolution auto-falls back to 1x when supersample is omitted.
+        a.width = 3000;
+        a.height = 3000;
+        REQUIRE_FALSE(render::prepareRenderRequest(robot, a, prep).has_value());
+        CHECK(prep.supersample_factor == 1);
+
+        // Explicit supersample=true rejects > 2048 tile dimension.
+        a.supersample = true;
+        auto err_res = render::prepareRenderRequest(robot, a, prep);
+        REQUIRE(err_res.has_value());
+        CHECK(err_res->error_code == "invalid_argument");
+        CHECK(err_res->error_field == "supersample");
+
+        // Explicit supersample=false forces 1x even on small resolution.
+        a.width = 512;
+        a.height = 512;
+        a.supersample = false;
+        REQUIRE_FALSE(render::prepareRenderRequest(robot, a, prep).has_value());
+        CHECK(prep.supersample_factor == 1);
+    }
+
+    // 5. add-compound: capsule (atomic undo + outer origin), rounded_box (exact bounds), label.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        robot->setName("compound_bot");
+        robot->forwardKinematics();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+        urdf::Material ivory;
+        ivory.name = "ivory";
+        ivory.rgba = Vector4{0.9F, 0.9F, 0.85F, 1.0F};
+        REQUIRE(ops::addMaterial(ctx, ivory).ok);
+
+        // Capsule with target="both" rotated 90 deg around Y (Z axis -> +X axis) and translated.
+        ops::CompoundShapeSpec cap_spec;
+        cap_spec.kind = ops::CompoundShapeSpec::Kind::kCapsule;
+        cap_spec.radius = 0.05F;
+        cap_spec.length = 0.20F;
+        const urdf::Origin cap_orig({1.0F, 0.0F, 0.0F}, {0.0F, PI * 0.5F, 0.0F});
+        auto cap_res = ops::addCompoundToLink(ctx, "base_link", cap_spec, "both", cap_orig,
+                                              std::string("ivory"), "arm");
+        REQUIRE(cap_res.ok);
+        REQUIRE(cap_res.value.has_value());
+        CHECK(cap_res.value->primitive_count == 3);
+        CHECK(cap_res.value->visual_indices == std::vector<size_t>{0, 1, 2});
+        CHECK(cap_res.value->collision_indices == std::vector<size_t>{0, 1, 2});
+        CHECK(root->link.visual.size() == 3);
+        CHECK(root->link.collision.size() == 3);
+        CHECK(root->link.visual[0].name == std::optional<std::string>("arm_0"));
+
+        auto cap_bounds = ops::computeBounds(*robot);
+        REQUIRE(cap_bounds.ok);
+        // Rotated along X: total X span = length + 2*radius = 0.30 centered at x = 1.0 ->
+        // [0.85, 1.15].
+        CHECK(cap_bounds.value->min_pt.x == doctest::Approx(0.85F).epsilon(1e-3));
+        CHECK(cap_bounds.value->max_pt.x == doctest::Approx(1.15F).epsilon(1e-3));
+        CHECK(cap_bounds.value->size.z == doctest::Approx(0.10F).epsilon(1e-3));
+
+        // One single undo removes all 3 visuals + 3 collisions atomically.
+        REQUIRE(ops::undoSteps(ctx, 1).ok);
+        CHECK(root->link.visual.empty());
+        CHECK(root->link.collision.empty());
+
+        // Rounded box: 23 primitives whose exact outer bounds equal [0.40, 0.30, 0.20].
+        ops::CompoundShapeSpec rb_spec;
+        rb_spec.kind = ops::CompoundShapeSpec::Kind::kRoundedBox;
+        rb_spec.size = {0.40F, 0.30F, 0.20F};
+        rb_spec.radius = 0.04F;
+        auto rb_res = ops::addCompoundToLink(ctx, "base_link", rb_spec, "visual", std::nullopt,
+                                             std::string("ivory"), "shell");
+        REQUIRE(rb_res.ok);
+        CHECK(rb_res.value->primitive_count == 23);
+        auto rb_bounds = ops::computeBounds(*robot);
+        REQUIRE(rb_bounds.ok);
+        CHECK(rb_bounds.value->size.x == doctest::Approx(0.40F).epsilon(1e-3));
+        CHECK(rb_bounds.value->size.y == doctest::Approx(0.30F).epsilon(1e-3));
+        CHECK(rb_bounds.value->size.z == doctest::Approx(0.20F).epsilon(1e-3));
+
+        // Rejects rounded_box with 2*radius >= min(size).
+        rb_spec.radius = 0.10F;
+        CHECK_FALSE(
+            ops::addCompoundToLink(ctx, "base_link", rb_spec, "visual", std::nullopt, std::nullopt)
+                .ok);
+
+        // Label: center vs left alignment, and validation rejections.
+        REQUIRE(ops::undoSteps(ctx, 1).ok);
+        ops::CompoundShapeSpec lbl_spec;
+        lbl_spec.kind = ops::CompoundShapeSpec::Kind::kLabel;
+        lbl_spec.text = "ASIMO-1";
+        lbl_spec.height = 0.10F;
+        lbl_spec.thickness = 0.004F;
+        lbl_spec.align = "left";
+        auto lbl_res = ops::addCompoundToLink(ctx, "base_link", lbl_spec, "visual", std::nullopt,
+                                              std::string("ivory"));
+        REQUIRE(lbl_res.ok);
+        CHECK(lbl_res.value->primitive_count > 10);
+        auto lbl_bounds = ops::computeBounds(*robot);
+        REQUIRE(lbl_bounds.ok);
+        // Left-aligned starts near x = 0 (half stroke width left of x=0) and extends into +X.
+        CHECK(lbl_bounds.value->min_pt.x >= -0.02F);
+        CHECK(lbl_bounds.value->max_pt.x > 0.40F);
+
+        // Rejects label on collision, whitespace-only text, unsupported char, zero stroke_width.
+        CHECK_FALSE(ops::addCompoundToLink(ctx, "base_link", lbl_spec, "collision", std::nullopt,
+                                           std::nullopt)
+                        .ok);
+        lbl_spec.text = "   ";
+        CHECK_FALSE(
+            ops::addCompoundToLink(ctx, "base_link", lbl_spec, "visual", std::nullopt, std::nullopt)
+                .ok);
+        lbl_spec.text = "HI!";
+        CHECK_FALSE(
+            ops::addCompoundToLink(ctx, "base_link", lbl_spec, "visual", std::nullopt, std::nullopt)
+                .ok);
+        lbl_spec.text = "OK";
+        lbl_spec.stroke_width = 0.0F;
+        CHECK_FALSE(
+            ops::addCompoundToLink(ctx, "base_link", lbl_spec, "visual", std::nullopt, std::nullopt)
+                .ok);
+    }
+
+    // CLI add-compound round-trip with --shape JSON and --target.
+    {
+        const std::filesystem::path comp_out = dir.path / "comp.urdf";
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"add-compound", "--new", "--link", "base_link", "--target", "both",
+                                "--shape", R"({"type":"capsule","radius":0.03,"length":0.15})",
+                                "--name-prefix", "cap", "-o", comp_out.string()},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == true);
+        CHECK(resp["result"]["primitive_count"] == 3);
+        CHECK(resp["result"]["visual_indices"].size() == 3);
+        CHECK(resp["result"]["collision_indices"].size() == 3);
+
+        // compute-inertia --all on overlapping capsule reports overlap_detected and a warning.
+        std::ostringstream iout, ierr;
+        CHECK(cli::runHeadless({"compute-inertia", comp_out.string(), "--link", "base_link",
+                                "--from", "collision", "--all", "--mass", "1.0"},
+                               iout, ierr) == 0);
+        const json iresp = json::parse(iout.str());
+        CHECK(iresp["ok"] == true);
+        CHECK(iresp["result"]["overlap_detected"] == true);
+        CHECK(iresp.contains("warnings"));
+        CHECK_FALSE(iresp["warnings"].empty());
+
+        // Single-element indices error reports "indices[0]", while --index reports "index".
+        std::ostringstream e1, e2;
+        CHECK(cli::runHeadless({"compute-inertia", comp_out.string(), "--link", "base_link",
+                                "--from", "collision", "--indices", "9", "--mass", "1.0"},
+                               e1, e2) == 1);
+        CHECK(json::parse(e1.str())["error"]["field"] == "indices[0]");
+        e1.str("");
+        CHECK(cli::runHeadless({"compute-inertia", comp_out.string(), "--link", "base_link",
+                                "--from", "collision", "--index", "9", "--mass", "1.0"},
+                               e1, e2) == 1);
+        CHECK(json::parse(e1.str())["error"]["field"] == "index");
+    }
+
+    // Regression tests: add-compound busy guard, empty/unknown material, invalid XML, long prefix.
+    {
+        auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto robot = std::make_shared<urdf::Robot>(root);
+        robot->forwardKinematics();
+        CommandBuffer history;
+        ops::EditContext ctx{robot, &history, Shader{}};
+
+        agent::ExecutionHooks busy_hooks;
+        busy_hooks.check_busy = []() -> std::optional<std::string> { return "Editing gizmo"; };
+        const uint64_t rev_before = history.revision();
+        const std::string req =
+            R"({"protocol":1,"cmd":"add-compound","args":{"link":"base_link","shape":{"type":"capsule","radius":0.05,"length":0.2}}})";
+        const auto busy_res = agent::executeRequest(req, ctx, busy_hooks);
+        CHECK_FALSE(busy_res.ok);
+        CHECK(json::parse(busy_res.json)["error"]["code"] == "busy");
+        CHECK(root->link.visual.empty());
+        CHECK(history.revision() == rev_before);
+
+        // Empty material, unknown material, invalid XML control char, and oversized name_prefix.
+        ops::CompoundShapeSpec cap_shape;
+        cap_shape.kind = ops::CompoundShapeSpec::Kind::kCapsule;
+        cap_shape.radius = 0.05F;
+        cap_shape.length = 0.2F;
+
+        auto empty_mat = ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual", std::nullopt,
+                                                std::string(""));
+        CHECK_FALSE(empty_mat.ok);
+        CHECK(empty_mat.error.code == "invalid_argument");
+        CHECK(empty_mat.error.field == "material");
+
+        auto missing_mat = ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual",
+                                                  std::nullopt, std::string("missing_mat"));
+        CHECK_FALSE(missing_mat.ok);
+        CHECK(missing_mat.error.code == "not_found");
+        CHECK(missing_mat.error.field == "material");
+
+        auto bad_xml = ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual", std::nullopt,
+                                              std::nullopt, std::string("x\x01q"));
+        CHECK_FALSE(bad_xml.ok);
+        CHECK(bad_xml.error.code == "invalid_argument");
+        CHECK(bad_xml.error.field == "name_prefix");
+
+        auto long_pfx = ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual", std::nullopt,
+                                               std::nullopt, std::string(300, 'a'));
+        CHECK_FALSE(long_pfx.ok);
+        CHECK(long_pfx.error.code == "invalid_argument");
+        CHECK(long_pfx.error.field == "name_prefix");
+
+        // Exact 256-byte name_prefix succeeds for capsule, rounded_box, and multi-digit label.
+        const std::string max_pfx(ops::kMaxCompoundNamePrefixBytes, 'p');
+        REQUIRE(ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual", std::nullopt,
+                                       std::nullopt, max_pfx)
+                    .ok);
+        ops::CompoundShapeSpec rb_max;
+        rb_max.kind = ops::CompoundShapeSpec::Kind::kRoundedBox;
+        rb_max.size = {0.2F, 0.2F, 0.2F};
+        rb_max.radius = 0.03F;
+        REQUIRE(ops::addCompoundToLink(ctx, "base_link", rb_max, "visual", std::nullopt,
+                                       std::nullopt, max_pfx)
+                    .ok);
+        ops::CompoundShapeSpec lbl_max;
+        lbl_max.kind = ops::CompoundShapeSpec::Kind::kLabel;
+        lbl_max.text = std::string(20, 'O');  // 160 primitives -> "_159" suffix (260 bytes total).
+        lbl_max.height = 0.05F;
+        lbl_max.thickness = 0.002F;
+        REQUIRE(ops::addCompoundToLink(ctx, "base_link", lbl_max, "visual", std::nullopt,
+                                       std::nullopt, max_pfx)
+                    .ok);
+        CHECK(ops::undoSteps(ctx, 3).ok);
+
+        // Persisted name validation also protects renameMaterial, addJoint, mirrorSubtree, --new.
+        urdf::Material mat;
+        mat.name = "ok_mat";
+        REQUIRE(ops::addMaterial(ctx, mat).ok);
+        CHECK_FALSE(ops::renameMaterial(ctx, "ok_mat", "x\x01q").ok);
+        CHECK_FALSE(ops::renameMaterial(ctx, "ok_mat", std::string(300, 'm')).ok);
+
+        ops::AddJointSpec jspec;
+        jspec.parent_link = "base_link";
+        jspec.joint_name = "j_bad_vis";
+        jspec.child_link = "c_bad_vis";
+        jspec.type = urdf::Joint::kFixed;
+        urdf::Visual bad_vis;
+        bad_vis.name = "bad\x01vis";
+        bad_vis.geometry = urdf::Geometry(urdf::Box({0.1F, 0.1F, 0.1F}));
+        jspec.child_visuals.push_back(bad_vis);
+        CHECK_FALSE(ops::addJoint(ctx, jspec).ok);
+        jspec.child_visuals[0].name = "good_vis";
+        jspec.child_visuals[0].material_name = "";
+        CHECK_FALSE(ops::addJoint(ctx, jspec).ok);
+
+        // Mirror with invalid XML replace string rejects before attaching anything.
+        jspec.joint_name = "left_j";
+        jspec.child_link = "left_arm";
+        jspec.child_visuals.clear();
+        REQUIRE(ops::addJoint(ctx, jspec).ok);
+        REQUIRE(ops::addCompoundToLink(ctx, "left_arm", cap_shape, "both", std::nullopt,
+                                       std::nullopt, "left")
+                    .ok);
+        urdf::MirrorOptions bad_mirror;
+        bad_mirror.find_str = "left";
+        bad_mirror.replace_str = std::string("bad\x01");
+        const size_t children_before = root->children.size();
+        CHECK_FALSE(ops::mirrorSubtree(ctx, "left_arm", bad_mirror).ok);
+        CHECK(root->children.size() == children_before);
+
+        // Headless --new and protocol 'new' reject invalid XML robot names.
+        {
+            std::ostringstream nout, nerr;
+            CHECK(cli::runHeadless({"tree", "--new", std::string("bad\x01")}, nout, nerr) == 2);
+            agent::ExecutionHooks new_hooks;
+            new_hooks.on_new = [](const agent::NewDocArgs&) {
+                return agent::HookResult{true, true, false, "{}", "", "", "", {}};
+            };
+            const auto new_res = agent::executeRequest(
+                R"({"protocol":1,"cmd":"new","args":{"name":"bad\u0001"}})", ctx, new_hooks);
+            CHECK_FALSE(new_res.ok);
+            CHECK(json::parse(new_res.json)["error"]["code"] == "invalid_argument");
+            CHECK(json::parse(new_res.json)["error"]["field"] == "name");
+        }
+
+        // Direct MirrorSubtreeCommand (GUI path) also enforces generated persisted-name validation.
+        {
+            auto arm_link = ops::findLinkStrict(*robot, "left_arm");
+            REQUIRE(arm_link.value.has_value());
+            MirrorSubtreeCommand direct_bad(*arm_link.value, robot, Shader{}, bad_mirror);
+            CHECK(direct_bad.execute().status == CommandStatus::kRejected);
+            CHECK(root->children.size() == children_before);
+
+            // Mirroring the root link attributes the error to "link", not "replace".
+            const auto root_mirror = ops::mirrorSubtree(ctx, "base_link", urdf::MirrorOptions{});
+            CHECK_FALSE(root_mirror.ok);
+            CHECK(root_mirror.error.field == "link");
+        }
+
+        // 260-byte material name accepted by material-add works in add-compound.
+        {
+            urdf::Material long_mat;
+            long_mat.name = std::string(260, 'm');
+            REQUIRE(ops::addMaterial(ctx, long_mat).ok);
+            REQUIRE(ops::addCompoundToLink(ctx, "base_link", cap_shape, "visual", std::nullopt,
+                                           long_mat.name)
+                        .ok);
+            CHECK(ops::undoSteps(ctx, 1).ok);
+        }
+
+        // add-joint protocol error field mapping reports protocol JSON paths.
+        {
+            const auto j_err1 = agent::executeRequest(
+                R"({"protocol":1,"cmd":"add-joint","args":{"parent":"base_link","name":"","child_link":"c1"}})",
+                ctx);
+            CHECK_FALSE(j_err1.ok);
+            CHECK(json::parse(j_err1.json)["error"]["field"] == "name");
+
+            const auto j_err2 = agent::executeRequest(
+                R"({"protocol":1,"cmd":"add-joint","args":{"parent":"base_link","name":"j_ok","child_link":"c2","child_visuals":[{"geometry":{"type":"box","size":[0.1,0.1,0.1]},"material":""}]}})",
+                ctx);
+            CHECK_FALSE(j_err2.ok);
+            CHECK(json::parse(j_err2.json)["error"]["field"] == "child_visuals[0].material");
+        }
+
+        // Compound 512-primitive label + undo + redo runs FK once per operation (not 512x).
+        {
+            const uint64_t pose_before = robot->poseRevision();
+            ops::CompoundShapeSpec max_lbl;
+            max_lbl.kind = ops::CompoundShapeSpec::Kind::kLabel;
+            max_lbl.text = std::string(64, 'O');  // 512 box primitives.
+            max_lbl.height = 0.05F;
+            max_lbl.thickness = 0.002F;
+            REQUIRE(ops::addCompoundToLink(ctx, "base_link", max_lbl, "visual", std::nullopt,
+                                           std::nullopt)
+                        .ok);
+            CHECK(robot->poseRevision() == pose_before + 1);
+            REQUIRE(ops::undoSteps(ctx, 1).ok);
+            CHECK(robot->poseRevision() == pose_before + 2);
+            REQUIRE(ops::redoSteps(ctx, 1).ok);
+            CHECK(robot->poseRevision() == pose_before + 3);
+            REQUIRE(ops::undoSteps(ctx, 1).ok);
+        }
+    }
+
+    // Raw XML stdout (-o -) forwards batch/command overlap warnings to stderr.
+    {
+        const std::filesystem::path raw_batch = dir.path / "raw_warn_batch.json";
+        {
+            std::ofstream f(raw_batch);
+            f << R"({"commands":[
+                {"cmd":"add-compound","args":{"link":"base_link","target":"collision","shape":{"type":"capsule","radius":0.1,"length":0.4}}},
+                {"cmd":"compute-inertia","args":{"link":"base_link","from":"collision","all":true,"mass":2.0,"apply":true}}
+            ]})";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", "--new", "--file", raw_batch.string(), "-o", "-"}, out,
+                               err) == 0);
+        CHECK(out.str().find("<robot") != std::string::npos);
+        CHECK(err.str().find("Warning:") != std::string::npos);
+        CHECK(err.str().find("overlap") != std::string::npos);
     }
 }

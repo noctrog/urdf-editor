@@ -530,19 +530,42 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
         const bool has_visual = !link_node->link.visual.empty();
         const bool mass_ok = std::isfinite(inertial->mass) && inertial->mass > 0.0F;
 
-        auto applyComputedInertial = [&](const urdf::Inertial& cur_inertial,
-                                         const urdf::Geometry& geom,
-                                         const std::optional<urdf::Origin>& geom_origin,
-                                         const Model* loaded_model, const char* source_label) {
+        auto applyComputedInertial = [&](const urdf::Inertial& cur_inertial, bool from_visual,
+                                         const char* source_label) {
+            std::vector<urdf::InertiaPartSpec> parts;
+            if (from_visual) {
+                parts.reserve(link_node->link.visual.size());
+                for (size_t i = 0; i < link_node->link.visual.size(); ++i) {
+                    parts.push_back({&link_node->link.visual[i].geometry,
+                                     link_node->link.visual[i].origin, link_node->visualModel(i),
+                                     std::nullopt});
+                }
+            } else {
+                parts.reserve(link_node->link.collision.size());
+                for (size_t i = 0; i < link_node->link.collision.size(); ++i) {
+                    parts.push_back({&link_node->link.collision[i].geometry,
+                                     link_node->link.collision[i].origin,
+                                     link_node->collisionModel(i), std::nullopt});
+                }
+            }
             const urdf::ComputedInertial computed =
-                urdf::computeGeometryInertial(cur_inertial.mass, geom, geom_origin, loaded_model);
+                urdf::computeCombinedInertial(cur_inertial.mass, parts);
             if (!computed.valid) {
                 inertial_error_ = fmt::format(
-                    "Could not compute inertia from {} (open/empty mesh or invalid geometry).",
+                    "Could not compute inertia from {} (open/empty mesh, invalid geometry, or "
+                    "ill-conditioned tensor).",
                     source_label);
+                inertial_warning_.clear();
                 return;
             }
             inertial_error_.clear();
+            inertial_warning_ =
+                computed.has_overlap
+                    ? "Combined geometries may overlap (cylinders/meshes use OBB bounds); additive "
+                      "inertia double-counts overlapping volume. Use a closed mesh, "
+                      "non-overlapping "
+                      "parts, or analytical values for exact inertia."
+                    : "";
             urdf::Inertial updated = cur_inertial;
             updated.origin = urdf::Origin(computed.center_of_mass, Vector3Zero());
             updated.inertia = computed.inertia;
@@ -556,24 +579,35 @@ void App::menuPropertiesInertial(const urdf::LinkNodePtr& link_node) {
 
         if (!has_collision || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from collision")) {
-            applyComputedInertial(*inertial, link_node->link.collision[0].geometry,
-                                  link_node->link.collision[0].origin, link_node->collisionModel(0),
-                                  "collision");
+            applyComputedInertial(*inertial, /*from_visual=*/false, "collision");
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Combines all collision shapes via parallel-axis theorem (assumes "
+                "non-overlapping solids).");
         }
         if (!has_collision || !mass_ok) ImGui::EndDisabled();
 
         ImGui::SameLine();
         if (!has_visual || !mass_ok) ImGui::BeginDisabled();
         if (ImGui::Button("Compute from visual")) {
-            applyComputedInertial(*inertial, link_node->link.visual[0].geometry,
-                                  link_node->link.visual[0].origin, link_node->visualModel(0),
-                                  "visual");
+            applyComputedInertial(*inertial, /*from_visual=*/true, "visual");
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Combines all visual shapes via parallel-axis theorem (assumes "
+                "non-overlapping solids).");
         }
         if (!has_visual || !mass_ok) ImGui::EndDisabled();
 
         if (!inertial_error_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.3F, 0.3F, 1.0F));
             ImGui::TextWrapped("%s", inertial_error_.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!inertial_warning_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.78F, 0.25F, 1.0F));
+            ImGui::TextWrapped("%s", inertial_warning_.c_str());
             ImGui::PopStyleColor();
         }
 

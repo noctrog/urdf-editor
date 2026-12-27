@@ -5,6 +5,7 @@
 #include <robot_ops_api.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <filesystem>
@@ -32,6 +33,15 @@ bool isFiniteMatrix(const Matrix& m) {
            isFinite(m.m5) && isFinite(m.m6) && isFinite(m.m7) && isFinite(m.m8) && isFinite(m.m9) &&
            isFinite(m.m10) && isFinite(m.m11) && isFinite(m.m12) && isFinite(m.m13) &&
            isFinite(m.m14) && isFinite(m.m15);
+}
+
+std::optional<OpError> validatePersistedName(const std::string& value, const std::string& field,
+                                             const char* label, bool allow_empty = false,
+                                             size_t max_bytes = kMaxPersistedNameBytes) {
+    if (auto msg = editor::validatePersistedNameError(value, label, allow_empty, max_bytes)) {
+        return OpError{"invalid_argument", field, std::move(*msg)};
+    }
+    return std::nullopt;
 }
 
 // Executes cmd through ctx.history (or directly if ctx.history is null).
@@ -738,8 +748,8 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
 
 OpResult<void> renameRobot(EditContext& ctx, const std::string& new_name) {
     if (!ctx.robot) return OpResult<void>::Failure("no_robot", "No robot is loaded.");
-    if (new_name.empty()) {
-        return OpResult<void>::Failure("invalid_argument", "Robot name cannot be empty.", "name");
+    if (auto err = validatePersistedName(new_name, "name", "Robot name")) {
+        return OpResult<void>::Failure(err->code, err->message, err->field);
     }
     const std::string old_name = ctx.robot->getName();
     if (old_name == new_name) {
@@ -755,13 +765,11 @@ OpResult<void> renameRobot(EditContext& ctx, const std::string& new_name) {
 
 OpResult<AddJointResult> addJoint(EditContext& ctx, const AddJointSpec& spec) {
     if (!ctx.robot) return OpResult<AddJointResult>::Failure("no_robot", "No robot is loaded.");
-    if (spec.joint_name.empty()) {
-        return OpResult<AddJointResult>::Failure("invalid_argument", "Joint name cannot be empty.",
-                                                 "joint_name");
+    if (auto err = validatePersistedName(spec.joint_name, "joint_name", "Joint name")) {
+        return OpResult<AddJointResult>::Failure(err->code, err->message, err->field);
     }
-    if (spec.child_link.empty()) {
-        return OpResult<AddJointResult>::Failure("invalid_argument",
-                                                 "Child link name cannot be empty.", "child_link");
+    if (auto err = validatePersistedName(spec.child_link, "child_link", "Child link name")) {
+        return OpResult<AddJointResult>::Failure(err->code, err->message, err->field);
     }
     auto parent_res = findLinkStrict(*ctx.robot, spec.parent_link);
     if (!parent_res.value) {
@@ -831,6 +839,20 @@ OpResult<AddJointResult> addJoint(EditContext& ctx, const AddJointSpec& spec) {
     const std::string& urdf_dir = ctx.robot->getUrdfDir();
     for (size_t i = 0; i < spec.child_visuals.size(); ++i) {
         urdf::Visual vis = spec.child_visuals[i];
+        if (vis.name) {
+            if (auto err = validatePersistedName(
+                    *vis.name, fmt::format("child.visuals[{}].name", i), "Visual name",
+                    /*allow_empty=*/true)) {
+                return OpResult<AddJointResult>::Failure(err->code, err->message, err->field);
+            }
+        }
+        if (vis.material_name) {
+            if (auto err = validatePersistedName(*vis.material_name,
+                                                 fmt::format("child.visuals[{}].material", i),
+                                                 "Visual material name")) {
+                return OpResult<AddJointResult>::Failure(err->code, err->message, err->field);
+            }
+        }
         if (vis.origin && !isFiniteOrigin(*vis.origin)) {
             return OpResult<AddJointResult>::Failure("invalid_argument",
                                                      "Visual origin must have finite xyz and rpy.",
@@ -844,6 +866,13 @@ OpResult<AddJointResult> addJoint(EditContext& ctx, const AddJointSpec& spec) {
     }
     for (size_t i = 0; i < spec.child_collisions.size(); ++i) {
         urdf::Collision col = spec.child_collisions[i];
+        if (col.name) {
+            if (auto err = validatePersistedName(
+                    *col.name, fmt::format("child.collisions[{}].name", i), "Collision name",
+                    /*allow_empty=*/true)) {
+                return OpResult<AddJointResult>::Failure(err->code, err->message, err->field);
+            }
+        }
         if (col.origin && !isFiniteOrigin(*col.origin)) {
             return OpResult<AddJointResult>::Failure(
                 "invalid_argument", "Collision origin must have finite xyz and rpy.",
@@ -1017,6 +1046,9 @@ OpResult<void> reparentJoint(EditContext& ctx, const std::string& joint_name,
 OpResult<void> renameLink(EditContext& ctx, const std::string& old_name,
                           const std::string& new_name) {
     if (!ctx.robot) return OpResult<void>::Failure("no_robot", "No robot is loaded.");
+    if (auto err = validatePersistedName(new_name, "new_name", "Link name")) {
+        return OpResult<void>::Failure(err->code, err->message, err->field);
+    }
     auto found = findLinkStrict(*ctx.robot, old_name);
     if (!found.value) {
         return OpResult<void>::Failure(found.error.code, found.error.message, "old_name");
@@ -1034,6 +1066,9 @@ OpResult<void> renameLink(EditContext& ctx, const std::string& old_name,
 OpResult<void> renameJoint(EditContext& ctx, const std::string& old_name,
                            const std::string& new_name) {
     if (!ctx.robot) return OpResult<void>::Failure("no_robot", "No robot is loaded.");
+    if (auto err = validatePersistedName(new_name, "new_name", "Joint name")) {
+        return OpResult<void>::Failure(err->code, err->message, err->field);
+    }
     auto found = findJointStrict(*ctx.robot, old_name);
     if (!found.value) {
         return OpResult<void>::Failure(found.error.code, found.error.message, "old_name");
@@ -1060,7 +1095,7 @@ OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::str
     auto cmd = std::make_shared<CloneSubtreeCommand>(*found.value, ctx.robot, ctx.shader);
     const CommandResult res = runCommand(ctx, cmd);
     if (!res.ok()) {
-        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message);
+        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message, "link");
     }
     return OpResult<urdf::SubtreeCloneResult>::Success(cmd->cloneResult(), res.applied());
 }
@@ -1070,15 +1105,24 @@ OpResult<urdf::SubtreeCloneResult> mirrorSubtree(EditContext& ctx, const std::st
     if (!ctx.robot) {
         return OpResult<urdf::SubtreeCloneResult>::Failure("no_robot", "No robot is loaded.");
     }
+    if (auto err = validatePersistedName(options.replace_str, "replace", "Mirror 'replace'",
+                                         /*allow_empty=*/true)) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(err->code, err->message, err->field);
+    }
     auto found = findLinkStrict(*ctx.robot, link_name);
     if (!found.value) {
         return OpResult<urdf::SubtreeCloneResult>::Failure(found.error.code, found.error.message,
                                                            "link");
     }
+    if (!(*found.value)->parent.lock()) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(
+            "invalid_argument", "Cannot clone or mirror the root link.", "link");
+    }
     auto cmd = std::make_shared<MirrorSubtreeCommand>(*found.value, ctx.robot, ctx.shader, options);
     const CommandResult res = runCommand(ctx, cmd);
     if (!res.ok()) {
-        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message);
+        const std::string err_field = (res.code == "invalid_argument") ? "replace" : "";
+        return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message, err_field);
     }
     return OpResult<urdf::SubtreeCloneResult>::Success(cmd->cloneResult(), res.applied());
 }
@@ -1117,6 +1161,9 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
             std::optional<urdf::Inertial>(next)));
     }
 
+    const bool defer_append_refresh = (patch.visuals.size() + patch.collisions.size()) > 1;
+    bool deferred_fk = false;
+    bool deferred_mat = false;
     auto appendGeomOps = [&](const auto& ops_list, auto& sim_vec, bool is_visual,
                              const char* label) -> std::optional<OpError> {
         using ElemT = typename std::decay_t<decltype(sim_vec)>::value_type;
@@ -1136,7 +1183,14 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
             using Kind = typename std::decay_t<decltype(op)>::Kind;
             if (op.kind == Kind::kAppend) {
                 ElemT elem;
-                if (const auto* n = op.name.getIfSet()) elem.name = *n;
+                if (const auto* n = op.name.getIfSet()) {
+                    if (auto err =
+                            validatePersistedName(*n, pfx + ".name", (elem_label + " name").c_str(),
+                                                  /*allow_empty=*/true)) {
+                        return err;
+                    }
+                    elem.name = *n;
+                }
                 if (const auto* o = op.origin.getIfSet()) {
                     if (!isFiniteOrigin(*o)) {
                         return OpError{"invalid_argument", pfx + ".origin",
@@ -1145,7 +1199,13 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
                     elem.origin = *o;
                 }
                 if constexpr (std::is_same_v<ElemT, urdf::Visual>) {
-                    if (const auto* m = op.material_name.getIfSet()) elem.material_name = *m;
+                    if (const auto* m = op.material_name.getIfSet()) {
+                        if (auto err = validatePersistedName(*m, pfx + ".material",
+                                                             "Visual material name")) {
+                            return err;
+                        }
+                        elem.material_name = *m;
+                    }
                 }
                 elem.geometry = op.geometry.value_or(urdf::Geometry{urdf::Box{}});
                 if (auto err =
@@ -1155,10 +1215,17 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
                 sim_vec.push_back(elem);
                 if constexpr (std::is_same_v<ElemT, urdf::Visual>) {
                     steps.push_back(std::make_shared<CreateVisualCommand>(
-                        link, ctx.robot, ctx.shader, std::move(elem)));
+                        link, ctx.robot, ctx.shader, std::move(elem), defer_append_refresh));
+                    if (defer_append_refresh) {
+                        deferred_fk = true;
+                        deferred_mat = true;
+                    }
                 } else {
-                    steps.push_back(
-                        std::make_shared<AddCollisionCommand>(link, ctx.robot, std::move(elem)));
+                    steps.push_back(std::make_shared<AddCollisionCommand>(
+                        link, ctx.robot, std::move(elem), defer_append_refresh));
+                    if (defer_append_refresh) {
+                        deferred_fk = true;
+                    }
                 }
             } else if (op.kind == Kind::kRemove) {
                 if (op.index >= sim_vec.size()) {
@@ -1183,6 +1250,13 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
                 const size_t idx = op.index;
                 ElemT& cur = sim_vec[idx];
                 if (!op.name.isKeep()) {
+                    if (const auto* n = op.name.getIfSet()) {
+                        if (auto err = validatePersistedName(*n, pfx + ".name",
+                                                             (elem_label + " name").c_str(),
+                                                             /*allow_empty=*/true)) {
+                            return err;
+                        }
+                    }
                     const std::optional<std::string> next_name =
                         op.name.isSet() ? op.name.value : std::nullopt;
                     steps.push_back(
@@ -1212,6 +1286,12 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
                 }
                 if constexpr (std::is_same_v<ElemT, urdf::Visual>) {
                     if (!op.material_name.isKeep()) {
+                        if (const auto* m = op.material_name.getIfSet()) {
+                            if (auto err = validatePersistedName(*m, pfx + ".material",
+                                                                 "Visual material name")) {
+                                return err;
+                            }
+                        }
                         const std::optional<std::string> next_mat =
                             op.material_name.isSet() ? op.material_name.value : std::nullopt;
                         steps.push_back(
@@ -1276,8 +1356,18 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
     if (steps.empty()) {
         return OpResult<void>::Success(/*did_change=*/false);
     }
+    std::function<void()> post_refresh;
+    if (deferred_fk || deferred_mat) {
+        post_refresh = [robot = ctx.robot, link, deferred_fk, deferred_mat]() {
+            if (!robot) return;
+            if (deferred_mat) robot->updateMaterial(link);
+            if (deferred_fk) robot->forwardKinematics();
+        };
+    }
     CommandPtr cmd =
-        (steps.size() == 1) ? steps[0] : std::make_shared<CompoundCommand>(std::move(steps));
+        (steps.size() == 1 && !post_refresh)
+            ? steps[0]
+            : std::make_shared<CompoundCommand>(std::move(steps), std::move(post_refresh));
     const CommandResult res = runCommand(ctx, std::move(cmd));
     if (!res.ok()) return OpResult<void>::Failure(res.code, res.message);
     return OpResult<void>::Success(res.applied());
@@ -1441,8 +1531,10 @@ OpResult<void> updateJoint(EditContext& ctx, const std::string& joint_name,
 }
 
 OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::string& link_name,
-                                                  bool from_visual, size_t index, float mass,
-                                                  bool apply) {
+                                                  bool from_visual,
+                                                  const std::vector<size_t>& indices, float mass,
+                                                  bool apply,
+                                                  const std::vector<float>& mass_fractions) {
     if (!ctx.robot) {
         return OpResult<ComputeInertiaResult>::Failure("no_robot", "No robot is loaded.");
     }
@@ -1450,40 +1542,81 @@ OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::s
         return OpResult<ComputeInertiaResult>::Failure(
             "invalid_argument", "Mass must be a positive finite number.", "mass");
     }
+    if (indices.empty()) {
+        return OpResult<ComputeInertiaResult>::Failure(
+            "invalid_argument", "At least one geometry index is required.", "indices");
+    }
     auto found = findLinkStrict(*ctx.robot, link_name);
     if (!found.value) {
         return OpResult<ComputeInertiaResult>::Failure(found.error.code, found.error.message,
                                                        "link");
     }
     const urdf::LinkNodePtr& link = *found.value;
-    const urdf::Geometry* geom = nullptr;
-    std::optional<urdf::Origin> geom_origin;
-    const Model* loaded_model = nullptr;
-    if (from_visual) {
-        if (index >= link->link.visual.size()) {
+    const size_t avail = from_visual ? link->link.visual.size() : link->link.collision.size();
+    const char* kind_label = from_visual ? "Visual" : "Collision";
+
+    const bool has_fractions = !mass_fractions.empty();
+    if (has_fractions) {
+        if (mass_fractions.size() != indices.size()) {
             return OpResult<ComputeInertiaResult>::Failure(
-                "out_of_range", fmt::format("Visual index {} is out of range.", index), "index");
+                "invalid_argument",
+                "'mass_fractions' must have the same length as the selected geometry indices.",
+                "mass_fractions");
         }
-        geom = &link->link.visual[index].geometry;
-        geom_origin = link->link.visual[index].origin;
-        loaded_model = link->visualModel(index);
-    } else {
-        if (index >= link->link.collision.size()) {
+        double sum = 0.0;
+        for (size_t i = 0; i < mass_fractions.size(); ++i) {
+            if (!isPositiveFinite(mass_fractions[i])) {
+                return OpResult<ComputeInertiaResult>::Failure(
+                    "invalid_argument", "'mass_fractions' entries must be positive finite numbers.",
+                    fmt::format("mass_fractions[{}]", i));
+            }
+            sum += static_cast<double>(mass_fractions[i]);
+        }
+        if (std::abs(sum - 1.0) > 1e-3) {
             return OpResult<ComputeInertiaResult>::Failure(
-                "out_of_range", fmt::format("Collision index {} is out of range.", index), "index");
+                "invalid_argument",
+                fmt::format("'mass_fractions' must sum to 1.0 (got {:.6g}).", sum),
+                "mass_fractions");
         }
-        geom = &link->link.collision[index].geometry;
-        geom_origin = link->link.collision[index].origin;
-        loaded_model = link->collisionModel(index);
     }
 
-    const urdf::ComputedInertial computed =
-        urdf::computeGeometryInertial(mass, *geom, geom_origin, loaded_model);
+    std::set<size_t> seen;
+    std::vector<urdf::InertiaPartSpec> parts;
+    parts.reserve(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        const size_t idx = indices[i];
+        if (idx >= avail) {
+            return OpResult<ComputeInertiaResult>::Failure(
+                "out_of_range", fmt::format("{} index {} is out of range.", kind_label, idx),
+                fmt::format("indices[{}]", i));
+        }
+        if (!seen.insert(idx).second) {
+            return OpResult<ComputeInertiaResult>::Failure(
+                "invalid_argument", fmt::format("Duplicate geometry index {}.", idx),
+                fmt::format("indices[{}]", i));
+        }
+        urdf::InertiaPartSpec part;
+        if (from_visual) {
+            part.geometry = &link->link.visual[idx].geometry;
+            part.origin = link->link.visual[idx].origin;
+            part.loaded_model = link->visualModel(idx);
+        } else {
+            part.geometry = &link->link.collision[idx].geometry;
+            part.origin = link->link.collision[idx].origin;
+            part.loaded_model = link->collisionModel(idx);
+        }
+        if (has_fractions) {
+            part.mass_fraction = mass_fractions[i];
+        }
+        parts.push_back(part);
+    }
+
+    const urdf::ComputedInertial computed = urdf::computeCombinedInertial(mass, parts);
     if (!computed.valid) {
         return OpResult<ComputeInertiaResult>::Failure(
             "invalid_geometry",
-            "Could not compute valid inertia (geometry is missing, unreadable, or not a closed "
-            "solid).");
+            "Could not compute valid physical inertia (a geometry is missing, unreadable, not a "
+            "closed solid, or the combined tensor is singular/ill-conditioned in float32).");
     }
 
     urdf::Inertial next;
@@ -1505,8 +1638,33 @@ OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::s
         changed = res.applied();
     }
 
-    return OpResult<ComputeInertiaResult>::Success(ComputeInertiaResult{computed, mass, apply},
-                                                   changed);
+    ComputeInertiaResult out_res;
+    out_res.inertial = computed;
+    out_res.mass = mass;
+    out_res.applied = apply;
+    out_res.used_indices = indices;
+    out_res.weighting = has_fractions ? "mass_fractions" : "volume";
+    std::vector<std::string> warnings;
+    if (computed.has_overlap) {
+        const char* prefix =
+            computed.overlap_is_approximate
+                ? "Selected geometries may overlap (cylinders/meshes use OBB bounds)"
+                : "Selected geometries overlap";
+        warnings.push_back(fmt::format(
+            "{}; additive parallel-axis inertia double-counts overlapping volume. For exact mass "
+            "properties, use a closed mesh representing the solid, a non-overlapping "
+            "decomposition, or analytical inertial values (fit-collision fits a single visual and "
+            "produces a bounding approximation).",
+            prefix));
+    }
+    return OpResult<ComputeInertiaResult>::Success(std::move(out_res), changed,
+                                                   std::move(warnings));
+}
+
+OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::string& link_name,
+                                                  bool from_visual, size_t index, float mass,
+                                                  bool apply) {
+    return computeLinkInertia(ctx, link_name, from_visual, std::vector<size_t>{index}, mass, apply);
 }
 
 OpResult<FitCollisionResult> fitLinkCollision(EditContext& ctx, const std::string& link_name,
@@ -1578,9 +1736,8 @@ OpResult<FitCollisionResult> fitLinkCollision(EditContext& ctx, const std::strin
 
 OpResult<void> addMaterial(EditContext& ctx, urdf::Material material) {
     if (!ctx.robot) return OpResult<void>::Failure("no_robot", "No robot is loaded.");
-    if (material.name.empty()) {
-        return OpResult<void>::Failure("invalid_argument", "Material name cannot be empty.",
-                                       "name");
+    if (auto err = validatePersistedName(material.name, "name", "Material name")) {
+        return OpResult<void>::Failure(err->code, err->message, err->field);
     }
     if (material.rgba && !isValidRgba(*material.rgba)) {
         return OpResult<void>::Failure("invalid_argument",
@@ -1657,6 +1814,9 @@ OpResult<void> updateMaterial(EditContext& ctx, const std::string& name,
 OpResult<void> renameMaterial(EditContext& ctx, const std::string& old_name,
                               const std::string& new_name) {
     if (!ctx.robot) return OpResult<void>::Failure("no_robot", "No robot is loaded.");
+    if (auto err = validatePersistedName(new_name, "new_name", "Material name")) {
+        return OpResult<void>::Failure(err->code, err->message, err->field);
+    }
     auto cmd = std::make_shared<RenameMaterialCommand>(ctx.robot, old_name, new_name);
     const CommandResult res = runCommand(ctx, std::move(cmd));
     if (!res.ok()) return OpResult<void>::Failure(res.code, res.message);
@@ -1713,6 +1873,527 @@ OpResult<size_t> redoSteps(EditContext& ctx, size_t steps) {
         ++performed;
     }
     return OpResult<size_t>::Success(performed, performed > 0, std::move(warnings));
+}
+
+namespace {
+
+struct StrokeSeg {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+};
+
+// Minimal uppercase vector stroke font in normalized [0, 1] x [0, 1] coordinates (origin bottom-
+// left, +X right, +Y up). Returns false for unsupported characters.
+bool glyphStrokes(char ch, std::vector<StrokeSeg>& out) {
+    out.clear();
+    const char up = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    switch (up) {
+        case ' ':
+            return true;
+        case 'A':
+            out = {{0.0F, 0.0F, 0.5F, 1.0F}, {0.5F, 1.0F, 1.0F, 0.0F}, {0.2F, 0.4F, 0.8F, 0.4F}};
+            return true;
+        case 'B':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F},    {0.0F, 1.0F, 0.75F, 1.0F},
+                   {0.75F, 1.0F, 0.9F, 0.75F},  {0.9F, 0.75F, 0.75F, 0.52F},
+                   {0.0F, 0.52F, 0.75F, 0.52F}, {0.75F, 0.52F, 1.0F, 0.25F},
+                   {1.0F, 0.25F, 0.75F, 0.0F},  {0.75F, 0.0F, 0.0F, 0.0F}};
+            return true;
+        case 'C':
+            out = {{1.0F, 0.85F, 0.75F, 1.0F}, {0.75F, 1.0F, 0.25F, 1.0F},
+                   {0.25F, 1.0F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.0F, 0.25F},
+                   {0.0F, 0.25F, 0.25F, 0.0F}, {0.25F, 0.0F, 0.75F, 0.0F},
+                   {0.75F, 0.0F, 1.0F, 0.15F}};
+            return true;
+        case 'D':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.65F, 1.0F}, {0.65F, 1.0F, 1.0F, 0.7F},
+                   {1.0F, 0.7F, 1.0F, 0.3F}, {1.0F, 0.3F, 0.65F, 0.0F}, {0.65F, 0.0F, 0.0F, 0.0F}};
+            return true;
+        case 'E':
+            out = {{1.0F, 1.0F, 0.0F, 1.0F},
+                   {0.0F, 1.0F, 0.0F, 0.0F},
+                   {0.0F, 0.0F, 1.0F, 0.0F},
+                   {0.0F, 0.52F, 0.75F, 0.52F}};
+            return true;
+        case 'F':
+            out = {{1.0F, 1.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.52F, 0.75F, 0.52F}};
+            return true;
+        case 'G':
+            out = {{1.0F, 0.85F, 0.75F, 1.0F}, {0.75F, 1.0F, 0.25F, 1.0F},
+                   {0.25F, 1.0F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.0F, 0.25F},
+                   {0.0F, 0.25F, 0.25F, 0.0F}, {0.25F, 0.0F, 0.85F, 0.0F},
+                   {0.85F, 0.0F, 1.0F, 0.25F}, {1.0F, 0.25F, 1.0F, 0.45F},
+                   {1.0F, 0.45F, 0.55F, 0.45F}};
+            return true;
+        case 'H':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F}, {1.0F, 0.0F, 1.0F, 1.0F}, {0.0F, 0.5F, 1.0F, 0.5F}};
+            return true;
+        case 'I':
+            out = {{0.2F, 1.0F, 0.8F, 1.0F}, {0.5F, 0.0F, 0.5F, 1.0F}, {0.2F, 0.0F, 0.8F, 0.0F}};
+            return true;
+        case 'J':
+            out = {{0.2F, 1.0F, 1.0F, 1.0F},
+                   {0.75F, 1.0F, 0.75F, 0.25F},
+                   {0.75F, 0.25F, 0.5F, 0.0F},
+                   {0.5F, 0.0F, 0.2F, 0.0F},
+                   {0.2F, 0.0F, 0.0F, 0.25F}};
+            return true;
+        case 'K':
+            out = {
+                {0.0F, 0.0F, 0.0F, 1.0F}, {1.0F, 1.0F, 0.0F, 0.45F}, {0.25F, 0.5875F, 1.0F, 0.0F}};
+            return true;
+        case 'L':
+            out = {{0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, 0.0F}};
+            return true;
+        case 'M':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F},
+                   {0.0F, 1.0F, 0.5F, 0.35F},
+                   {0.5F, 0.35F, 1.0F, 1.0F},
+                   {1.0F, 1.0F, 1.0F, 0.0F}};
+            return true;
+        case 'N':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 1.0F, 0.0F}, {1.0F, 0.0F, 1.0F, 1.0F}};
+            return true;
+        case 'O':
+            out = {{0.25F, 1.0F, 0.75F, 1.0F}, {0.75F, 1.0F, 1.0F, 0.75F},
+                   {1.0F, 0.75F, 1.0F, 0.25F}, {1.0F, 0.25F, 0.75F, 0.0F},
+                   {0.75F, 0.0F, 0.25F, 0.0F}, {0.25F, 0.0F, 0.0F, 0.25F},
+                   {0.0F, 0.25F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.25F, 1.0F}};
+            return true;
+        case 'P':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F},
+                   {0.0F, 1.0F, 0.75F, 1.0F},
+                   {0.75F, 1.0F, 1.0F, 0.75F},
+                   {1.0F, 0.75F, 0.75F, 0.5F},
+                   {0.75F, 0.5F, 0.0F, 0.5F}};
+            return true;
+        case 'Q':
+            out = {
+                {0.25F, 1.0F, 0.75F, 1.0F}, {0.75F, 1.0F, 1.0F, 0.75F}, {1.0F, 0.75F, 1.0F, 0.25F},
+                {1.0F, 0.25F, 0.75F, 0.0F}, {0.75F, 0.0F, 0.25F, 0.0F}, {0.25F, 0.0F, 0.0F, 0.25F},
+                {0.0F, 0.25F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.25F, 1.0F}, {0.6F, 0.3F, 1.0F, 0.0F}};
+            return true;
+        case 'R':
+            out = {{0.0F, 0.0F, 0.0F, 1.0F},   {0.0F, 1.0F, 0.75F, 1.0F},
+                   {0.75F, 1.0F, 1.0F, 0.75F}, {1.0F, 0.75F, 0.75F, 0.5F},
+                   {0.75F, 0.5F, 0.0F, 0.5F},  {0.5F, 0.5F, 1.0F, 0.0F}};
+            return true;
+        case 'S':
+            out = {{1.0F, 0.85F, 0.75F, 1.0F},   {0.75F, 1.0F, 0.25F, 1.0F},
+                   {0.25F, 1.0F, 0.0F, 0.78F},   {0.0F, 0.78F, 0.25F, 0.55F},
+                   {0.25F, 0.55F, 0.75F, 0.45F}, {0.75F, 0.45F, 1.0F, 0.22F},
+                   {1.0F, 0.22F, 0.75F, 0.0F},   {0.75F, 0.0F, 0.25F, 0.0F},
+                   {0.25F, 0.0F, 0.0F, 0.15F}};
+            return true;
+        case 'T':
+            out = {{0.0F, 1.0F, 1.0F, 1.0F}, {0.5F, 1.0F, 0.5F, 0.0F}};
+            return true;
+        case 'U':
+            out = {{0.0F, 1.0F, 0.0F, 0.25F},
+                   {0.0F, 0.25F, 0.25F, 0.0F},
+                   {0.25F, 0.0F, 0.75F, 0.0F},
+                   {0.75F, 0.0F, 1.0F, 0.25F},
+                   {1.0F, 0.25F, 1.0F, 1.0F}};
+            return true;
+        case 'V':
+            out = {{0.0F, 1.0F, 0.5F, 0.0F}, {0.5F, 0.0F, 1.0F, 1.0F}};
+            return true;
+        case 'W':
+            out = {{0.0F, 1.0F, 0.2F, 0.0F},
+                   {0.2F, 0.0F, 0.5F, 0.6F},
+                   {0.5F, 0.6F, 0.8F, 0.0F},
+                   {0.8F, 0.0F, 1.0F, 1.0F}};
+            return true;
+        case 'X':
+            out = {{0.0F, 1.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F, 1.0F}};
+            return true;
+        case 'Y':
+            out = {{0.0F, 1.0F, 0.5F, 0.5F}, {1.0F, 1.0F, 0.5F, 0.5F}, {0.5F, 0.5F, 0.5F, 0.0F}};
+            return true;
+        case 'Z':
+            out = {{0.0F, 1.0F, 1.0F, 1.0F}, {1.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, 0.0F}};
+            return true;
+        case '0':
+            out = {
+                {0.25F, 1.0F, 0.75F, 1.0F}, {0.75F, 1.0F, 1.0F, 0.75F}, {1.0F, 0.75F, 1.0F, 0.25F},
+                {1.0F, 0.25F, 0.75F, 0.0F}, {0.75F, 0.0F, 0.25F, 0.0F}, {0.25F, 0.0F, 0.0F, 0.25F},
+                {0.0F, 0.25F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.25F, 1.0F}, {0.15F, 0.2F, 0.85F, 0.8F}};
+            return true;
+        case '1':
+            out = {{0.2F, 0.78F, 0.5F, 1.0F}, {0.5F, 1.0F, 0.5F, 0.0F}, {0.2F, 0.0F, 0.8F, 0.0F}};
+            return true;
+        case '2':
+            out = {{0.0F, 0.8F, 0.25F, 1.0F},
+                   {0.25F, 1.0F, 0.75F, 1.0F},
+                   {0.75F, 1.0F, 1.0F, 0.75F},
+                   {1.0F, 0.75F, 0.0F, 0.0F},
+                   {0.0F, 0.0F, 1.0F, 0.0F}};
+            return true;
+        case '3':
+            out = {{0.0F, 1.0F, 0.8F, 1.0F},    {0.8F, 1.0F, 1.0F, 0.75F},
+                   {1.0F, 0.75F, 0.75F, 0.52F}, {0.3F, 0.52F, 0.75F, 0.52F},
+                   {0.75F, 0.52F, 1.0F, 0.25F}, {1.0F, 0.25F, 0.75F, 0.0F},
+                   {0.75F, 0.0F, 0.0F, 0.0F}};
+            return true;
+        case '4':
+            out = {
+                {0.75F, 0.0F, 0.75F, 1.0F}, {0.75F, 1.0F, 0.0F, 0.35F}, {0.0F, 0.35F, 1.0F, 0.35F}};
+            return true;
+        case '5':
+            out = {{1.0F, 1.0F, 0.0F, 1.0F},    {0.0F, 1.0F, 0.0F, 0.55F},
+                   {0.0F, 0.55F, 0.75F, 0.55F}, {0.75F, 0.55F, 1.0F, 0.3F},
+                   {1.0F, 0.3F, 0.75F, 0.0F},   {0.75F, 0.0F, 0.0F, 0.0F}};
+            return true;
+        case '6':
+            out = {{0.85F, 1.0F, 0.25F, 1.0F},  {0.25F, 1.0F, 0.0F, 0.7F},
+                   {0.0F, 0.7F, 0.0F, 0.25F},   {0.0F, 0.25F, 0.25F, 0.0F},
+                   {0.25F, 0.0F, 0.75F, 0.0F},  {0.75F, 0.0F, 1.0F, 0.25F},
+                   {1.0F, 0.25F, 0.75F, 0.52F}, {0.75F, 0.52F, 0.0F, 0.52F}};
+            return true;
+        case '7':
+            out = {{0.0F, 1.0F, 1.0F, 1.0F}, {1.0F, 1.0F, 0.35F, 0.0F}};
+            return true;
+        case '8':
+            out = {{0.25F, 1.0F, 0.75F, 1.0F},  {0.75F, 1.0F, 1.0F, 0.75F},
+                   {1.0F, 0.75F, 0.75F, 0.52F}, {0.75F, 0.52F, 0.25F, 0.52F},
+                   {0.25F, 0.52F, 0.0F, 0.75F}, {0.0F, 0.75F, 0.25F, 1.0F},
+                   {0.25F, 0.52F, 0.0F, 0.25F}, {0.0F, 0.25F, 0.25F, 0.0F},
+                   {0.25F, 0.0F, 0.75F, 0.0F},  {0.75F, 0.0F, 1.0F, 0.25F},
+                   {1.0F, 0.25F, 0.75F, 0.52F}};
+            return true;
+        case '9':
+            out = {{0.15F, 0.0F, 0.75F, 0.0F},  {0.75F, 0.0F, 1.0F, 0.3F},
+                   {1.0F, 0.3F, 1.0F, 0.75F},   {1.0F, 0.75F, 0.75F, 1.0F},
+                   {0.75F, 1.0F, 0.25F, 1.0F},  {0.25F, 1.0F, 0.0F, 0.75F},
+                   {0.0F, 0.75F, 0.25F, 0.48F}, {0.25F, 0.48F, 1.0F, 0.48F}};
+            return true;
+        case '-':
+            out = {{0.15F, 0.5F, 0.85F, 0.5F}};
+            return true;
+        case '_':
+            out = {{0.0F, 0.0F, 1.0F, 0.0F}};
+            return true;
+        case '.':
+            out = {{0.45F, 0.05F, 0.55F, 0.05F}};
+            return true;
+        case ':':
+            out = {{0.45F, 0.28F, 0.55F, 0.28F}, {0.45F, 0.72F, 0.55F, 0.72F}};
+            return true;
+        case '/':
+            out = {{0.1F, 0.0F, 0.9F, 1.0F}};
+            return true;
+        case '+':
+            out = {{0.1F, 0.5F, 0.9F, 0.5F}, {0.5F, 0.15F, 0.5F, 0.85F}};
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ExpandedPart {
+    urdf::Origin origin;
+    urdf::Geometry geometry;
+};
+
+OpResult<std::vector<ExpandedPart>> expandCapsule(const CompoundShapeSpec& spec) {
+    if (!isPositiveFinite(spec.radius)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Capsule 'radius' must be a positive finite number.",
+            "shape.radius");
+    }
+    if (!isPositiveFinite(spec.length)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Capsule 'length' must be a positive finite number.",
+            "shape.length");
+    }
+    const float half_l = spec.length * 0.5F;
+    std::vector<ExpandedPart> parts;
+    parts.reserve(3);
+    parts.push_back({urdf::Origin(), urdf::Geometry(urdf::Cylinder(spec.radius, spec.length))});
+    parts.push_back({urdf::Origin({0.0F, 0.0F, half_l}, Vector3Zero()),
+                     urdf::Geometry(urdf::Sphere(spec.radius))});
+    parts.push_back({urdf::Origin({0.0F, 0.0F, -half_l}, Vector3Zero()),
+                     urdf::Geometry(urdf::Sphere(spec.radius))});
+    return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
+}
+
+OpResult<std::vector<ExpandedPart>> expandRoundedBox(const CompoundShapeSpec& spec) {
+    if (!isPositiveFinite(spec.size.x) || !isPositiveFinite(spec.size.y) ||
+        !isPositiveFinite(spec.size.z)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Rounded box 'size' must have positive finite components.",
+            "shape.size");
+    }
+    const float min_dim = std::min({spec.size.x, spec.size.y, spec.size.z});
+    const float r = spec.radius;
+    const float ix = spec.size.x - 2.0F * r;
+    const float iy = spec.size.y - 2.0F * r;
+    const float iz = spec.size.z - 2.0F * r;
+    if (!isPositiveFinite(r) || !(2.0F * r < min_dim) || !isPositiveFinite(ix) ||
+        !isPositiveFinite(iy) || !isPositiveFinite(iz)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            "Rounded box 'radius' must be positive and strictly less than half the smallest "
+            "dimension.",
+            "shape.radius");
+    }
+    const float hx = ix * 0.5F;
+    const float hy = iy * 0.5F;
+    const float hz = iz * 0.5F;
+    std::vector<ExpandedPart> parts;
+    parts.reserve(23);
+    // 3 overlapping core boxes spanning the full outer dimensions along each axis.
+    parts.push_back({urdf::Origin(), urdf::Geometry(urdf::Box({ix, iy, spec.size.z}))});
+    parts.push_back({urdf::Origin(), urdf::Geometry(urdf::Box({ix, spec.size.y, iz}))});
+    parts.push_back({urdf::Origin(), urdf::Geometry(urdf::Box({spec.size.x, iy, iz}))});
+    // 12 edge cylinders (4 along Z, 4 along Y, 4 along X).
+    const float signs[2] = {-1.0F, 1.0F};
+    for (float sx : signs) {
+        for (float sy : signs) {
+            parts.push_back({urdf::Origin({sx * hx, sy * hy, 0.0F}, Vector3Zero()),
+                             urdf::Geometry(urdf::Cylinder(r, iz))});
+        }
+    }
+    for (float sx : signs) {
+        for (float sz : signs) {
+            parts.push_back({urdf::Origin({sx * hx, 0.0F, sz * hz}, {PI * 0.5F, 0.0F, 0.0F}),
+                             urdf::Geometry(urdf::Cylinder(r, iy))});
+        }
+    }
+    for (float sy : signs) {
+        for (float sz : signs) {
+            parts.push_back({urdf::Origin({0.0F, sy * hy, sz * hz}, {0.0F, PI * 0.5F, 0.0F}),
+                             urdf::Geometry(urdf::Cylinder(r, ix))});
+        }
+    }
+    // 8 corner spheres.
+    for (float sx : signs) {
+        for (float sy : signs) {
+            for (float sz : signs) {
+                parts.push_back({urdf::Origin({sx * hx, sy * hy, sz * hz}, Vector3Zero()),
+                                 urdf::Geometry(urdf::Sphere(r))});
+            }
+        }
+    }
+    return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
+}
+
+OpResult<std::vector<ExpandedPart>> expandLabel(const CompoundShapeSpec& spec) {
+    if (spec.text.empty() || spec.text.size() > kMaxLabelChars) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            fmt::format("Label 'text' must be 1..{} characters.", kMaxLabelChars), "shape.text");
+    }
+    if (!isPositiveFinite(spec.height)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Label 'height' must be a positive finite number.", "shape.height");
+    }
+    if (!isPositiveFinite(spec.thickness)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Label 'thickness' must be a positive finite number.",
+            "shape.thickness");
+    }
+    const float sw = spec.stroke_width ? *spec.stroke_width : (spec.height * 0.14F);
+    if (!isPositiveFinite(sw) || sw > spec.height * 0.5F) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            "Label 'stroke_width' must be positive and at most half of 'height'.",
+            "shape.stroke_width");
+    }
+    if (spec.align != "left" && spec.align != "center" && spec.align != "right") {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Label 'align' must be 'left', 'center', or 'right'.",
+            "shape.align");
+    }
+
+    const float char_w = spec.height * 0.62F;
+    const float gap = spec.height * 0.18F;
+    const float advance = char_w + gap;
+    const float total_w = static_cast<float>(spec.text.size()) * advance - gap;
+    if (!isPositiveFinite(total_w)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Label dimensions overflow finite float range.", "shape.height");
+    }
+    const float x_start = (spec.align == "left")     ? 0.0F
+                          : (spec.align == "center") ? (-0.5F * total_w)
+                                                     : (-total_w);
+    const float y_base = -0.5F * spec.height;
+
+    std::vector<ExpandedPart> parts;
+    std::vector<StrokeSeg> segs;
+    for (size_t ci = 0; ci < spec.text.size(); ++ci) {
+        if (!glyphStrokes(spec.text[ci], segs)) {
+            const unsigned char uch = static_cast<unsigned char>(spec.text[ci]);
+            const std::string repr = (uch >= 32 && uch <= 126)
+                                         ? fmt::format("'{}'", spec.text[ci])
+                                         : fmt::format("0x{:02X}", static_cast<unsigned>(uch));
+            return OpResult<std::vector<ExpandedPart>>::Failure(
+                "invalid_argument",
+                fmt::format("Unsupported label character {} at index {} (supported: A-Z, 0-9, "
+                            "space, - _ . : / +).",
+                            repr, ci),
+                "shape.text");
+        }
+        const float cx = x_start + static_cast<float>(ci) * advance;
+        for (const StrokeSeg& s : segs) {
+            const float x0 = cx + s.x0 * char_w;
+            const float y0 = y_base + s.y0 * spec.height;
+            const float x1 = cx + s.x1 * char_w;
+            const float y1 = y_base + s.y1 * spec.height;
+            const float dx = x1 - x0;
+            const float dy = y1 - y0;
+            const float len = std::hypot(dx, dy);
+            const float yaw = std::atan2(dy, dx);
+            const float box_len = len + sw;
+            const urdf::Origin seg_origin({0.5F * (x0 + x1), 0.5F * (y0 + y1), 0.0F},
+                                          {0.0F, 0.0F, yaw});
+            if (!isPositiveFinite(box_len) || !isFiniteOrigin(seg_origin)) {
+                return OpResult<std::vector<ExpandedPart>>::Failure(
+                    "invalid_argument", "Label geometry overflows finite float range.",
+                    "shape.height");
+            }
+            parts.push_back({seg_origin, urdf::Geometry(urdf::Box({box_len, sw, spec.thickness}))});
+            if (parts.size() > kMaxLabelPrimitives) {
+                return OpResult<std::vector<ExpandedPart>>::Failure(
+                    "invalid_argument",
+                    fmt::format("Label exceeds maximum of {} primitives.", kMaxLabelPrimitives),
+                    "shape.text");
+            }
+        }
+    }
+    if (parts.empty()) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Label 'text' must contain at least one visible character.",
+            "shape.text");
+    }
+    return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
+}
+
+}  // namespace
+
+OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::string& link_name,
+                                              const CompoundShapeSpec& spec,
+                                              const std::string& target,
+                                              const std::optional<urdf::Origin>& origin,
+                                              const std::optional<std::string>& material_name,
+                                              const std::string& name_prefix) {
+    if (!ctx.robot) {
+        return OpResult<AddCompoundResult>::Failure("no_robot", "No robot is loaded.");
+    }
+    if (target != "visual" && target != "collision" && target != "both") {
+        return OpResult<AddCompoundResult>::Failure(
+            "invalid_argument", "'target' must be 'visual', 'collision', or 'both'.", "target");
+    }
+    if (spec.kind == CompoundShapeSpec::Kind::kLabel && target != "visual") {
+        return OpResult<AddCompoundResult>::Failure(
+            "invalid_argument", "'label' compound shape only supports target='visual'.", "target");
+    }
+    if (target == "collision" && material_name.has_value()) {
+        return OpResult<AddCompoundResult>::Failure(
+            "invalid_argument", "'material' cannot be set when target is 'collision'.", "material");
+    }
+    if (auto err = validatePersistedName(name_prefix, "name_prefix", "'name_prefix'",
+                                         /*allow_empty=*/true, kMaxCompoundNamePrefixBytes)) {
+        return OpResult<AddCompoundResult>::Failure(err->code, err->message, err->field);
+    }
+    if (material_name.has_value()) {
+        if (auto err = validatePersistedName(*material_name, "material", "'material'",
+                                             /*allow_empty=*/false, kMaxPersistedNameBytes)) {
+            return OpResult<AddCompoundResult>::Failure(err->code, err->message, err->field);
+        }
+        if (ctx.robot->getMaterials().count(*material_name) == 0) {
+            return OpResult<AddCompoundResult>::Failure(
+                "not_found",
+                fmt::format("Material '{}' does not exist. Add it first with 'material-add'.",
+                            *material_name),
+                "material");
+        }
+    }
+    if (origin && !isFiniteOrigin(*origin)) {
+        return OpResult<AddCompoundResult>::Failure(
+            "invalid_argument", "'origin' must contain finite xyz and rpy values.", "origin");
+    }
+
+    auto found = findLinkStrict(*ctx.robot, link_name);
+    if (!found.value) {
+        return OpResult<AddCompoundResult>::Failure(found.error.code, found.error.message, "link");
+    }
+    const urdf::LinkNodePtr& link = *found.value;
+
+    OpResult<std::vector<ExpandedPart>> expanded =
+        (spec.kind == CompoundShapeSpec::Kind::kCapsule)      ? expandCapsule(spec)
+        : (spec.kind == CompoundShapeSpec::Kind::kRoundedBox) ? expandRoundedBox(spec)
+                                                              : expandLabel(spec);
+    if (!expanded.ok || !expanded.value) {
+        return OpResult<AddCompoundResult>::Failure(expanded.error.code, expanded.error.message,
+                                                    expanded.error.field);
+    }
+    const std::vector<ExpandedPart>& parts = *expanded.value;
+
+    const Matrix outer_mat = origin ? origin->toMatrix() : MatrixIdentity();
+    const bool has_outer = origin.has_value();
+
+    const size_t base_vis = link->link.visual.size();
+    const size_t base_col = link->link.collision.size();
+    const bool add_vis = (target == "visual" || target == "both");
+    const bool add_col = (target == "collision" || target == "both");
+
+    LinkPatch patch;
+    if (add_vis) patch.visuals.reserve(parts.size());
+    if (add_col) patch.collisions.reserve(parts.size());
+
+    for (size_t i = 0; i < parts.size(); ++i) {
+        urdf::Origin final_origin = parts[i].origin;
+        if (has_outer) {
+            const Matrix combined = matMul(outer_mat, parts[i].origin.toMatrix());
+            final_origin = urdf::Origin(urdf::PosFromMatrix(combined), urdf::MatrixToXYZ(combined));
+            if (!isFiniteOrigin(final_origin)) {
+                return OpResult<AddCompoundResult>::Failure(
+                    "invalid_argument",
+                    "Compound primitive transform overflows finite float range.", "origin");
+            }
+        }
+        const std::optional<std::string> part_name =
+            name_prefix.empty() ? std::nullopt
+                                : std::optional<std::string>(fmt::format("{}_{}", name_prefix, i));
+        if (add_vis) {
+            VisualPatchOp vop;
+            vop.kind = VisualPatchOp::Kind::kAppend;
+            if (part_name) vop.name = OptionalPatch<std::string>::Set(*part_name);
+            vop.origin = OptionalPatch<urdf::Origin>::Set(final_origin);
+            vop.geometry = parts[i].geometry;
+            if (material_name) vop.material_name = OptionalPatch<std::string>::Set(*material_name);
+            patch.visuals.push_back(std::move(vop));
+        }
+        if (add_col) {
+            CollisionPatchOp cop;
+            cop.kind = CollisionPatchOp::Kind::kAppend;
+            if (part_name) cop.name = OptionalPatch<std::string>::Set(*part_name);
+            cop.origin = OptionalPatch<urdf::Origin>::Set(final_origin);
+            cop.geometry = parts[i].geometry;
+            patch.collisions.push_back(std::move(cop));
+        }
+    }
+
+    auto upd = updateLink(ctx, link_name, patch);
+    if (!upd.ok) {
+        return OpResult<AddCompoundResult>::Failure(upd.error.code, upd.error.message,
+                                                    upd.error.field);
+    }
+
+    AddCompoundResult out_res;
+    out_res.primitive_count = parts.size();
+    if (add_vis) {
+        out_res.visual_indices.reserve(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) out_res.visual_indices.push_back(base_vis + i);
+    }
+    if (add_col) {
+        out_res.collision_indices.reserve(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) out_res.collision_indices.push_back(base_col + i);
+    }
+    return OpResult<AddCompoundResult>::Success(std::move(out_res), upd.changed);
 }
 
 }  // namespace ops

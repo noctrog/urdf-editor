@@ -1,4 +1,5 @@
 #include <command.h>
+#include <editor_utils.h>
 #include <fmt/format.h>
 #include <import_mesh.h>
 #include <robot.h>
@@ -180,6 +181,51 @@ std::optional<CommandResult> validateAttachingSubtreeMimics(
     return validateMimicGraph(base_q, mimics, cycle_message);
 }
 
+// Validates every persisted identifier in a detached subtree before GPU setup or attachment.
+std::optional<CommandResult> validateSubtreePersistedNames(const urdf::JointNodePtr& root_joint) {
+    if (!root_joint) return std::nullopt;
+    std::function<std::optional<CommandResult>(const urdf::JointNodePtr&)> check =
+        [&](const urdf::JointNodePtr& jn) -> std::optional<CommandResult> {
+        if (!jn) return std::nullopt;
+        if (auto msg = editor::validatePersistedNameError(jn->joint.name, "Generated joint name")) {
+            return CommandResult::Rejected("invalid_argument", *msg);
+        }
+        if (jn->child) {
+            if (auto msg = editor::validatePersistedNameError(jn->child->link.name,
+                                                              "Generated link name")) {
+                return CommandResult::Rejected("invalid_argument", *msg);
+            }
+            for (const auto& vis : jn->child->link.visual) {
+                if (vis.name) {
+                    if (auto msg = editor::validatePersistedNameError(
+                            *vis.name, "Generated visual name", /*allow_empty=*/true)) {
+                        return CommandResult::Rejected("invalid_argument", *msg);
+                    }
+                }
+                if (vis.material_name) {
+                    if (auto msg = editor::validatePersistedNameError(
+                            *vis.material_name, "Generated visual material name")) {
+                        return CommandResult::Rejected("invalid_argument", *msg);
+                    }
+                }
+            }
+            for (const auto& col : jn->child->link.collision) {
+                if (col.name) {
+                    if (auto msg = editor::validatePersistedNameError(
+                            *col.name, "Generated collision name", /*allow_empty=*/true)) {
+                        return CommandResult::Rejected("invalid_argument", *msg);
+                    }
+                }
+            }
+            for (const auto& child_j : jn->child->children) {
+                if (auto err = check(child_j)) return err;
+            }
+        }
+        return std::nullopt;
+    };
+    return check(root_joint);
+}
+
 // Returns base or a numbered "base_N" variant not present in existing.
 std::string makeUniqueName(const std::string& base, const std::set<std::string>& existing) {
     if (existing.count(base) == 0) return base;
@@ -241,10 +287,14 @@ CommandResult CompoundCommand::execute() {
     applied_indices_.clear();
     applied_indices_.reserve(commands_.size());
     auto rollback = [&]() {
+        const bool had_applied = !applied_indices_.empty();
         for (auto it = applied_indices_.rbegin(); it != applied_indices_.rend(); ++it) {
             commands_[*it]->undo();
         }
         applied_indices_.clear();
+        if (had_applied && post_action_) {
+            post_action_();
+        }
     };
     try {
         for (size_t i = 0; i < commands_.size(); ++i) {
@@ -727,11 +777,13 @@ void ChangeGeometryCommand::undo() { (void)applyGeometry(old_geometry_, /*valida
 
 CreateVisualCommand::CreateVisualCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
                                          const Shader& shader,
-                                         std::optional<urdf::Visual> initial_visual)
+                                         std::optional<urdf::Visual> initial_visual,
+                                         bool defer_refresh)
     : link_(std::move(link)),
       robot_(std::move(robot)),
       shader_(shader),
-      initial_visual_(std::move(initial_visual)) {}
+      initial_visual_(std::move(initial_visual)),
+      defer_refresh_(defer_refresh) {}
 
 CommandResult CreateVisualCommand::execute() {
     if (!link_) {
@@ -749,13 +801,13 @@ CommandResult CreateVisualCommand::execute() {
         OwnedModel model = urdf::generateGeometryModel(saved_visual_->geometry, /*is_visual=*/true);
         applyShaderToModel(model.raw(), shader_);
         link_->appendVisual(*saved_visual_, std::move(model));
-        if (robot_) {
+        if (!defer_refresh_ && robot_) {
             robot_->updateMaterial(link_);
         }
     } else {
         link_->appendVisualData(*saved_visual_);
     }
-    if (robot_) {
+    if (!defer_refresh_ && robot_) {
         robot_->forwardKinematics();
     }
     return CommandResult::Applied();
@@ -765,7 +817,7 @@ void CreateVisualCommand::undo() {
     if (!link_ || link_->link.visual.empty()) return;
     saved_visual_ = link_->link.visual.back();
     link_->deleteVisual(static_cast<int>(link_->link.visual.size()) - 1);
-    if (robot_) robot_->forwardKinematics();
+    if (!defer_refresh_ && robot_) robot_->forwardKinematics();
 }
 
 DeleteVisualCommand::DeleteVisualCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot,
@@ -811,10 +863,12 @@ void DeleteVisualCommand::undo() {
 }
 
 AddCollisionCommand::AddCollisionCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
-                                         std::optional<urdf::Collision> initial_collision)
+                                         std::optional<urdf::Collision> initial_collision,
+                                         bool defer_refresh)
     : link_(std::move(link)),
       robot_(std::move(robot)),
-      initial_collision_(std::move(initial_collision)) {}
+      initial_collision_(std::move(initial_collision)),
+      defer_refresh_(defer_refresh) {}
 
 CommandResult AddCollisionCommand::execute() {
     if (!link_) {
@@ -835,7 +889,7 @@ CommandResult AddCollisionCommand::execute() {
     } else {
         link_->appendCollisionData(*saved_collision_);
     }
-    if (robot_) robot_->forwardKinematics();
+    if (!defer_refresh_ && robot_) robot_->forwardKinematics();
     return CommandResult::Applied();
 }
 
@@ -843,7 +897,7 @@ void AddCollisionCommand::undo() {
     if (!link_ || link_->link.collision.empty()) return;
     saved_collision_ = link_->link.collision.back();
     link_->deleteCollision(static_cast<int>(link_->link.collision.size()) - 1);
-    if (robot_) robot_->forwardKinematics();
+    if (!defer_refresh_ && robot_) robot_->forwardKinematics();
 }
 
 DeleteCollisionCommand::DeleteCollisionCommand(urdf::LinkNodePtr link, int i, urdf::RobotPtr robot)
@@ -1258,6 +1312,9 @@ CommandResult AttachSubtreeCommand::execute() {
         urdf::SubtreeCloneResult built = buildSubtree(source_, attach_parent_, robot_);
         if (!built.joint) {
             return CommandResult::Rejected("invalid_argument", "Failed to build cloned subtree.");
+        }
+        if (auto err = validateSubtreePersistedNames(built.joint)) {
+            return *err;
         }
         if (auto err = validateAttachingSubtreeMimics(
                 *robot_, built.joint,

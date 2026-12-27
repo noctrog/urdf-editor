@@ -132,40 +132,99 @@ void forEachScaledVertex(const std::vector<::Mesh>& meshes, Vector3 scale, Fn&& 
     }
 }
 
-// Rotates a 3x3 symmetric inertia tensor by rotation matrix R: I' = R * I * R^T.
-Inertia rotateInertia(const Inertia& inertia, const Matrix& rot) {
+// Double-precision mass properties accumulated before final float32 narrowing and physical check.
+struct DoubleInertial {
+    bool valid = false;
+    double volume = 0.0;
+    double com[3] = {0.0, 0.0, 0.0};
+    double com_scale[3] = {0.0, 0.0, 0.0};
+    double I[3][3] = {};
+    LocalBounds local_bounds;
+};
+
+// Rotates a 3x3 symmetric double inertia tensor by Rz(yaw)*Ry(pitch)*Rx(roll): I' = R * I * R^T,
+// and applies the rigid origin transform to com in double precision.
+void applyOriginToDoubleInertial(DoubleInertial& d, const Origin& origin) {
+    const double cr = std::cos(static_cast<double>(origin.rpy.x));
+    const double sr = std::sin(static_cast<double>(origin.rpy.x));
+    const double cp = std::cos(static_cast<double>(origin.rpy.y));
+    const double sp = std::sin(static_cast<double>(origin.rpy.y));
+    const double cy = std::cos(static_cast<double>(origin.rpy.z));
+    const double sy = std::sin(static_cast<double>(origin.rpy.z));
     const double r[3][3] = {
-        {rot.m0, rot.m4, rot.m8},
-        {rot.m1, rot.m5, rot.m9},
-        {rot.m2, rot.m6, rot.m10},
+        {cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr},
+        {sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr},
+        {-sp, cp * sr, cp * cr},
     };
-    const double I[3][3] = {
-        {inertia.ixx, inertia.ixy, inertia.ixz},
-        {inertia.ixy, inertia.iyy, inertia.iyz},
-        {inertia.ixz, inertia.iyz, inertia.izz},
-    };
+
+    const double old_com[3] = {d.com[0], d.com[1], d.com[2]};
+    const double tx[3] = {origin.xyz.x, origin.xyz.y, origin.xyz.z};
+    for (int i = 0; i < 3; ++i) {
+        const double rot_c = r[i][0] * old_com[0] + r[i][1] * old_com[1] + r[i][2] * old_com[2];
+        d.com[i] = rot_c + tx[i];
+        d.com_scale[i] = std::max({d.com_scale[i], std::abs(rot_c), std::abs(tx[i])});
+    }
+
     double out[3][3] = {};
     for (int i = 0; i < 3; ++i) {
         for (int j = i; j < 3; ++j) {
             double sum = 0.0;
             for (int a = 0; a < 3; ++a) {
                 for (int b = 0; b < 3; ++b) {
-                    sum += r[i][a] * I[a][b] * r[j][b];
+                    sum += r[i][a] * d.I[a][b] * r[j][b];
                 }
             }
             out[i][j] = sum;
             out[j][i] = sum;
         }
     }
-    const double trace = std::abs(out[0][0]) + std::abs(out[1][1]) + std::abs(out[2][2]);
-    const double off_eps = 1e-12 * std::max(trace, 1.0);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            d.I[i][j] = out[i][j];
+        }
+    }
+}
+
+ComputedInertial finalizeDoubleInertial(const DoubleInertial& d) {
+    if (!d.valid || !std::isfinite(d.volume) || !(d.volume > 0.0)) return ComputedInertial{};
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(d.com[i])) return ComputedInertial{};
+        for (int j = 0; j < 3; ++j) {
+            if (!std::isfinite(d.I[i][j])) return ComputedInertial{};
+        }
+    }
+    if (!(d.I[0][0] > 0.0) || !(d.I[1][1] > 0.0) || !(d.I[2][2] > 0.0)) return ComputedInertial{};
+
+    const double trace = d.I[0][0] + d.I[1][1] + d.I[2][2];
+    const double off_eps = 1e-12 * trace;
+    auto cleanComAxis = [](double v, double axis_scale) {
+        return (std::abs(v) < 1e-12 * axis_scale) ? 0.0F : static_cast<float>(v);
+    };
     auto cleanOff = [off_eps](double v) {
         return (std::abs(v) < off_eps) ? 0.0F : static_cast<float>(v);
     };
-    return Inertia(static_cast<float>(out[0][0]), static_cast<float>(out[1][1]),
-                   static_cast<float>(out[2][2]), cleanOff(out[0][1]), cleanOff(out[0][2]),
-                   cleanOff(out[1][2]));
+
+    ComputedInertial result;
+    result.volume = static_cast<float>(d.volume);
+    result.center_of_mass = {cleanComAxis(d.com[0], d.com_scale[0]),
+                             cleanComAxis(d.com[1], d.com_scale[1]),
+                             cleanComAxis(d.com[2], d.com_scale[2])};
+    result.inertia = Inertia(static_cast<float>(d.I[0][0]), static_cast<float>(d.I[1][1]),
+                             static_cast<float>(d.I[2][2]), cleanOff(d.I[0][1]),
+                             cleanOff(d.I[0][2]), cleanOff(d.I[1][2]));
+    if (!isPositiveFinite(result.volume) || !isFiniteVec3(result.center_of_mass) ||
+        !isPhysicalInertia(result.inertia)) {
+        return ComputedInertial{};
+    }
+    result.valid = true;
+    return result;
 }
+
+DoubleInertial computeMeshInertiaDouble(double mass, const std::vector<::Mesh>& meshes,
+                                        Vector3 scale);
+DoubleInertial computeGeometryInertialDouble(double mass, const Geometry& geometry,
+                                             const std::optional<Origin>& geom_origin,
+                                             const Model* loaded_model);
 
 // Computes the axis-aligned local bounding box over all finite scaled vertices in meshes.
 LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 scale) {
@@ -184,14 +243,119 @@ LocalBounds computeMeshesLocalBounds(const std::vector<::Mesh>& meshes, Vector3 
     return out;
 }
 
-bool isFiniteComputedInertial(const ComputedInertial& c) {
-    return isPositiveFinite(c.volume) && isFiniteVec3(c.center_of_mass) &&
-           isPositiveFinite(c.inertia.ixx) && isPositiveFinite(c.inertia.iyy) &&
-           isPositiveFinite(c.inertia.izz) && std::isfinite(c.inertia.ixy) &&
-           std::isfinite(c.inertia.ixz) && std::isfinite(c.inertia.iyz);
+// Symmetric 3x3 Jacobi eigendecomposition of a stored Inertia tensor.
+// Writes principal moments into evals[0..2] and right-handed eigenvector columns (det == +1)
+// into evecs.
+void jacobiInertiaEigen(const Inertia& inertia, double evals[3], double evecs[3][3]) {
+    double a[3][3] = {
+        {inertia.ixx, inertia.ixy, inertia.ixz},
+        {inertia.ixy, inertia.iyy, inertia.iyz},
+        {inertia.ixz, inertia.iyz, inertia.izz},
+    };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            evecs[i][j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+
+    constexpr int kMaxSweeps = 32;
+    for (int iter = 0; iter < kMaxSweeps; ++iter) {
+        int p = 0;
+        int q = 1;
+        double max_off = std::abs(a[0][1]);
+        if (std::abs(a[0][2]) > max_off) {
+            max_off = std::abs(a[0][2]);
+            p = 0;
+            q = 2;
+        }
+        if (std::abs(a[1][2]) > max_off) {
+            max_off = std::abs(a[1][2]);
+            p = 1;
+            q = 2;
+        }
+        const double scale =
+            std::max({std::abs(a[0][0]), std::abs(a[1][1]), std::abs(a[2][2]), max_off});
+        if (scale == 0.0 || max_off <= 1e-12 * scale) break;
+
+        const double apq = a[p][q];
+        const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+
+        const double app = a[p][p];
+        const double aqq = a[q][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        for (int r = 0; r < 3; ++r) {
+            if (r != p && r != q) {
+                const double arp = a[r][p];
+                const double arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+            const double vrp = evecs[r][p];
+            const double vrq = evecs[r][q];
+            evecs[r][p] = c * vrp - s * vrq;
+            evecs[r][q] = s * vrp + c * vrq;
+        }
+    }
+    evals[0] = a[0][0];
+    evals[1] = a[1][1];
+    evals[2] = a[2][2];
 }
 
+struct PartOverlapSummary {
+    bool has_overlap = false;
+    bool is_approximate = false;
+};
+
+PartOverlapSummary analyzePartOverlaps(const std::vector<InertiaPartSpec>& parts,
+                                       const std::vector<DoubleInertial>& unit_parts);
+
 }  // namespace
+
+InertiaValidity classifyPhysicalInertia(const Inertia& inertia) {
+    if (!isPositiveFinite(inertia.ixx) || !isPositiveFinite(inertia.iyy) ||
+        !isPositiveFinite(inertia.izz) || !std::isfinite(inertia.ixy) ||
+        !std::isfinite(inertia.ixz) || !std::isfinite(inertia.iyz)) {
+        return InertiaValidity::kNotPositiveDefinite;
+    }
+    const double ixx = inertia.ixx;
+    const double iyy = inertia.iyy;
+    const double izz = inertia.izz;
+    const double ixy = inertia.ixy;
+    const double ixz = inertia.ixz;
+    const double iyz = inertia.iyz;
+    const double d2 = ixx * iyy - ixy * ixy;
+    const double d3 = ixx * (iyy * izz - iyz * iyz) - ixy * (ixy * izz - iyz * ixz) +
+                      ixz * (ixy * iyz - iyy * ixz);
+    if (!(d2 > 0.0) || !(d3 > 0.0)) return InertiaValidity::kNotPositiveDefinite;
+
+    double evals[3] = {};
+    double evecs[3][3] = {};
+    jacobiInertiaEigen(inertia, evals, evecs);
+    if (!std::isfinite(evals[0]) || !std::isfinite(evals[1]) || !std::isfinite(evals[2]) ||
+        !(evals[0] > 0.0) || !(evals[1] > 0.0) || !(evals[2] > 0.0)) {
+        return InertiaValidity::kNotPositiveDefinite;
+    }
+    const double tol = 1e-6 * (evals[0] + evals[1] + evals[2]);
+    if (evals[0] + evals[1] < evals[2] - tol || evals[0] + evals[2] < evals[1] - tol ||
+        evals[1] + evals[2] < evals[0] - tol) {
+        return InertiaValidity::kTriangleViolation;
+    }
+    return InertiaValidity::kValid;
+}
+
+bool isPhysicalInertia(const Inertia& inertia) {
+    return classifyPhysicalInertia(inertia) == InertiaValidity::kValid;
+}
 
 LocalBounds computeGeometryLocalBounds(const Geometry& geometry, const Model* loaded_model) {
     return std::visit(
@@ -242,33 +406,49 @@ bool validateCpuMeshFile(const std::string& resolved_path) {
     return false;
 }
 
-ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshes, Vector3 scale) {
-    ComputedInertial result;
-    if (!isPositiveFinite(mass)) return result;
+namespace {
+
+DoubleInertial computeMeshInertiaDouble(double mass, const std::vector<::Mesh>& meshes,
+                                        Vector3 scale) {
+    DoubleInertial result;
+    if (!std::isfinite(mass) || !(mass > 0.0)) return result;
     if (!isFiniteVec3(scale) || scale.x == 0.0F || scale.y == 0.0F || scale.z == 0.0F) {
         return result;
     }
 
     // Shift vertices by the first finite vertex to avoid catastrophic cancellation on far-from-
-    // origin CAD meshes.
+    // origin CAD meshes, while simultaneously collecting local bounds for reuse in overlap checks.
     double ref[3] = {0.0, 0.0, 0.0};
     bool has_ref = false;
+    double bmin[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+    double bmax[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
     for (const ::Mesh& m : meshes) {
         if (!m.vertices || m.vertexCount <= 0) continue;
         for (int i = 0; i < m.vertexCount; ++i) {
-            const Vector3 p = {m.vertices[i * 3] * scale.x, m.vertices[i * 3 + 1] * scale.y,
-                               m.vertices[i * 3 + 2] * scale.z};
-            if (isFiniteVec3(p)) {
-                ref[0] = p.x;
-                ref[1] = p.y;
-                ref[2] = p.z;
-                has_ref = true;
-                break;
+            const double px = static_cast<double>(m.vertices[i * 3]) * static_cast<double>(scale.x);
+            const double py =
+                static_cast<double>(m.vertices[i * 3 + 1]) * static_cast<double>(scale.y);
+            const double pz =
+                static_cast<double>(m.vertices[i * 3 + 2]) * static_cast<double>(scale.z);
+            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+                if (!has_ref) {
+                    ref[0] = px;
+                    ref[1] = py;
+                    ref[2] = pz;
+                    has_ref = true;
+                }
+                bmin[0] = std::min(bmin[0], px);
+                bmin[1] = std::min(bmin[1], py);
+                bmin[2] = std::min(bmin[2], pz);
+                bmax[0] = std::max(bmax[0], px);
+                bmax[1] = std::max(bmax[1], py);
+                bmax[2] = std::max(bmax[2], pz);
             }
         }
-        if (has_ref) break;
     }
     if (!has_ref) return result;
+    const double box_vol = (bmax[0] - bmin[0]) * (bmax[1] - bmin[1]) * (bmax[2] - bmin[2]);
+    if (!std::isfinite(box_vol) || !(box_vol > 0.0)) return result;
 
     double total_vol = 0.0;
     double first[3] = {0.0, 0.0, 0.0};
@@ -331,7 +511,7 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
         }
     }
 
-    if (!std::isfinite(total_vol) || std::abs(total_vol) < 1e-12) return result;
+    if (!std::isfinite(total_vol) || std::abs(total_vol) <= 1e-12 * box_vol) return result;
 
     const double com_rel[3] = {first[0] / total_vol, first[1] / total_vol, first[2] / total_vol};
     double c_com[3][3] = {};
@@ -350,13 +530,12 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
                         c_com[0][2] * (c_com[0][1] * c_com[1][2] - c_com[1][1] * c_com[0][2]);
     if (!(c_com[0][0] > 0.0) || !(minor2 > 0.0) || !(det3 > 0.0)) return result;
 
-    const double m_d = static_cast<double>(mass);
-    const double ixx = m_d * (c_com[1][1] + c_com[2][2]);
-    const double iyy = m_d * (c_com[0][0] + c_com[2][2]);
-    const double izz = m_d * (c_com[0][0] + c_com[1][1]);
-    const double ixy = -m_d * c_com[0][1];
-    const double ixz = -m_d * c_com[0][2];
-    const double iyz = -m_d * c_com[1][2];
+    const double ixx = mass * (c_com[1][1] + c_com[2][2]);
+    const double iyy = mass * (c_com[0][0] + c_com[2][2]);
+    const double izz = mass * (c_com[0][0] + c_com[1][1]);
+    const double ixy = -mass * c_com[0][1];
+    const double ixz = -mass * c_com[0][2];
+    const double iyz = -mass * c_com[1][2];
 
     if (!(ixx > 0.0) || !(iyy > 0.0) || !(izz > 0.0) || !std::isfinite(ixx) ||
         !std::isfinite(iyy) || !std::isfinite(izz) || !std::isfinite(ixy) || !std::isfinite(ixz) ||
@@ -364,30 +543,33 @@ ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshe
         return result;
     }
 
-    const double com[3] = {com_rel[0] + ref[0], com_rel[1] + ref[1], com_rel[2] + ref[2]};
-    const double trace = ixx + iyy + izz;
-    const double off_eps = 1e-12 * std::max(trace, 1.0);
-    auto cleanCom = [](double v) { return (std::abs(v) < 1e-12) ? 0.0F : static_cast<float>(v); };
-    auto cleanOff = [off_eps](double v) {
-        return (std::abs(v) < off_eps) ? 0.0F : static_cast<float>(v);
-    };
-    result.volume = static_cast<float>(std::abs(total_vol));
-    result.center_of_mass = {cleanCom(com[0]), cleanCom(com[1]), cleanCom(com[2])};
-    result.inertia = Inertia(static_cast<float>(ixx), static_cast<float>(iyy),
-                             static_cast<float>(izz), cleanOff(ixy), cleanOff(ixz), cleanOff(iyz));
-    if (!isFiniteComputedInertial(result)) {
-        return ComputedInertial{};
-    }
     result.valid = true;
+    result.volume = std::abs(total_vol);
+    result.local_bounds.valid = true;
+    result.local_bounds.min_pt = {static_cast<float>(bmin[0]), static_cast<float>(bmin[1]),
+                                  static_cast<float>(bmin[2])};
+    result.local_bounds.max_pt = {static_cast<float>(bmax[0]), static_cast<float>(bmax[1]),
+                                  static_cast<float>(bmax[2])};
+    for (int k = 0; k < 3; ++k) {
+        result.com[k] = com_rel[k] + ref[k];
+        result.com_scale[k] = std::max(std::abs(ref[k]), std::abs(com_rel[k]));
+    }
+    result.I[0][0] = ixx;
+    result.I[1][1] = iyy;
+    result.I[2][2] = izz;
+    result.I[0][1] = result.I[1][0] = ixy;
+    result.I[0][2] = result.I[2][0] = ixz;
+    result.I[1][2] = result.I[2][1] = iyz;
     return result;
 }
 
-ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
-                                         const std::optional<Origin>& geom_origin,
-                                         const Model* loaded_model) {
-    ComputedInertial result;
-    if (!isPositiveFinite(mass) || !geometry.hasShape()) return result;
+DoubleInertial computeGeometryInertialDouble(double mass, const Geometry& geometry,
+                                             const std::optional<Origin>& geom_origin,
+                                             const Model* loaded_model) {
+    DoubleInertial result;
+    if (!std::isfinite(mass) || !(mass > 0.0) || !geometry.hasShape()) return result;
 
+    constexpr double kPi = 3.14159265358979323846;
     std::visit(
         [&]([[maybe_unused]] const auto& shape) {
             using T = std::decay_t<decltype(shape)>;
@@ -396,34 +578,154 @@ ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
                     !isPositiveFinite(shape.size.z)) {
                     return;
                 }
+                const double x = shape.size.x;
+                const double y = shape.size.y;
+                const double z = shape.size.z;
                 result.valid = true;
-                result.volume = shape.size.x * shape.size.y * shape.size.z;
-                result.inertia = computeInertia(mass, geometry);
+                result.volume = x * y * z;
+                result.I[0][0] = mass * (y * y + z * z) / 12.0;
+                result.I[1][1] = mass * (x * x + z * z) / 12.0;
+                result.I[2][2] = mass * (x * x + y * y) / 12.0;
+                const Vector3 half = Vector3Scale(shape.size, 0.5F);
+                result.local_bounds = {true, Vector3Negate(half), half};
             } else if constexpr (std::is_same_v<T, Cylinder>) {
                 if (!isPositiveFinite(shape.radius) || !isPositiveFinite(shape.length)) return;
+                const double r = shape.radius;
+                const double l = shape.length;
                 result.valid = true;
-                result.volume = PI * shape.radius * shape.radius * shape.length;
-                result.inertia = computeInertia(mass, geometry);
+                result.volume = kPi * r * r * l;
+                const double ixy_diag = mass * (3.0 * r * r + l * l) / 12.0;
+                result.I[0][0] = ixy_diag;
+                result.I[1][1] = ixy_diag;
+                result.I[2][2] = 0.5 * mass * r * r;
+                result.local_bounds = {true,
+                                       {-shape.radius, -shape.radius, -shape.length * 0.5F},
+                                       {shape.radius, shape.radius, shape.length * 0.5F}};
             } else if constexpr (std::is_same_v<T, Sphere>) {
                 if (!isPositiveFinite(shape.radius)) return;
+                const double r = shape.radius;
                 result.valid = true;
-                result.volume = (4.0F / 3.0F) * PI * shape.radius * shape.radius * shape.radius;
-                result.inertia = computeInertia(mass, geometry);
+                result.volume = (4.0 / 3.0) * kPi * r * r * r;
+                const double ii = 0.4 * mass * r * r;
+                result.I[0][0] = ii;
+                result.I[1][1] = ii;
+                result.I[2][2] = ii;
+                result.local_bounds = {true,
+                                       {-shape.radius, -shape.radius, -shape.radius},
+                                       {shape.radius, shape.radius, shape.radius}};
             } else if constexpr (std::is_same_v<T, Mesh>) {
                 ScopedMeshList mesh_list = ScopedMeshList::fromGeometry(shape, loaded_model);
-                result = computeMeshInertia(mass, mesh_list.meshes, shape.scale);
+                result = computeMeshInertiaDouble(mass, mesh_list.meshes, shape.scale);
             }
         },
         geometry.shape);
 
     if (result.valid && geom_origin) {
-        const Matrix rot = MatrixRotateZYX(geom_origin->rpy);
-        result.center_of_mass = Vector3Transform(result.center_of_mass, geom_origin->toMatrix());
-        result.inertia = rotateInertia(result.inertia, rot);
+        if (!isFiniteVec3(geom_origin->xyz) || !isFiniteVec3(geom_origin->rpy)) {
+            return DoubleInertial{};
+        }
+        applyOriginToDoubleInertial(result, *geom_origin);
     }
-    if (result.valid && !isFiniteComputedInertial(result)) {
+    return result;
+}
+
+}  // namespace
+
+ComputedInertial computeMeshInertia(float mass, const std::vector<::Mesh>& meshes, Vector3 scale) {
+    if (!isPositiveFinite(mass)) return ComputedInertial{};
+    return finalizeDoubleInertial(
+        computeMeshInertiaDouble(static_cast<double>(mass), meshes, scale));
+}
+
+ComputedInertial computeGeometryInertial(float mass, const Geometry& geometry,
+                                         const std::optional<Origin>& geom_origin,
+                                         const Model* loaded_model) {
+    if (!isPositiveFinite(mass)) return ComputedInertial{};
+    return finalizeDoubleInertial(computeGeometryInertialDouble(static_cast<double>(mass), geometry,
+                                                                geom_origin, loaded_model));
+}
+
+ComputedInertial computeCombinedInertial(float total_mass,
+                                         const std::vector<InertiaPartSpec>& parts) {
+    if (!isPositiveFinite(total_mass) || parts.empty()) return ComputedInertial{};
+    if (parts.size() == 1 && !parts[0].mass_fraction.has_value()) {
+        if (!parts[0].geometry) return ComputedInertial{};
+        return computeGeometryInertial(total_mass, *parts[0].geometry, parts[0].origin,
+                                       parts[0].loaded_model);
+    }
+
+    const bool has_fractions = parts[0].mass_fraction.has_value();
+    std::vector<DoubleInertial> unit_parts;
+    unit_parts.reserve(parts.size());
+    double total_vol = 0.0;
+    double fraction_sum = 0.0;
+
+    for (const InertiaPartSpec& spec : parts) {
+        if (!spec.geometry || spec.mass_fraction.has_value() != has_fractions) {
+            return ComputedInertial{};
+        }
+        if (has_fractions) {
+            if (!isPositiveFinite(*spec.mass_fraction)) return ComputedInertial{};
+            fraction_sum += static_cast<double>(*spec.mass_fraction);
+        }
+        const DoubleInertial unit =
+            computeGeometryInertialDouble(1.0, *spec.geometry, spec.origin, spec.loaded_model);
+        if (!unit.valid || !std::isfinite(unit.volume) || !(unit.volume > 0.0)) {
+            return ComputedInertial{};
+        }
+        total_vol += unit.volume;
+        unit_parts.push_back(unit);
+    }
+    if (!std::isfinite(total_vol) || !(total_vol > 0.0)) return ComputedInertial{};
+    if (has_fractions && (!std::isfinite(fraction_sum) || std::abs(fraction_sum - 1.0) > 1e-3)) {
         return ComputedInertial{};
     }
+
+    const double total_m = static_cast<double>(total_mass);
+    std::vector<double> part_masses(parts.size(), 0.0);
+    DoubleInertial combined;
+    combined.valid = true;
+    combined.volume = total_vol;
+    double com_abs_moment[3] = {0.0, 0.0, 0.0};
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const double weight =
+            has_fractions
+                ? (static_cast<double>(parts[i].mass_fraction.value_or(0.0F)) / fraction_sum)
+                : (unit_parts[i].volume / total_vol);
+        part_masses[i] = total_m * weight;
+        for (int k = 0; k < 3; ++k) {
+            com_abs_moment[k] += part_masses[i] * std::max(std::abs(unit_parts[i].com[k]),
+                                                           unit_parts[i].com_scale[k]);
+            combined.com[k] += part_masses[i] * unit_parts[i].com[k];
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        combined.com[k] /= total_m;
+        combined.com_scale[k] = com_abs_moment[k] / total_m;
+    }
+
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const double m = part_masses[i];
+        const DoubleInertial& u = unit_parts[i];
+        const double dx = u.com[0] - combined.com[0];
+        const double dy = u.com[1] - combined.com[1];
+        const double dz = u.com[2] - combined.com[2];
+        combined.I[0][0] += m * (u.I[0][0] + dy * dy + dz * dz);
+        combined.I[1][1] += m * (u.I[1][1] + dx * dx + dz * dz);
+        combined.I[2][2] += m * (u.I[2][2] + dx * dx + dy * dy);
+        combined.I[0][1] += m * (u.I[0][1] - dx * dy);
+        combined.I[0][2] += m * (u.I[0][2] - dx * dz);
+        combined.I[1][2] += m * (u.I[1][2] - dy * dz);
+    }
+    combined.I[1][0] = combined.I[0][1];
+    combined.I[2][0] = combined.I[0][2];
+    combined.I[2][1] = combined.I[1][2];
+
+    ComputedInertial result = finalizeDoubleInertial(combined);
+    if (!result.valid) return ComputedInertial{};
+    const PartOverlapSummary ov = analyzePartOverlaps(parts, unit_parts);
+    result.has_overlap = ov.has_overlap;
+    result.overlap_is_approximate = ov.is_approximate;
     return result;
 }
 
@@ -803,7 +1105,7 @@ bool expandWorldBounds(const LocalBounds& local, const Matrix& world_mat, RobotS
 // Classifies containment directly in OBB-local coordinates to avoid large-coordinate cancellation.
 // Returned normal points from sph toward obb (push obb along +normal to separate).
 ContactInfo testSphereVsObb(const WorldCollisionShape& sph, const WorldCollisionShape& obb,
-                            float eps) {
+                            float eps, bool axis_relative_eps = false) {
     const Vector3 d = Vector3Subtract(sph.center, obb.center);
     float local[3];
     float clamped[3];
@@ -827,7 +1129,8 @@ ContactInfo testSphereVsObb(const WorldCollisionShape& sph, const WorldCollision
         const float dl2 = clamped[2] - local[2];
         const float dist = std::sqrt(dl0 * dl0 + dl1 * dl1 + dl2 * dl2);
         const float depth = sph.bound_radius - dist;
-        if (depth <= eps || !(dist > 0.0F)) return {};
+        const float eff_eps = axis_relative_eps ? (eps * sph.bound_radius) : eps;
+        if (depth <= eff_eps || !(dist > 0.0F)) return {};
 
         const Vector3 delta_world = obbAxesLinear(dl0, dl1, dl2);
         const Vector3 closest_world =
@@ -852,7 +1155,8 @@ ContactInfo testSphereVsObb(const WorldCollisionShape& sph, const WorldCollision
         }
     }
     const float depth = sph.bound_radius + best_face_dist;
-    if (depth <= eps) return {};
+    const float eff_eps = axis_relative_eps ? (eps * sph.bound_radius) : eps;
+    if (depth <= eff_eps) return {};
 
     ContactInfo info;
     info.colliding = true;
@@ -867,7 +1171,8 @@ ContactInfo testSphereVsObb(const WorldCollisionShape& sph, const WorldCollision
 
 // Performs the 15-axis Separating Axis Theorem overlap test between OBBs a and b with margin eps,
 // returning minimum penetration depth, unit normal (a -> b), and SAT witness contact point.
-ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, float eps) {
+ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape& b, float eps,
+                         bool axis_relative_eps = false) {
     float r[3][3];
     float abs_r[3][3];
     for (int i = 0; i < 3; ++i) {
@@ -891,13 +1196,18 @@ ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape
     float best_depth = FLT_MAX;
     Vector3 best_axis{1.0F, 0.0F, 0.0F};
 
+    auto axisTolF = [eps, axis_relative_eps](float ra, float rb) {
+        if (!axis_relative_eps) return eps;
+        return std::max(eps * std::min(ra, rb), 1e-6F * (ra + rb));
+    };
+
     // Test A's 3 face axes.
     for (int i = 0; i < 3; ++i) {
         const float ra = a.half[i];
         const float rb =
             b.half[0] * abs_r[i][0] + b.half[1] * abs_r[i][1] + b.half[2] * abs_r[i][2];
         const float overlap = (ra + rb) - std::abs(t[i]);
-        if (overlap <= eps) return {};
+        if (overlap <= axisTolF(ra, rb)) return {};
         if (overlap < best_depth) {
             best_depth = overlap;
             best_axis = a.axes[i];
@@ -913,7 +1223,7 @@ ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape
         const float rb = b.half[j];
         const float proj = std::abs(t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j]);
         const float overlap = (ra + rb) - proj;
-        if (overlap <= eps) return {};
+        if (overlap <= axisTolF(ra, rb)) return {};
         if (overlap < best_depth) {
             best_depth = overlap;
             best_axis = b.axes[j];
@@ -953,7 +1263,11 @@ ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape
                               static_cast<double>(b.half[2]) * absDot(b.axes[2]);
             const double proj = std::abs(twx * ax + twy * ay + twz * az);
             const double overlap = (ra + rb) - proj;
-            if (overlap <= static_cast<double>(eps)) return {};
+            const double axis_eps =
+                axis_relative_eps
+                    ? std::max(static_cast<double>(eps) * std::min(ra, rb), 1e-6 * (ra + rb))
+                    : static_cast<double>(eps);
+            if (overlap <= axis_eps) return {};
             if (overlap + kEdgeAxisBias < static_cast<double>(best_depth)) {
                 best_depth = static_cast<float>(overlap);
                 best_axis =
@@ -985,28 +1299,107 @@ ContactInfo testObbVsObb(const WorldCollisionShape& a, const WorldCollisionShape
 }
 
 // Broad-phase sphere check followed by narrow-phase sphere/OBB overlap test between a and b.
-ContactInfo shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShape& b) {
-    constexpr float kContactEps = 1e-4F;
+ContactInfo shapesOverlap(const WorldCollisionShape& a, const WorldCollisionShape& b,
+                          float contact_eps = 1e-4F, bool axis_relative_eps = false) {
     const Vector3 diff = Vector3Subtract(b.center, a.center);
     const float center_dist = Vector3Length(diff);
-    if (center_dist + kContactEps >= a.bound_radius + b.bound_radius) return {};
+    const float broad_eps = axis_relative_eps ? 0.0F : contact_eps;
+    if (center_dist + broad_eps >= a.bound_radius + b.bound_radius) return {};
     if (a.is_sphere && b.is_sphere) {
+        const float depth = (a.bound_radius + b.bound_radius) - center_dist;
+        const float eff_eps = axis_relative_eps
+                                  ? std::max(contact_eps * std::min(a.bound_radius, b.bound_radius),
+                                             1e-6F * (a.bound_radius + b.bound_radius))
+                                  : contact_eps;
+        if (depth <= eff_eps) return {};
         ContactInfo info;
         info.colliding = true;
-        info.depth = (a.bound_radius + b.bound_radius) - center_dist;
+        info.depth = depth;
         info.normal = (center_dist > 1e-12F) ? Vector3Scale(diff, 1.0F / center_dist)
                                              : Vector3{1.0F, 0.0F, 0.0F};
         info.contact_point =
             Vector3Add(a.center, Vector3Scale(info.normal, a.bound_radius - 0.5F * info.depth));
         return info;
     }
-    if (a.is_sphere) return testSphereVsObb(a, b, kContactEps);
+    if (a.is_sphere) return testSphereVsObb(a, b, contact_eps, axis_relative_eps);
     if (b.is_sphere) {
-        ContactInfo info = testSphereVsObb(b, a, kContactEps);
+        ContactInfo info = testSphereVsObb(b, a, contact_eps, axis_relative_eps);
         if (info.colliding) info.normal = Vector3Negate(info.normal);
         return info;
     }
-    return testObbVsObb(a, b, kContactEps);
+    return testObbVsObb(a, b, contact_eps, axis_relative_eps);
+}
+
+bool buildWorldCollisionShape(const Geometry& geom, const LocalBounds& local,
+                              const std::optional<Origin>& origin, const Matrix& parent_mat,
+                              size_t index, WorldCollisionShape& out) {
+    const Matrix col_mat = origin ? origin->toMatrix() : MatrixIdentity();
+    const Matrix world_mat = MatrixMultiply(col_mat, parent_mat);
+
+    WorldCollisionShape shape;
+    shape.collision_index = index;
+    const Vector3 c_local = Vector3Scale(Vector3Add(local.min_pt, local.max_pt), 0.5F);
+    shape.center = Vector3Transform(c_local, world_mat);
+    const Vector3 raw_axes[3] = {
+        {world_mat.m0, world_mat.m1, world_mat.m2},
+        {world_mat.m4, world_mat.m5, world_mat.m6},
+        {world_mat.m8, world_mat.m9, world_mat.m10},
+    };
+    if (!isFiniteVec3(shape.center)) return false;
+    for (int k = 0; k < 3; ++k) {
+        const float len = Vector3Length(raw_axes[k]);
+        if (!isPositiveFinite(len)) return false;
+        shape.axes[k] = Vector3Scale(raw_axes[k], 1.0F / len);
+    }
+    const Vector3 half_v = Vector3Scale(Vector3Subtract(local.max_pt, local.min_pt), 0.5F);
+    shape.half[0] = half_v.x;
+    shape.half[1] = half_v.y;
+    shape.half[2] = half_v.z;
+
+    if (const auto* sph = geom.as<Sphere>()) {
+        shape.is_sphere = true;
+        shape.bound_radius = sph->radius;
+    } else {
+        shape.bound_radius = Vector3Length(half_v);
+    }
+    if (!isFiniteVec3(half_v) || !isPositiveFinite(shape.bound_radius)) return false;
+    out = shape;
+    return true;
+}
+
+PartOverlapSummary analyzePartOverlaps(const std::vector<InertiaPartSpec>& parts,
+                                       const std::vector<DoubleInertial>& unit_parts) {
+    PartOverlapSummary summary;
+    if (parts.size() < 2 || parts.size() != unit_parts.size()) return summary;
+    struct PartShape {
+        WorldCollisionShape shape;
+        bool is_obb_approx = false;
+    };
+    std::vector<PartShape> shapes;
+    shapes.reserve(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!parts[i].geometry || !unit_parts[i].local_bounds.valid) continue;
+        WorldCollisionShape s;
+        if (buildWorldCollisionShape(*parts[i].geometry, unit_parts[i].local_bounds,
+                                     parts[i].origin, MatrixIdentity(), i, s)) {
+            const bool approx = parts[i].geometry->is<Cylinder>() || parts[i].geometry->is<Mesh>();
+            shapes.push_back({s, approx});
+        }
+    }
+    bool approx_overlap = false;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        for (size_t j = i + 1; j < shapes.size(); ++j) {
+            if (shapesOverlap(shapes[i].shape, shapes[j].shape, /*contact_eps=*/1e-4F,
+                              /*axis_relative_eps=*/true)
+                    .colliding) {
+                if (!shapes[i].is_obb_approx && !shapes[j].is_obb_approx) {
+                    return {true, false};  // Confirmed exact Box/Sphere overlap.
+                }
+                approx_overlap = true;
+            }
+        }
+    }
+    return {approx_overlap, approx_overlap};
 }
 
 }  // namespace
@@ -1108,40 +1501,8 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
                     "Link '{}' collision {}: unreadable or invalid geometry", link->link.name, i));
                 continue;
             }
-
-            const Matrix col_mat = col.origin ? col.origin->toMatrix() : MatrixIdentity();
-            const Matrix world_mat = MatrixMultiply(col_mat, link->w_T_l);
-
             WorldCollisionShape shape;
-            shape.collision_index = i;
-            const Vector3 c_local = Vector3Scale(Vector3Add(local.min_pt, local.max_pt), 0.5F);
-            shape.center = Vector3Transform(c_local, world_mat);
-            const Vector3 raw_axes[3] = {
-                {world_mat.m0, world_mat.m1, world_mat.m2},
-                {world_mat.m4, world_mat.m5, world_mat.m6},
-                {world_mat.m8, world_mat.m9, world_mat.m10},
-            };
-            bool axes_ok = isFiniteVec3(shape.center);
-            for (int k = 0; k < 3 && axes_ok; ++k) {
-                const float len = Vector3Length(raw_axes[k]);
-                if (!isPositiveFinite(len)) {
-                    axes_ok = false;
-                } else {
-                    shape.axes[k] = Vector3Scale(raw_axes[k], 1.0F / len);
-                }
-            }
-            const Vector3 half_v = Vector3Scale(Vector3Subtract(local.max_pt, local.min_pt), 0.5F);
-            shape.half[0] = half_v.x;
-            shape.half[1] = half_v.y;
-            shape.half[2] = half_v.z;
-
-            if (const auto* sph = col.geometry.as<Sphere>()) {
-                shape.is_sphere = true;
-                shape.bound_radius = sph->radius;
-            } else {
-                shape.bound_radius = Vector3Length(half_v);
-            }
-            if (axes_ok && isFiniteVec3(half_v) && isPositiveFinite(shape.bound_radius)) {
+            if (buildWorldCollisionShape(col.geometry, local, col.origin, link->w_T_l, i, shape)) {
                 entry.shapes.push_back(shape);
             } else {
                 report.skipped_geometries.push_back(
@@ -1203,71 +1564,14 @@ PrincipalInertiaBox computeInertiaBox(float mass, const Inertia& inertia) {
         return result;
     }
 
-    double a[3][3] = {
-        {inertia.ixx, inertia.ixy, inertia.ixz},
-        {inertia.ixy, inertia.iyy, inertia.iyz},
-        {inertia.ixz, inertia.iyz, inertia.izz},
-    };
-    double v[3][3] = {
-        {1.0, 0.0, 0.0},
-        {0.0, 1.0, 0.0},
-        {0.0, 0.0, 1.0},
-    };
-
-    // Symmetric 3x3 Jacobi eigendecomposition.
-    constexpr int kMaxSweeps = 32;
-    for (int iter = 0; iter < kMaxSweeps; ++iter) {
-        int p = 0;
-        int q = 1;
-        double max_off = std::abs(a[0][1]);
-        if (std::abs(a[0][2]) > max_off) {
-            max_off = std::abs(a[0][2]);
-            p = 0;
-            q = 2;
-        }
-        if (std::abs(a[1][2]) > max_off) {
-            max_off = std::abs(a[1][2]);
-            p = 1;
-            q = 2;
-        }
-        const double scale =
-            std::max({std::abs(a[0][0]), std::abs(a[1][1]), std::abs(a[2][2]), max_off});
-        if (scale == 0.0 || max_off <= 1e-12 * scale) break;
-
-        const double apq = a[p][q];
-        const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
-        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-        const double c = 1.0 / std::sqrt(1.0 + t * t);
-        const double s = t * c;
-
-        const double app = a[p][p];
-        const double aqq = a[q][q];
-        a[p][p] = app - t * apq;
-        a[q][q] = aqq + t * apq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-
-        for (int r = 0; r < 3; ++r) {
-            if (r != p && r != q) {
-                const double arp = a[r][p];
-                const double arq = a[r][q];
-                a[r][p] = c * arp - s * arq;
-                a[p][r] = a[r][p];
-                a[r][q] = s * arp + c * arq;
-                a[q][r] = a[r][q];
-            }
-            const double vrp = v[r][p];
-            const double vrq = v[r][q];
-            v[r][p] = c * vrp - s * vrq;
-            v[r][q] = s * vrp + c * vrq;
-        }
-    }
+    double evals[3] = {};
+    double v[3][3] = {};
+    jacobiInertiaEigen(inertia, evals, v);
 
     // v starts as I (det = +1) and is only updated by Givens rotations, so det(v) == +1.
-    const double i0 = a[0][0];
-    const double i1 = a[1][1];
-    const double i2 = a[2][2];
+    const double i0 = evals[0];
+    const double i1 = evals[1];
+    const double i2 = evals[2];
     const double inv_m = 6.0 / static_cast<double>(mass);
     const double lx2 = inv_m * (i1 + i2 - i0);
     const double ly2 = inv_m * (i0 + i2 - i1);

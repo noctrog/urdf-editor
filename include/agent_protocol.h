@@ -64,6 +64,7 @@ struct RenderSceneArgs {
     std::optional<float> ortho_height;
     std::optional<float> fov_deg;
     std::optional<Color> background;
+    std::optional<bool> supersample;
     bool overwrite = false;
 };
 
@@ -104,6 +105,9 @@ struct DispatchResult {
     bool changed = false;
     std::string json;
 };
+
+// Returns true if cmd mutates robot/document/view state and must be gated by busy/revision guards.
+bool isMutatingCommand(const std::string& cmd);
 
 // Validates that input is well-formed strict JSON (size-bounded, depth-bounded, no duplicate keys,
 // no raw or decoded NUL bytes, no numeric overflow).

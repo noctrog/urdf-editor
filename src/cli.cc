@@ -53,36 +53,28 @@ std::optional<loguru::Verbosity> parseVerbosityToken(const std::string& token) {
 
 bool isKnownSubcommand(const std::string& token) {
     static const std::set<std::string> kSubcommands = {
-        "capabilities",    "live",
-        "skill",           "tree",
-        "get-robot",       "get-link",
-        "get-joint",       "get-materials",
-        "get-pose",        "get-transform",
-        "bounds",          "validate",
-        "stats",           "self-collision",
-        "export-urdf",     "rename-robot",
-        "add-joint",       "delete-link",
-        "delete-joint",    "reparent-joint",
-        "rename-link",     "rename-joint",
-        "clone-subtree",   "mirror-subtree",
-        "update-link",     "update-joint",
-        "compute-inertia", "fit-collision",
-        "material-add",    "material-update",
-        "material-rename", "material-delete",
-        "set-pose",        "render",
-        "batch",           "request",
+        "capabilities",    "live",           "skill",           "tree",
+        "get-robot",       "get-link",       "get-joint",       "get-materials",
+        "get-pose",        "get-transform",  "bounds",          "validate",
+        "stats",           "self-collision", "export-urdf",     "rename-robot",
+        "add-joint",       "delete-link",    "delete-joint",    "reparent-joint",
+        "rename-link",     "rename-joint",   "clone-subtree",   "mirror-subtree",
+        "update-link",     "update-joint",   "compute-inertia", "fit-collision",
+        "add-compound",    "material-add",   "material-update", "material-rename",
+        "material-delete", "set-pose",       "render",          "batch",
+        "request",
     };
     return kSubcommands.count(token) > 0;
 }
 
 bool isMutatingSubcommand(const std::string& cmd) {
-    static const std::set<std::string> kMutating = {
-        "rename-robot",    "add-joint",       "delete-link",     "delete-joint",
-        "reparent-joint",  "rename-link",     "rename-joint",    "clone-subtree",
-        "mirror-subtree",  "update-link",     "update-joint",    "material-add",
-        "material-update", "material-rename", "material-delete", "batch",
+    if (!agent::isMutatingCommand(cmd)) return false;
+    // Session/view commands and preview-by-default commands do not unconditionally write URDF.
+    static const std::set<std::string> kNonUnconditionalHeadlessWrite = {
+        "new",           "open",     "reload", "save", "undo", "redo", "compute-inertia",
+        "fit-collision", "set-pose", "select",
     };
-    return kMutating.count(cmd) > 0;
+    return kNonUnconditionalHeadlessWrite.count(cmd) == 0;
 }
 
 // Returns the operand arity (0 or 1) for command-specific flags so pass-1 headless option
@@ -90,17 +82,29 @@ bool isMutatingSubcommand(const std::string& cmd) {
 int commandOptionArity(const std::string& cmd, const std::string& flag) {
     if (flag == "--focus") return (cmd == "render") ? 1 : 0;
     static const std::set<std::string> kValueFlags = {
-        "--args",      "--args-file",     "--link",       "--joint",
-        "--parent",    "--name",          "--child-link", "--type",
-        "--old-name",  "--new-name",      "--axis",       "--xyz",
-        "--rpy",       "--find",          "--replace",    "--mirror-mesh-scale",
-        "--patch",     "--patch-file",    "--from",       "--index",
-        "--visual",    "--replace-index", "--mass",       "--shape",
-        "--rgba",      "--texture",       "--set",        "--yaml",
-        "--steps",     "--file",          "--view",       "--views",
-        "--eye",       "--target",        "--overlays",   "--size",
-        "--margin",    "--ortho-height",  "--fov",        "--bg",
-        "--xacro-arg",
+        "--args",       "--args-file",
+        "--link",       "--joint",
+        "--parent",     "--name",
+        "--child-link", "--type",
+        "--old-name",   "--new-name",
+        "--axis",       "--xyz",
+        "--rpy",        "--find",
+        "--replace",    "--mirror-mesh-scale",
+        "--patch",      "--patch-file",
+        "--from",       "--index",
+        "--indices",    "--mass-fractions",
+        "--visual",     "--replace-index",
+        "--mass",       "--shape",
+        "--material",   "--name-prefix",
+        "--rgba",       "--texture",
+        "--set",        "--yaml",
+        "--steps",      "--file",
+        "--view",       "--views",
+        "--eye",        "--target",
+        "--overlays",   "--size",
+        "--margin",     "--ortho-height",
+        "--fov",        "--bg",
+        "--xacro-arg",  "--min-tested-pairs",
     };
     return kValueFlags.count(flag) > 0 ? 1 : 0;
 }
@@ -398,7 +402,7 @@ void printLiveUsage(std::ostream& out) {
            "separate files)\n"
         << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--ortho-height M]\n"
         << "              [--fov DEG] [--margin F] [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus L]\n"
-        << "              [--overlays "
+        << "              [--aa|--no-aa] [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
         << "              [--size WxH]\n\n"
         << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
@@ -434,13 +438,19 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--find", "find"},
         {"--replace", "replace"},
         {"--from", "from"},
-        {"--shape", "shape"},
         {"--view", "view"},
+        {"--material", "material"},
+        {"--name-prefix", "name_prefix"},
     };
     static const std::map<std::string, std::pair<const char*, bool>> kBoolFlags = {
         {"--preserve-world", {"preserve_world_transform", true}},
         {"--strict", {"strict", true}},
         {"--apply", {"apply", true}},
+        {"--all", {"all", true}},
+        {"--aa", {"supersample", true}},
+        {"--supersample", {"supersample", true}},
+        {"--no-aa", {"supersample", false}},
+        {"--no-supersample", {"supersample", false}},
         {"--reset", {"reset", true}},
         {"--no-clamp", {"clamp", false}},
         {"--discard-unsaved", {"discard_unsaved", true}},
@@ -454,6 +464,7 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--visual", "visual_index"},
         {"--replace-index", "replace_index"},
         {"--steps", "steps"},
+        {"--min-tested-pairs", "min_tested_pairs"},
     };
 
     for (size_t i = 0; i < tokens.size(); ++i) {
@@ -646,15 +657,65 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 return 2;
             }
             args_json[cmd == "save" ? "path" : "output"] = *v;
+        } else if (tok == "--shape") {
+            auto v = needVal("--shape");
+            if (!v) return 2;
+            if (cmd == "add-compound") {
+                json parsed;
+                if (!parseStrictJsonArg(*v, "--shape", parsed, err)) return 2;
+                args_json["shape"] = std::move(parsed);
+            } else {
+                args_json["shape"] = *v;
+            }
+        } else if (tok == "--indices" || tok == "--mass-fractions") {
+            const bool is_indices = (tok == "--indices");
+            auto v = needVal(tok.c_str());
+            if (!v) return 2;
+            const char* expected = is_indices ? "comma-separated non-negative integers"
+                                              : "comma-separated finite numbers";
+            if (v->empty() || v->back() == ',') {
+                err << "Error: " << tok << " expects " << expected << ".\n";
+                return 2;
+            }
+            json list = json::array();
+            std::istringstream iss(*v);
+            std::string item;
+            while (std::getline(iss, item, ',')) {
+                item = editor::trimWhitespace(item);
+                if (item.empty()) {
+                    err << "Error: " << tok << " expects " << expected << ".\n";
+                    return 2;
+                }
+                if (is_indices) {
+                    int64_t n = 0;
+                    if (!parseSingleInt64(item, n) || n < 0) {
+                        err << "Error: " << tok << " expects " << expected << ".\n";
+                        return 2;
+                    }
+                    list.push_back(n);
+                } else {
+                    double d = 0.0;
+                    if (!parseSingleDouble(item, d)) {
+                        err << "Error: " << tok << " expects " << expected << ".\n";
+                        return 2;
+                    }
+                    list.push_back(d);
+                }
+            }
+            args_json[is_indices ? "indices" : "mass_fractions"] = std::move(list);
         } else if (tok == "--eye" || tok == "--target") {
             auto v = needVal(tok.c_str());
             if (!v) return 2;
-            json arr;
-            if (!parseCsvDoubles(*v, 3, arr)) {
-                err << "Error: " << tok << " expects x,y,z numbers.\n";
-                return 2;
+            if (tok == "--target" && cmd == "add-compound") {
+                args_json["target"] = *v;
+            } else {
+                json arr;
+                if (!parseCsvDoubles(*v, 3, arr)) {
+                    err << "Error: " << tok << " expects x,y,z numbers.\n";
+                    return 2;
+                }
+                args_json[tok == "--eye" ? "eye" : "target"] = std::move(arr);
             }
-            args_json[tok == "--eye" ? "eye" : "target"] = std::move(arr);
         } else if (tok == "--ortho" || tok == "--persp") {
             args_json["projection"] = (tok == "--ortho") ? "ortho" : "persp";
         } else if (tok == "--overlays" || tok == "--views") {
@@ -1326,6 +1387,11 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     render::HeadlessRenderSession render_session;
     urdf::RobotPtr robot;
     if (create_new) {
+        if (auto msg = editor::validatePersistedNameError(new_robot_name, "--new robot name",
+                                                          /*allow_empty=*/true)) {
+            err << "Error: " << *msg << '\n';
+            return 2;
+        }
         auto root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
         robot = std::make_shared<urdf::Robot>(root);
         robot->setName(new_robot_name);
@@ -1452,6 +1518,24 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     bool output_written = any_render_written;
     if (!dry_run && !write_dest.empty()) {
         if (write_dest == "-") {
+            if (!parsed_resp.is_discarded() && parsed_resp.is_object()) {
+                auto emitWarnings = [&](const json& obj) {
+                    if (!obj.contains("warnings") || !obj["warnings"].is_array()) return;
+                    for (const auto& w : obj["warnings"]) {
+                        if (w.is_string()) {
+                            err << "Warning: " << w.get<std::string>() << '\n';
+                        }
+                    }
+                };
+                emitWarnings(parsed_resp);
+                if (parsed_resp.contains("result") && parsed_resp["result"].is_object() &&
+                    parsed_resp["result"].contains("steps") &&
+                    parsed_resp["result"]["steps"].is_array()) {
+                    for (const auto& step : parsed_resp["result"]["steps"]) {
+                        if (step.is_object()) emitWarnings(step);
+                    }
+                }
+            }
             out << urdf::exportRobotToString(*robot);
             return flushOutput(out, err);
         }
@@ -1539,11 +1623,13 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n\n"
         << "Commands (all emit structured JSON):\n"
         << "  Inspect:   tree, get-robot, get-link, get-joint, get-materials, get-pose,\n"
-        << "             get-transform, bounds, validate [--strict], stats, self-collision,\n"
-        << "             export-urdf\n"
+        << "             get-transform, bounds, validate [--strict], stats,\n"
+        << "             self-collision [--min-tested-pairs N], export-urdf\n"
         << "  Structure: rename-robot, add-joint, delete-link, delete-joint, reparent-joint,\n"
         << "             rename-link, rename-joint, clone-subtree, mirror-subtree\n"
-        << "  Edit:      update-link, update-joint, compute-inertia, fit-collision,\n"
+        << "  Edit:      update-link, update-joint, compute-inertia [--all|--indices i,j\n"
+        << "             [--mass-fractions f0,f1]], fit-collision, add-compound --shape JSON\n"
+        << "             [--target visual|collision|both] [--material M] [--name-prefix P],\n"
         << "             material-add, material-update, material-rename, material-delete\n"
         << "  Pose/View: set-pose, render, select (live)\n"
         << "  Session:   live list, live status, live new, live open, live reload,\n"
@@ -1568,6 +1654,7 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  --ortho|--persp [--ortho-height M|--fov DEG]  Projection & scale/FOV\n"
         << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08)\n"
         << "  --bg #RRGGBB[AA]|r,g,b[,a]  Background color (default LIGHTGRAY)\n"
+        << "  --aa | --no-aa            Force or disable 2x supersampling (default: auto <=2048)\n"
         << "  --focus <link>            Frame a specific link instead of the whole robot\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
         << "  --size WxH                Image/tile dimensions in 64..4096 (default 1024x768; "

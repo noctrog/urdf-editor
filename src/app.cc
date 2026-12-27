@@ -434,6 +434,7 @@ void App::assignSelectedNode(const urdf::TreeNodePtr& node) {
     pending_tab_ = -1;
     rename_error_.clear();
     inertial_error_.clear();
+    inertial_warning_.clear();
 }
 
 void App::selectNode(const urdf::TreeNodePtr& node) {

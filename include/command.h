@@ -360,7 +360,8 @@ class ChangeGeometryCommand : public Command {
 class CreateVisualCommand : public Command {
    public:
     CreateVisualCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot, const Shader& shader = {},
-                        std::optional<urdf::Visual> initial_visual = std::nullopt);
+                        std::optional<urdf::Visual> initial_visual = std::nullopt,
+                        bool defer_refresh = false);
     CommandResult execute() override;
     void undo() override;
 
@@ -371,6 +372,7 @@ class CreateVisualCommand : public Command {
     std::optional<urdf::Visual> initial_visual_;
     // Retained across undo/redo so geometry object identity and edits survive replay.
     std::optional<urdf::Visual> saved_visual_;
+    bool defer_refresh_ = false;
 };
 
 // Removes a visual element while retaining its data for undo.
@@ -394,7 +396,8 @@ class DeleteVisualCommand : public Command {
 class AddCollisionCommand : public Command {
    public:
     AddCollisionCommand(urdf::LinkNodePtr link, urdf::RobotPtr robot,
-                        std::optional<urdf::Collision> initial_collision = std::nullopt);
+                        std::optional<urdf::Collision> initial_collision = std::nullopt,
+                        bool defer_refresh = false);
     CommandResult execute() override;
     void undo() override;
 
@@ -404,6 +407,7 @@ class AddCollisionCommand : public Command {
     std::optional<urdf::Collision> initial_collision_;
     // Retained across undo/redo so geometry value and edits survive replay.
     std::optional<urdf::Collision> saved_collision_;
+    bool defer_refresh_ = false;
 };
 
 // Removes a collision element while retaining its data for undo.

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -57,6 +58,75 @@ inline Vector3 radiansToDisplayAngles(Vector3 rpy, bool degrees) {
 // Converts Euler RPY angles from the active display unit back to radians.
 inline Vector3 displayAnglesToRadians(Vector3 disp, bool degrees) {
     return degrees ? Vector3{disp.x * DEG2RAD, disp.y * DEG2RAD, disp.z * DEG2RAD} : disp;
+}
+
+// Returns true if s is valid UTF-8 containing only XML 1.0 Char codepoints
+// (U+0009, U+000A, U+000D, U+0020..U+D7FF, U+E000..U+FFFD, U+10000..U+10FFFF).
+inline bool isValidXmlString(const std::string& s) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        if (b0 < 0x80) {
+            cp = b0;
+            ++i;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            if (i + 1 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            cp = ((static_cast<uint32_t>(b0 & 0x1F) << 6) | static_cast<uint32_t>(b1 & 0x3F));
+            if (cp < 0x80) return false;  // Overlong encoding.
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            cp = ((static_cast<uint32_t>(b0 & 0x0F) << 12) |
+                  (static_cast<uint32_t>(b1 & 0x3F) << 6) | static_cast<uint32_t>(b2 & 0x3F));
+            if (cp < 0x800) return false;  // Overlong encoding.
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            cp = ((static_cast<uint32_t>(b0 & 0x07) << 18) |
+                  (static_cast<uint32_t>(b1 & 0x3F) << 12) |
+                  (static_cast<uint32_t>(b2 & 0x3F) << 6) | static_cast<uint32_t>(b3 & 0x3F));
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+        const bool xml_ok =
+            (cp == 0x09 || cp == 0x0A || cp == 0x0D || (cp >= 0x20 && cp <= 0xD7FF) ||
+             (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF));
+        if (!xml_ok) return false;
+    }
+    return true;
+}
+
+inline constexpr size_t kMaxPersistedNameBytes = 272;
+
+// Validates a persisted URDF identifier (empty check, byte cap, and XML 1.0 character validity).
+// Returns an error message on failure, or std::nullopt when valid.
+inline std::optional<std::string> validatePersistedNameError(
+    const std::string& value, const char* label, bool allow_empty = false,
+    size_t max_bytes = kMaxPersistedNameBytes) {
+    if (!allow_empty && value.empty()) {
+        return std::string(label) + " cannot be empty.";
+    }
+    if (value.size() > max_bytes) {
+        return std::string(label) + " exceeds maximum length of " + std::to_string(max_bytes) +
+               " bytes.";
+    }
+    if (!isValidXmlString(value)) {
+        return std::string(label) + " contains invalid XML characters.";
+    }
+    return std::nullopt;
 }
 
 // Returns the lowercased file extension of path (including leading dot, if any).

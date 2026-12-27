@@ -709,38 +709,6 @@ json subtreeResultToJson(const urdf::SubtreeCloneResult& sr) {
     };
 }
 
-bool isMutatingCommand(const std::string& cmd) {
-    static const std::set<std::string> kMutating = {
-        "new",
-        "open",
-        "reload",
-        "save",
-        "undo",
-        "redo",
-        "rename-robot",
-        "add-joint",
-        "delete-link",
-        "delete-joint",
-        "reparent-joint",
-        "rename-link",
-        "rename-joint",
-        "clone-subtree",
-        "mirror-subtree",
-        "update-link",
-        "update-joint",
-        "compute-inertia",
-        "fit-collision",
-        "material-add",
-        "material-update",
-        "material-rename",
-        "material-delete",
-        "set-pose",
-        "select",
-        "batch",
-    };
-    return kMutating.count(cmd) > 0;
-}
-
 std::string getDocId(const ExecutionHooks& hooks) {
     return hooks.get_document_id ? hooks.get_document_id() : std::string{};
 }
@@ -867,6 +835,10 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             !readOptBool(args, "discard_unsaved", parsed.discard_unsaved, err)) {
             return failOp(err);
         }
+        if (auto msg = editor::validatePersistedNameError(parsed.name, "Robot name",
+                                                          /*allow_empty=*/true)) {
+            return fail("invalid_argument", *msg, "name");
+        }
         return finishHook(hooks.on_new(parsed), /*sync_robot_after=*/true);
     }
     if (cmd == "open") {
@@ -968,7 +940,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 rejectUnknownKeys(args,
                                   {"output", "width", "height", "view", "views", "projection",
                                    "focus", "eye", "target", "overlays", "margin", "ortho_height",
-                                   "fov_deg", "background", "overwrite"},
+                                   "fov_deg", "background", "supersample", "overwrite"},
                                   "args")) {
             return failOp(*unk);
         }
@@ -1012,6 +984,11 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 vs.push_back(std::move(s));
             }
             parsed.views = std::move(vs);
+        }
+        if (args.contains("supersample")) {
+            bool ss = false;
+            if (!readStrictBool(args["supersample"], ss, "supersample", err)) return failOp(err);
+            parsed.supersample = ss;
         }
         if (args.contains("ortho_height")) {
             float oh = 0.0F;
@@ -1428,8 +1405,19 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "self-collision") {
-        if (auto unk = rejectUnknownKeys(args, {}, "args")) return failOp(*unk);
+        if (auto unk = rejectUnknownKeys(args, {"min_tested_pairs"}, "args")) return failOp(*unk);
+        std::optional<size_t> min_tested_pairs;
+        if (args.contains("min_tested_pairs")) {
+            size_t min_p = 0;
+            ops::OpError err;
+            if (!readStrictSize(args["min_tested_pairs"], min_p, "min_tested_pairs", err)) {
+                return failOp(err);
+            }
+            min_tested_pairs = min_p;
+        }
         const urdf::SelfCollisionReport rep = urdf::detectSelfCollisionsDetailed(*ctx.robot);
+        const bool meets_min_tested_pairs =
+            !min_tested_pairs || rep.tested_pairs >= *min_tested_pairs;
         json pairs = json::array();
         json contacts = json::array();
         for (const auto& p : rep.pairs) {
@@ -1448,8 +1436,10 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         }
         out.ok = true;
         out.result = json{
-            {"collision_free", rep.pairs.empty() && rep.skipped_geometries.empty()},
+            {"collision_free",
+             rep.pairs.empty() && rep.skipped_geometries.empty() && meets_min_tested_pairs},
             {"complete", rep.skipped_geometries.empty()},
+            {"meets_min_tested_pairs", meets_min_tested_pairs},
             {"algorithm", "obb_sphere_sat"},
             {"count", rep.pairs.size()},
             {"pairs", std::move(pairs)},
@@ -1462,6 +1452,9 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
               {"tested_pairs", rep.tested_pairs},
               {"excluded_adjacent_pairs", rep.excluded_adjacent_pairs}}},
         };
+        if (min_tested_pairs) {
+            out.result["min_tested_pairs"] = *min_tested_pairs;
+        }
         return out;
     }
 
@@ -1565,7 +1558,21 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         }
 
         auto res = ops::addJoint(ctx, spec);
-        if (!res.ok || !res.value) return failOp(res.error);
+        if (!res.ok || !res.value) {
+            ops::OpError mapped = res.error;
+            if (mapped.field == "joint_name") {
+                mapped.field = "name";
+            } else if (mapped.field == "parent_link") {
+                mapped.field = "parent";
+            } else if (mapped.field.rfind("child.inertial", 0) == 0) {
+                mapped.field.replace(0, 14, "child_inertial");
+            } else if (mapped.field.rfind("child.visuals", 0) == 0) {
+                mapped.field.replace(0, 13, "child_visuals");
+            } else if (mapped.field.rfind("child.collisions", 0) == 0) {
+                mapped.field.replace(0, 16, "child_collisions");
+            }
+            return failOp(mapped);
+        }
         if (res.changed && hooks.on_mutated) hooks.on_mutated();
         out.ok = true;
         out.changed = res.changed;
@@ -1883,23 +1890,33 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "compute-inertia") {
-        if (auto unk =
-                rejectUnknownKeys(args, {"link", "from", "index", "mass", "apply"}, "args")) {
+        if (auto unk = rejectUnknownKeys(
+                args,
+                {"link", "from", "index", "indices", "all", "mass", "mass_fractions", "apply"},
+                "args")) {
             return failOp(*unk);
         }
         std::string link_name;
         std::string from = "visual";
-        size_t index = 0;
+        size_t single_index = 0;
+        bool all = false;
         float mass = 1.0F;
         bool apply = false;
         ops::OpError err;
         if (!requireString(args, "link", link_name, err) ||
-            !readOptString(args, "from", from, err) || !readOptSize(args, "index", index, err) ||
+            !readOptString(args, "from", from, err) ||
+            !readOptSize(args, "index", single_index, err) || !readOptBool(args, "all", all, err) ||
             !readOptBool(args, "apply", apply, err)) {
             return failOp(err);
         }
         if (from != "visual" && from != "collision") {
             return fail("invalid_argument", "'from' must be 'visual' or 'collision'.", "from");
+        }
+        const bool has_index = args.contains("index");
+        const bool has_indices = args.contains("indices");
+        if ((all && (has_index || has_indices)) || (has_index && has_indices)) {
+            return fail("invalid_argument",
+                        "Specify at most one of 'index', 'indices', or 'all=true'.", "indices");
         }
         if (!args.contains("mass") || !readStrictFloat(args["mass"], mass, "mass", err)) {
             return failOp(err.code.empty()
@@ -1907,8 +1924,65 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                                              "Missing required positive numeric field 'mass'."}
                               : err);
         }
-        auto res = ops::computeLinkInertia(ctx, link_name, from == "visual", index, mass, apply);
-        if (!res.ok || !res.value) return failOp(res.error);
+
+        std::vector<size_t> indices;
+        if (all) {
+            auto found = ops::findLinkStrict(*ctx.robot, link_name);
+            if (!found.value) return failOp(found.error);
+            const size_t n = (from == "visual") ? (*found.value)->link.visual.size()
+                                                : (*found.value)->link.collision.size();
+            if (n == 0) {
+                return fail("out_of_range",
+                            fmt::format("Link '{}' has no {} geometries.", link_name, from), "all");
+            }
+            indices.reserve(n);
+            for (size_t i = 0; i < n; ++i) indices.push_back(i);
+        } else if (has_indices) {
+            if (!args["indices"].is_array() || args["indices"].empty()) {
+                return fail("invalid_argument",
+                            "'indices' must be a non-empty array of unsigned integers.", "indices");
+            }
+            indices.reserve(args["indices"].size());
+            for (size_t i = 0; i < args["indices"].size(); ++i) {
+                size_t idx = 0;
+                if (!readStrictSize(args["indices"][i], idx, fmt::format("indices[{}]", i), err)) {
+                    return failOp(err);
+                }
+                indices.push_back(idx);
+            }
+        } else {
+            indices.push_back(single_index);
+        }
+
+        std::vector<float> mass_fractions;
+        if (args.contains("mass_fractions")) {
+            if (!args["mass_fractions"].is_array() || args["mass_fractions"].empty()) {
+                return fail("invalid_argument",
+                            "'mass_fractions' must be a non-empty array of positive numbers.",
+                            "mass_fractions");
+            }
+            mass_fractions.reserve(args["mass_fractions"].size());
+            for (size_t i = 0; i < args["mass_fractions"].size(); ++i) {
+                float f = 0.0F;
+                if (!readStrictFloat(args["mass_fractions"][i], f,
+                                     fmt::format("mass_fractions[{}]", i), err)) {
+                    return failOp(err);
+                }
+                mass_fractions.push_back(f);
+            }
+        }
+
+        auto res = ops::computeLinkInertia(ctx, link_name, from == "visual", indices, mass, apply,
+                                           mass_fractions);
+        if (!res.ok || !res.value) {
+            ops::OpError mapped = res.error;
+            if (!has_indices && !all && mapped.field == "indices[0]") {
+                mapped.field = "index";
+            } else if (all && mapped.field.rfind("indices[", 0) == 0) {
+                mapped.field = "all";
+            }
+            return failOp(mapped);
+        }
         if (res.changed && hooks.on_mutated) hooks.on_mutated();
         urdf::Inertial proposed;
         proposed.origin = urdf::Origin(res.value->inertial.center_of_mass, Vector3Zero());
@@ -1916,10 +1990,23 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         proposed.inertia = res.value->inertial.inertia;
         out.ok = true;
         out.changed = res.changed;
+        out.warnings = std::move(res.warnings);
+        const char* assumptions =
+            (res.value->inertial.has_overlap && res.value->inertial.overlap_is_approximate)
+                ? "possible_overlapping_solids_obb_bound_additive_approximation"
+                : (res.value->inertial.has_overlap
+                       ? "overlapping_solids_additive_approximation_double_counts_overlap"
+                       : (res.value->used_indices.size() > 1
+                              ? "non_overlapping_uniform_solids_combined_via_parallel_axis"
+                              : "uniform_density_closed_solid_in_link_frame"));
         out.result = json{
             {"applied", res.value->applied},
+            {"used_indices", res.value->used_indices},
+            {"weighting", res.value->weighting},
+            {"overlap_detected", res.value->inertial.has_overlap},
+            {"overlap_is_approximate", res.value->inertial.overlap_is_approximate},
             {"volume", numOrNull(res.value->inertial.volume)},
-            {"assumptions", "uniform_density_closed_solid_in_link_frame"},
+            {"assumptions", assumptions},
             {"inertial", inertialToJson(proposed)},
         };
         return out;
@@ -1972,6 +2059,114 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             {"collision_index",
              res.value->collision_index ? json(*res.value->collision_index) : json(nullptr)},
             {"collision", collisionToJson(res.value->collision)},
+        };
+        return out;
+    }
+
+    if (cmd == "add-compound") {
+        if (auto unk = rejectUnknownKeys(
+                args, {"link", "target", "shape", "origin", "material", "name_prefix"}, "args")) {
+            return failOp(*unk);
+        }
+        std::string link_name;
+        std::string target = "visual";
+        std::optional<urdf::Origin> origin;
+        std::optional<std::string> material;
+        std::string name_prefix;
+        ops::OpError err;
+        if (!requireString(args, "link", link_name, err) ||
+            !readOptString(args, "target", target, err) ||
+            !readOptNullable(args, "origin", "origin", origin, urdf::Origin{}, readOrigin, err) ||
+            !readOptNullable(args, "material", "material", material, std::string{},
+                             readStrictString, err) ||
+            !readOptString(args, "name_prefix", name_prefix, err)) {
+            return failOp(err);
+        }
+        if (!args.contains("shape") || !args["shape"].is_object()) {
+            return fail("invalid_argument", "'shape' must be a JSON object.", "shape");
+        }
+        const json& shape_json = args["shape"];
+        std::string shape_type;
+        if (!requireString(shape_json, "type", shape_type, err)) {
+            err.field = "shape." + err.field;
+            return failOp(err);
+        }
+
+        ops::CompoundShapeSpec spec;
+        if (shape_type == "capsule") {
+            if (auto unk = rejectUnknownKeys(shape_json, {"type", "radius", "length"}, "shape")) {
+                return failOp(*unk);
+            }
+            spec.kind = ops::CompoundShapeSpec::Kind::kCapsule;
+            if (!shape_json.contains("radius") ||
+                !readStrictFloat(shape_json["radius"], spec.radius, "shape.radius", err) ||
+                !shape_json.contains("length") ||
+                !readStrictFloat(shape_json["length"], spec.length, "shape.length", err)) {
+                if (err.code.empty()) {
+                    return fail("invalid_argument", "Capsule shape requires 'radius' and 'length'.",
+                                "shape");
+                }
+                return failOp(err);
+            }
+        } else if (shape_type == "rounded_box") {
+            if (auto unk = rejectUnknownKeys(shape_json, {"type", "size", "radius"}, "shape")) {
+                return failOp(*unk);
+            }
+            spec.kind = ops::CompoundShapeSpec::Kind::kRoundedBox;
+            if (!shape_json.contains("size") ||
+                !readVec3(shape_json["size"], spec.size, "shape.size", err) ||
+                !shape_json.contains("radius") ||
+                !readStrictFloat(shape_json["radius"], spec.radius, "shape.radius", err)) {
+                if (err.code.empty()) {
+                    return fail("invalid_argument",
+                                "Rounded box shape requires 'size' and 'radius'.", "shape");
+                }
+                return failOp(err);
+            }
+        } else if (shape_type == "label") {
+            if (auto unk = rejectUnknownKeys(
+                    shape_json, {"type", "text", "height", "thickness", "stroke_width", "align"},
+                    "shape")) {
+                return failOp(*unk);
+            }
+            spec.kind = ops::CompoundShapeSpec::Kind::kLabel;
+            if (!requireString(shape_json, "text", spec.text, err)) {
+                err.field = "shape." + err.field;
+                return failOp(err);
+            }
+            if (!readOptFloat(shape_json, "height", spec.height, "shape", err) ||
+                !readOptFloat(shape_json, "thickness", spec.thickness, "shape", err) ||
+                !readOptString(shape_json, "align", spec.align, err)) {
+                if (err.field == "align") err.field = "shape.align";
+                return failOp(err);
+            }
+            if (shape_json.contains("stroke_width")) {
+                float sw = 0.0F;
+                if (!readStrictFloat(shape_json["stroke_width"], sw, "shape.stroke_width", err)) {
+                    return failOp(err);
+                }
+                spec.stroke_width = sw;
+            }
+        } else {
+            return fail("invalid_argument",
+                        "Unsupported compound shape type '" + shape_type +
+                            "'. Expected capsule, rounded_box, or label.",
+                        "shape.type");
+        }
+
+        auto res =
+            ops::addCompoundToLink(ctx, link_name, spec, target, origin, material, name_prefix);
+        if (!res.ok || !res.value) return failOp(res.error);
+        if (res.changed && hooks.on_mutated) hooks.on_mutated();
+        out.ok = true;
+        out.changed = res.changed;
+        out.result = json{
+            {"link", link_name},
+            {"target", target},
+            {"shape_type", shape_type},
+            {"primitive_count", res.value->primitive_count},
+            {"visual_indices", res.value->visual_indices},
+            {"collision_indices", res.value->collision_indices},
         };
         return out;
     }
@@ -2098,6 +2293,39 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
 
 }  // namespace
 
+bool isMutatingCommand(const std::string& cmd) {
+    static const std::set<std::string> kMutating = {
+        "new",
+        "open",
+        "reload",
+        "save",
+        "undo",
+        "redo",
+        "rename-robot",
+        "add-joint",
+        "delete-link",
+        "delete-joint",
+        "reparent-joint",
+        "rename-link",
+        "rename-joint",
+        "clone-subtree",
+        "mirror-subtree",
+        "update-link",
+        "update-joint",
+        "compute-inertia",
+        "fit-collision",
+        "add-compound",
+        "material-add",
+        "material-update",
+        "material-rename",
+        "material-delete",
+        "set-pose",
+        "select",
+        "batch",
+    };
+    return kMutating.count(cmd) > 0;
+}
+
 bool validateStrictJson(const std::string& input, std::string& error_out) {
     json parsed;
     return parseStrictJson(input, parsed, error_out);
@@ -2133,7 +2361,7 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"bounds", {{"link", "string?"}}},
         {"validate", {{"strict", "bool?"}}},
         {"stats", json::object()},
-        {"self-collision", json::object()},
+        {"self-collision", {{"min_tested_pairs", "uint?(fail check if tested_pairs < N)"}}},
         {"export-urdf", {{"target_dir", "string?"}}},
         {"rename-robot", {{"name", "string"}}},
         {"add-joint",
@@ -2176,8 +2404,11 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"compute-inertia",
          {{"link", "string"},
           {"from", "visual|collision?"},
-          {"index", "uint?"},
+          {"index", "uint?(mutually exclusive with indices/all)"},
+          {"indices", "[uint]?(combine multiple shapes via parallel-axis theorem)"},
+          {"all", "bool?(combine all shapes on the link)"},
           {"mass", "float>0"},
+          {"mass_fractions", "[float>0]?(optional weights summing to 1.0, matching shape count)"},
           {"apply", "bool?"}}},
         {"fit-collision",
          {{"link", "string"},
@@ -2185,6 +2416,16 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"shape", "copy|box|cylinder|sphere?"},
           {"apply", "bool?"},
           {"replace_index", "uint?"}}},
+        {"add-compound",
+         {{"link", "string"},
+          {"target", "visual|collision|both?(default visual; label requires visual)"},
+          {"shape", "compound_shape"},
+          {"origin", "origin?"},
+          {"material",
+           fmt::format("string(existing global material, <={} bytes)?(visual/both only)",
+                       ops::kMaxPersistedNameBytes)},
+          {"name_prefix",
+           fmt::format("string(<={} bytes, valid XML)?", ops::kMaxCompoundNamePrefixBytes)}}},
         {"material-add", {{"name", "string"}, {"rgba", "[r,g,b,a]?"}, {"texture_file", "string?"}}},
         {"material-update",
          {{"name", "string"}, {"rgba", "[r,g,b,a]|null?"}, {"texture_file", "string|null?"}}},
@@ -2211,6 +2452,7 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"ortho_height", "float>0?(ortho only, meters)"},
           {"fov_deg", "float(1..170)?(persp only, default 45)"},
           {"background", "render_background?(default LIGHTGRAY)"},
+          {"supersample", "bool?(default auto 2x when 2*tile<=4096, else 1x; false disables SSAA)"},
           {"overwrite", "bool?(default false)"}}},
         {"batch",
          {{"commands", "[{cmd,args?}]"},
@@ -2228,6 +2470,25 @@ std::string buildCapabilitiesJson(bool pretty) {
            {{"type", "mesh"},
             {"filename", "string(non-empty)"},
             {"scale", "vec3?(non-zero, default [1,1,1])"}}}}},
+        {"compound_shape",
+         {{"capsule",
+           {{"type", "capsule"},
+            {"radius", "float>0"},
+            {"length", "float>0(cylindrical length between sphere centers along local Z)"}}},
+          {"rounded_box",
+           {{"type", "rounded_box"},
+            {"size", "[sx, sy, sz] > 0(outer dimensions)"},
+            {"radius", "float(0 < 2*radius < min(size))"}}},
+          {"label",
+           {{"type", "label"},
+            {"text",
+             fmt::format("string(1..{} chars, <= {} strokes, >=1 visible char; A-Z/a-z normalized "
+                         "to uppercase, 0-9, space, - _ . : / +; local XY, +X right, +Y up)",
+                         ops::kMaxLabelChars, ops::kMaxLabelPrimitives)},
+            {"height", "float>0?(default 0.05)"},
+            {"thickness", "float>0?(default 0.002)"},
+            {"stroke_width", "float(0 < w <= 0.5*height)?(default 0.14*height)"},
+            {"align", "left|center|right?(default center)"}}}}},
         {"inertia",
          {{"ixx", "float>=0"},
           {"iyy", "float>=0"},
@@ -2314,8 +2575,8 @@ std::string buildCapabilitiesJson(bool pretty) {
                                         "reparent-joint", "rename-link", "rename-joint",
                                         "clone-subtree", "mirror-subtree"})},
              {"edit", json::array({"update-link", "update-joint", "compute-inertia",
-                                   "fit-collision", "material-add", "material-update",
-                                   "material-rename", "material-delete"})},
+                                   "fit-collision", "add-compound", "material-add",
+                                   "material-update", "material-rename", "material-delete"})},
              {"view", json::array({"set-pose", "select", "render"})},
              {"batch", json::array({"batch"})},
          }},

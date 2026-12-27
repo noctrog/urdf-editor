@@ -262,6 +262,7 @@ class App {
     std::string rename_error_;
     std::string material_rename_error_;
     std::string inertial_error_;
+    std::string inertial_warning_;
 
     // Tracks an active rename InputText draft so unmounting it (clicking another tree node,
     // clicking the 3D viewport, collapsing a material header, or saving/closing) still commits.

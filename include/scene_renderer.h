@@ -123,6 +123,7 @@ struct PreparedRender {
     RenderMode mode = RenderMode::kSingle;
     int tile_width = 0;
     int tile_height = 0;
+    int supersample_factor = 1;
     int grid_cols = 1;
     int grid_rows = 1;
     std::vector<PreparedView> views;

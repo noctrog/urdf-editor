@@ -1,6 +1,7 @@
 #pragma once
 
 #include <command.h>
+#include <editor_utils.h>
 #include <robot.h>
 
 #include <cstddef>
@@ -215,6 +216,8 @@ struct ComputeInertiaResult {
     urdf::ComputedInertial inertial;
     float mass = 0.0F;
     bool applied = false;
+    std::vector<size_t> used_indices;
+    std::string weighting = "volume";
 };
 
 // Result of fitLinkCollision() (applied is true only when written to the link).
@@ -222,6 +225,34 @@ struct FitCollisionResult {
     urdf::Collision collision;
     bool applied = false;
     std::optional<size_t> collision_index;
+};
+
+// Shared limits for persisted URDF names, addCompoundToLink() expansion, and capabilities.
+inline constexpr size_t kMaxPersistedNameBytes = editor::kMaxPersistedNameBytes;
+inline constexpr size_t kMaxCompoundNamePrefixBytes = 256;
+inline constexpr size_t kMaxLabelChars = 64;
+inline constexpr size_t kMaxLabelPrimitives = 512;
+
+// Specification for expanding a compound helper shape into standard URDF Box/Cylinder/Sphere
+// primitives on a link.
+struct CompoundShapeSpec {
+    enum class Kind { kCapsule, kRoundedBox, kLabel };
+    Kind kind = Kind::kCapsule;
+    float radius = 0.0F;
+    float length = 0.0F;
+    Vector3 size{0.0F, 0.0F, 0.0F};
+    std::string text;
+    float height = 0.05F;
+    float thickness = 0.002F;
+    std::optional<float> stroke_width;  // Optional; omitted defaults to 0.14 * height.
+    std::string align = "center";
+};
+
+// Indices and primitive count created by addCompoundToLink().
+struct AddCompoundResult {
+    std::vector<size_t> visual_indices;
+    std::vector<size_t> collision_indices;
+    size_t primitive_count = 0;
 };
 
 // Parses a URDF joint type string ("revolute", "continuous", "prismatic", "fixed", "floating",
@@ -281,8 +312,15 @@ OpResult<void> updateLink(EditContext& ctx, const std::string& link_name, const 
 OpResult<void> updateJoint(EditContext& ctx, const std::string& joint_name,
                            const JointPatch& patch);
 
-// Computes mass properties from a link's visual or collision geometry (applies only when
-// requested).
+// Computes mass properties from one or more visual or collision geometries on link_name using the
+// parallel-axis theorem (applies only when requested).
+OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::string& link_name,
+                                                  bool from_visual,
+                                                  const std::vector<size_t>& indices, float mass,
+                                                  bool apply,
+                                                  const std::vector<float>& mass_fractions = {});
+
+// Single-index overload forwarding to computeLinkInertia(..., {index}, ...).
 OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::string& link_name,
                                                   bool from_visual, size_t index, float mass,
                                                   bool apply);
@@ -292,6 +330,15 @@ OpResult<FitCollisionResult> fitLinkCollision(EditContext& ctx, const std::strin
                                               size_t visual_index, urdf::FitCollisionShape shape,
                                               bool apply,
                                               std::optional<size_t> replace_index = std::nullopt);
+
+// Expands a compound shape (capsule, rounded_box, or stroke label) into standard URDF primitives
+// and appends them to link_name as one atomic undoable command.
+OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::string& link_name,
+                                              const CompoundShapeSpec& spec,
+                                              const std::string& target,
+                                              const std::optional<urdf::Origin>& origin,
+                                              const std::optional<std::string>& material_name,
+                                              const std::string& name_prefix = "");
 
 // Global material operations (add, update color/texture, rename, delete).
 OpResult<void> addMaterial(EditContext& ctx, urdf::Material material);

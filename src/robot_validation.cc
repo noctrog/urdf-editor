@@ -239,22 +239,12 @@ std::vector<ValidationMessage> Robot::validate() const {
                                 fmt::format("Link '{}': zero or negative mass", ln->link.name)});
             }
 
-            const Inertia& in = ln->link.inertial->inertia;
-            const double d2 =
-                static_cast<double>(in.ixx) * in.iyy - static_cast<double>(in.ixy) * in.ixy;
-            const double d3 =
-                static_cast<double>(in.ixx) *
-                    (static_cast<double>(in.iyy) * in.izz - static_cast<double>(in.iyz) * in.iyz) -
-                static_cast<double>(in.ixy) *
-                    (static_cast<double>(in.ixy) * in.izz - static_cast<double>(in.iyz) * in.ixz) +
-                static_cast<double>(in.ixz) *
-                    (static_cast<double>(in.ixy) * in.iyz - static_cast<double>(in.iyy) * in.ixz);
-            if (in.ixx <= 0.0f || in.iyy <= 0.0f || in.izz <= 0.0f || d2 <= 0.0 || d3 <= 0.0) {
+            const InertiaValidity validity = classifyPhysicalInertia(ln->link.inertial->inertia);
+            if (validity == InertiaValidity::kNotPositiveDefinite) {
                 msgs.push_back({ValidationMessage::kWarning,
                                 fmt::format("Link '{}': inertia tensor is not positive definite",
                                             ln->link.name)});
-            } else if (in.ixx + in.iyy < in.izz - 1e-6f || in.ixx + in.izz < in.iyy - 1e-6f ||
-                       in.iyy + in.izz < in.ixx - 1e-6f) {
+            } else if (validity == InertiaValidity::kTriangleViolation) {
                 msgs.push_back(
                     {ValidationMessage::kWarning,
                      fmt::format("Link '{}': inertia tensor violates triangle inequality",

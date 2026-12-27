@@ -449,3 +449,220 @@ TEST_CASE("computeMeshInertia: handles far-from-origin meshes and rejects open/d
     planar.vertices = tri_verts;
     CHECK_FALSE(urdf::computeMeshInertia(1.0F, {planar}).valid);
 }
+
+TEST_CASE("computeCombinedInertial: parallel-axis theorem, weighting, and off-diagonal sign") {
+    // Two identical 0.2 x 0.4 x 0.6 boxes symmetrically offset at x = -1 and x = +1, total mass 10.
+    const urdf::Geometry box_geom(urdf::Box({0.2F, 0.4F, 0.6F}));
+    std::vector<urdf::InertiaPartSpec> sym_parts = {
+        {&box_geom, urdf::Origin({-1.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&box_geom, urdf::Origin({1.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto sym = urdf::computeCombinedInertial(10.0F, sym_parts);
+    REQUIRE(sym.valid);
+    const float single_vol = 0.2F * 0.4F * 0.6F;
+    CHECK(sym.volume == doctest::Approx(2.0F * single_vol));
+    CHECK(sym.center_of_mass.x == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(sym.center_of_mass.y == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(sym.center_of_mass.z == doctest::Approx(0.0F).epsilon(1e-5));
+    // Each box has mass 5 and local Ixx = 5*(0.4^2+0.6^2)/12, Iyy = 5*(0.2^2+0.6^2)/12,
+    // Izz = 5*(0.2^2+0.4^2)/12. Combined at x = +-1 adds M*1^2 = 10 to Iyy and Izz only.
+    const float ixx_exp = 10.0F * (0.4F * 0.4F + 0.6F * 0.6F) / 12.0F;
+    const float iyy_exp = 10.0F * (0.2F * 0.2F + 0.6F * 0.6F) / 12.0F + 10.0F;
+    const float izz_exp = 10.0F * (0.2F * 0.2F + 0.4F * 0.4F) / 12.0F + 10.0F;
+    CHECK(sym.inertia.ixx == doctest::Approx(ixx_exp).epsilon(1e-4));
+    CHECK(sym.inertia.iyy == doctest::Approx(iyy_exp).epsilon(1e-4));
+    CHECK(sym.inertia.izz == doctest::Approx(izz_exp).epsilon(1e-4));
+    CHECK(sym.inertia.ixy == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(sym.inertia.ixz == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(sym.inertia.iyz == doctest::Approx(0.0F).epsilon(1e-5));
+
+    // Explicit mass fractions [0.75, 0.25] at (-1, -1, 0) and (+1, +1, 0), total mass 4:
+    // m0 = 3 at (-1, -1, 0), m1 = 1 at (+1, +1, 0) -> CoM = (-0.5, -0.5, 0).
+    // Offsets from CoM: d0 = (-0.5, -0.5, 0), d1 = (+1.5, +1.5, 0).
+    // Parallel-axis Ixy = -(m0*d0x*d0y + m1*d1x*d1y) = -(3*0.25 + 1*2.25) = -3.0.
+    const urdf::Geometry sph_geom(urdf::Sphere(0.1F));
+    std::vector<urdf::InertiaPartSpec> frac_parts = {
+        {&sph_geom, urdf::Origin({-1.0F, -1.0F, 0.0F}, Vector3Zero()), nullptr, 0.75F},
+        {&sph_geom, urdf::Origin({1.0F, 1.0F, 0.0F}, Vector3Zero()), nullptr, 0.25F},
+    };
+    const auto frac = urdf::computeCombinedInertial(4.0F, frac_parts);
+    REQUIRE(frac.valid);
+    CHECK(frac.center_of_mass.x == doctest::Approx(-0.5F).epsilon(1e-5));
+    CHECK(frac.center_of_mass.y == doctest::Approx(-0.5F).epsilon(1e-5));
+    CHECK(frac.center_of_mass.z == doctest::Approx(0.0F).epsilon(1e-5));
+    const float i_sph_total = 0.4F * 4.0F * 0.1F * 0.1F;
+    const float shift_xy = 3.0F * 0.25F + 1.0F * 2.25F;  // = 3.0
+    CHECK(frac.inertia.ixx == doctest::Approx(i_sph_total + shift_xy).epsilon(1e-4));
+    CHECK(frac.inertia.iyy == doctest::Approx(i_sph_total + shift_xy).epsilon(1e-4));
+    CHECK(frac.inertia.izz == doctest::Approx(i_sph_total + 2.0F * shift_xy).epsilon(1e-4));
+    CHECK(frac.inertia.ixy == doctest::Approx(-3.0F).epsilon(1e-4));
+    CHECK(frac.inertia.ixz == doctest::Approx(0.0F).epsilon(1e-5));
+    CHECK(frac.inertia.iyz == doctest::Approx(0.0F).epsilon(1e-5));
+
+    // Rejects empty parts, non-positive mass, and invalid mass fractions.
+    CHECK_FALSE(urdf::computeCombinedInertial(1.0F, {}).valid);
+    CHECK_FALSE(urdf::computeCombinedInertial(0.0F, sym_parts).valid);
+    std::vector<urdf::InertiaPartSpec> mixed_frac = {
+        {&sph_geom, std::nullopt, nullptr, 0.5F},
+        {&sph_geom, std::nullopt, nullptr, 0.0F},
+    };
+    CHECK_FALSE(urdf::computeCombinedInertial(1.0F, mixed_frac).valid);
+
+    // Overlap detection distinguishes overlapping capsule primitives from flush-touching boxes.
+    const urdf::Geometry cyl_geom(urdf::Cylinder(0.05F, 0.20F));
+    const urdf::Geometry cap_sph(urdf::Sphere(0.05F));
+    const std::vector<urdf::InertiaPartSpec> cap_parts = {
+        {&cyl_geom, urdf::Origin(), nullptr, std::nullopt},
+        {&cap_sph, urdf::Origin({0.0F, 0.0F, 0.10F}, Vector3Zero()), nullptr, std::nullopt},
+        {&cap_sph, urdf::Origin({0.0F, 0.0F, -0.10F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto cap_in = urdf::computeCombinedInertial(1.0F, cap_parts);
+    REQUIRE(cap_in.valid);
+    CHECK(cap_in.has_overlap);
+
+    const std::vector<urdf::InertiaPartSpec> touching_boxes = {
+        {&box_geom, urdf::Origin({-0.1F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&box_geom, urdf::Origin({0.1F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto touch_in = urdf::computeCombinedInertial(2.0F, touching_boxes);
+    REQUIRE(touch_in.valid);
+    CHECK_FALSE(touch_in.has_overlap);
+
+    // Scale-relative off-diagonal cleanup preserves physically significant micro-scale Ixy.
+    const urdf::Geometry micro_sph(urdf::Sphere(0.0001F));
+    const std::vector<urdf::InertiaPartSpec> micro_parts = {
+        {&micro_sph, urdf::Origin({-0.001F, -0.001F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&micro_sph, urdf::Origin({0.001F, 0.001F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto micro_in = urdf::computeCombinedInertial(5e-7F, micro_parts);
+    REQUIRE(micro_in.valid);
+    CHECK(micro_in.inertia.ixy < 0.0F);
+    CHECK(micro_in.inertia.ixy == doctest::Approx(-5e-13).scale(0.0).epsilon(1e-3));
+
+    // Extreme aspect ratio whose float32 narrowing produces a singular tensor is rejected.
+    const std::vector<urdf::InertiaPartSpec> singular_parts = {
+        {&micro_sph, urdf::Origin({-1.0F, -1.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&micro_sph, urdf::Origin({1.0F, 1.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    CHECK_FALSE(urdf::computeCombinedInertial(1.0F, singular_parts).valid);
+
+    // Principal-moment triangle inequality rejects tensors whose diagonals look valid but whose
+    // eigenvalues violate l_i + l_j >= l_k (e.g. [1, 0.9, 0.9; ...], eigenvalues 2.8, 0.1, 0.1).
+    const urdf::Inertia bad_principal(1.0F, 1.0F, 1.0F, 0.9F, 0.9F, 0.9F);
+    CHECK(urdf::classifyPhysicalInertia(bad_principal) ==
+          urdf::InertiaValidity::kTriangleViolation);
+    CHECK_FALSE(urdf::isPhysicalInertia(bad_principal));
+
+    // Thin boxes accepted by computeCombinedInertial must also pass Robot::validate() cleanly.
+    const urdf::Geometry thin_box(urdf::Box({4.8F, 1.0F, 0.0001F}));
+    const std::vector<urdf::InertiaPartSpec> thin_parts = {
+        {&thin_box, urdf::Origin({0.0F, -1.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&thin_box, urdf::Origin({0.0F, 1.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto thin_in = urdf::computeCombinedInertial(10.0F, thin_parts);
+    REQUIRE(thin_in.valid);
+    CHECK(urdf::classifyPhysicalInertia(thin_in.inertia) == urdf::InertiaValidity::kValid);
+
+    // Axis-relative overlap detection catches thin-plate overlap without flagging flush contact.
+    const urdf::Geometry thin_plate(urdf::Box({1.0F, 1.0F, 0.00005F}));
+    const std::vector<urdf::InertiaPartSpec> overlap_plates = {
+        {&thin_plate, urdf::Origin({0.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&thin_plate, urdf::Origin({0.5F, 0.0F, 0.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto ov_plate_in = urdf::computeCombinedInertial(1.0F, overlap_plates);
+    REQUIRE(ov_plate_in.valid);
+    CHECK(ov_plate_in.has_overlap);
+
+    const std::vector<urdf::InertiaPartSpec> flush_plates = {
+        {&thin_plate, urdf::Origin({0.0F, 0.0F, -0.000025F}, Vector3Zero()), nullptr, std::nullopt},
+        {&thin_plate, urdf::Origin({0.0F, 0.0F, 0.000025F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto fl_plate_in = urdf::computeCombinedInertial(1.0F, flush_plates);
+    REQUIRE(fl_plate_in.valid);
+    CHECK_FALSE(fl_plate_in.has_overlap);
+
+    // Per-axis CoM cleanup does not erase small Y coordinates when X is huge.
+    const std::vector<urdf::InertiaPartSpec> huge_x_parts = {
+        {&sph_geom, urdf::Origin({1e9F, 0.0005F, -1.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&sph_geom, urdf::Origin({1e9F, 0.0005F, 1.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto huge_x_in = urdf::computeCombinedInertial(2.0F, huge_x_parts);
+    REQUIRE(huge_x_in.valid);
+    CHECK(huge_x_in.center_of_mass.y == doctest::Approx(0.0005).scale(0.0).epsilon(1e-3));
+    CHECK(huge_x_in.center_of_mass.z == doctest::Approx(0.0F));
+
+    // Rotated slender components preserve double-precision tensors across parallel-axis
+    // combination.
+    const urdf::Geometry rod_geom(urdf::Box({2.0F, 0.0001F, 0.0001F}));
+    const std::vector<urdf::InertiaPartSpec> rot_rods = {
+        {&rod_geom, urdf::Origin({0.0F, 0.0F, -1.0F}, {0.0F, 0.0F, PI * 0.25F}), nullptr,
+         std::nullopt},
+        {&rod_geom, urdf::Origin({0.0F, 0.0F, 1.0F}, {0.0F, 0.0F, PI * 0.25F}), nullptr,
+         std::nullopt},
+    };
+    const auto rot_in = urdf::computeCombinedInertial(1.0F, rot_rods);
+    REQUIRE(rot_in.valid);
+    CHECK(urdf::isPhysicalInertia(rot_in.inertia));
+    CHECK(rot_in.inertia.ixx == doctest::Approx(7.0F / 6.0F).epsilon(1e-4));
+    CHECK(rot_in.inertia.iyy == doctest::Approx(7.0F / 6.0F).epsilon(1e-4));
+    CHECK(rot_in.inertia.izz == doctest::Approx(1.0F / 3.0F).epsilon(1e-4));
+    CHECK(rot_in.inertia.ixy == doctest::Approx(-1.0F / 6.0F).epsilon(1e-4));
+
+    // Mixed-scale slender capsule (small sphere on long cylinder face) still detects overlap.
+    const urdf::Geometry slender_cyl(urdf::Cylinder(0.00005F, 2.0F));
+    const urdf::Geometry slender_cap(urdf::Sphere(0.00005F));
+    const std::vector<urdf::InertiaPartSpec> slender_cap_parts = {
+        {&slender_cyl, urdf::Origin(), nullptr, std::nullopt},
+        {&slender_cap, urdf::Origin({0.0F, 0.0F, 1.0F}, Vector3Zero()), nullptr, std::nullopt},
+        {&slender_cap, urdf::Origin({0.0F, 0.0F, -1.0F}, Vector3Zero()), nullptr, std::nullopt},
+    };
+    const auto sl_in = urdf::computeCombinedInertial(1.0F, slender_cap_parts);
+    REQUIRE(sl_in.valid);
+    CHECK(sl_in.has_overlap);
+    CHECK(sl_in.overlap_is_approximate);
+
+    // Exact Box/Box overlap sets overlap_is_approximate == false.
+    CHECK_FALSE(ov_plate_in.overlap_is_approximate);
+
+    // Non-unit mass fractions (e.g. [2, 3]) are rejected consistently with ops::computeLinkInertia.
+    const std::vector<urdf::InertiaPartSpec> bad_sum_parts = {
+        {&sph_geom, urdf::Origin({-1.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, 2.0F},
+        {&sph_geom, urdf::Origin({1.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, 3.0F},
+    };
+    CHECK_FALSE(urdf::computeCombinedInertial(1.0F, bad_sum_parts).valid);
+
+    // Mass-weighted CoM cleanup preserves genuine shift from a tiny distant mass.
+    const urdf::Geometry unit_box(urdf::Box({1.0F, 1.0F, 1.0F}));
+    const std::vector<urdf::InertiaPartSpec> distant_light = {
+        {&unit_box, urdf::Origin({0.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, 1.0F},
+        {&unit_box, urdf::Origin({1e9F, 0.0F, 0.0F}, Vector3Zero()), nullptr, 5e-13F},
+    };
+    const auto dl_in = urdf::computeCombinedInertial(1.0F, distant_light);
+    REQUIRE(dl_in.valid);
+    CHECK(dl_in.center_of_mass.x == doctest::Approx(0.0005).scale(0.0).epsilon(1e-2));
+
+    // Scale-relative mesh volume cutoff accepts tiny closed meshes (< 1e-12 m^3), including far
+    // coordinates where float scaling would collapse distinct vertices.
+    SyntheticBoxMesh tiny_cube({0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F});
+    const auto tiny_mesh_in =
+        urdf::computeMeshInertia(1e-6F, {tiny_cube.mesh}, {0.00005F, 0.00005F, 0.00005F});
+    REQUIRE(tiny_mesh_in.valid);
+    CHECK(tiny_mesh_in.volume == doctest::Approx(1.25e-13).scale(0.0).epsilon(1e-3));
+
+    SyntheticBoxMesh far_scaled_cube({16383999.0F, 0.0F, 0.0F}, {16384000.0F, 1.0F, 1.0F});
+    const auto far_scaled_in =
+        urdf::computeMeshInertia(1.0F, {far_scaled_cube.mesh}, {0.001F, 0.001F, 0.001F});
+    REQUIRE(far_scaled_in.valid);
+    CHECK(far_scaled_in.volume == doctest::Approx(1e-9).scale(0.0).epsilon(1e-3));
+
+    // Mixed-scale complete containment: tiny thin box inside a 1m cube near its face is detected.
+    const urdf::Geometry inner_thin(urdf::Box({1.0F, 1.0F, 0.00004F}));
+    const std::vector<urdf::InertiaPartSpec> contained_parts = {
+        {&unit_box, urdf::Origin({0.0F, 0.0F, 0.0F}, Vector3Zero()), nullptr, 0.5F},
+        {&inner_thin, urdf::Origin({0.0F, 0.0F, 0.499979F}, Vector3Zero()), nullptr, 0.5F},
+    };
+    const auto cont_in = urdf::computeCombinedInertial(1.0F, contained_parts);
+    REQUIRE(cont_in.valid);
+    CHECK(cont_in.has_overlap);
+    CHECK_FALSE(cont_in.overlap_is_approximate);
+}
