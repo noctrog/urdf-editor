@@ -915,10 +915,25 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         }
     };
 
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        if (errno != EINPROGRESS && errno != EAGAIN) {
+    while (true) {
+        if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) break;
+        const int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN) {
+            // On Linux AF_UNIX nonblocking sockets, EAGAIN means the listen queue is temporarily
+            // full and no connection attempt was queued; retry connect() until deadline.
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return fail("timeout", "Timed out waiting for urdf-editor IPC socket.");
+            }
+            const int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            (void)::poll(nullptr, 0, std::min(rem_ms, 5));
+            continue;
+        }
+        if (err != EINPROGRESS) {
             return fail("connection_failed",
-                        fmt::format("connect('{}') failed: {}", endpoint, std::strerror(errno)));
+                        fmt::format("connect('{}') failed: {}", endpoint, std::strerror(err)));
         }
         if (!waitReady(POLLOUT)) return res;
         int so_err = 0;
@@ -928,6 +943,7 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
                         fmt::format("connect('{}') failed: {}", endpoint,
                                     std::strerror(so_err != 0 ? so_err : errno)));
         }
+        break;
     }
 
     if (!verifyPeerOwner(fd)) {
@@ -1335,7 +1351,9 @@ bool BridgeServer::start(std::string& error_out, const std::filesystem::path& ru
     }
     (void)chmod(impl_->endpoint.c_str(), 0600);
 
-    if (listen(fd, static_cast<int>(kMaxClients)) != 0) {
+    // Use SOMAXCONN so bursts arriving between GUI frame ticks queue in the kernel instead of
+    // returning ECONNREFUSED/EAGAIN while active accepted clients remain capped at kMaxClients.
+    if (listen(fd, std::max<int>(SOMAXCONN, static_cast<int>(kMaxClients))) != 0) {
         const int saved_err = errno;
         close(fd);
         removeOwnedSocketIfPresent(sock_path, impl_->runtime_dir);

@@ -255,6 +255,7 @@ if(BUILD_TESTING)
         tests/test_robot_ops_api_coverage.cc
         tests/test_agent_ipc.cc
         tests/test_scene_renderer.cc
+        tests/test_fuzz_properties.cc
     )
     target_compile_definitions(unit_tests PRIVATE
         URDF_EDITOR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
