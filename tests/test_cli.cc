@@ -1,14 +1,30 @@
+#include <agent_ipc.h>
+#include <agent_protocol.h>
 #include <cli.h>
+#include <command.h>
 #include <doctest/doctest.h>
+#include <robot.h>
+#include <robot_ops_api.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -31,6 +47,212 @@ struct TempDir {
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
     }
+};
+
+// Short, owner-only runtime directory that stays well within macOS's 104-byte sun_path limit.
+struct ShortRuntimeDir {
+    std::filesystem::path path;
+    bool owned = false;
+    explicit ShortRuntimeDir(const std::string& prefix) {
+        static std::atomic<uint64_t> counter{0};
+#ifdef _WIN32
+        const std::filesystem::path base = std::filesystem::temp_directory_path();
+#else
+        const std::filesystem::path base("/tmp");
+#endif
+        for (int attempt = 0; attempt < 32; ++attempt) {
+#ifdef _WIN32
+            const std::string name = prefix + "_" + ipc::generateRandomId().substr(0, 12) + "_" +
+                                     std::to_string(++counter);
+#else
+            const std::string name = prefix + "_" +
+                                     std::to_string(static_cast<long long>(getpid())) + "_" +
+                                     std::to_string(++counter);
+#endif
+            const std::filesystem::path candidate = base / name;
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                path = candidate;
+                owned = true;
+                break;
+            }
+        }
+        REQUIRE(owned);
+#ifndef _WIN32
+        REQUIRE(chmod(path.c_str(), 0700) == 0);
+        // Reserve room for '/<pid>-<16hex>.sock' + NUL within POSIX sun_path (104 bytes on macOS).
+        REQUIRE(path.string().size() + 36 < 104U);
+#endif
+    }
+    ShortRuntimeDir(const ShortRuntimeDir&) = delete;
+    ShortRuntimeDir& operator=(const ShortRuntimeDir&) = delete;
+    ~ShortRuntimeDir() {
+        if (!owned) return;
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct EnvGuard {
+    std::string var_name;
+    bool had_old = false;
+    std::string old_value;
+
+    EnvGuard(std::string name, std::optional<std::string> new_value) : var_name(std::move(name)) {
+        if (const char* cur = std::getenv(var_name.c_str())) {
+            had_old = true;
+            old_value = cur;
+        }
+        REQUIRE(apply(new_value));
+    }
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+    ~EnvGuard() {
+        if (had_old) {
+            CHECK(apply(old_value));
+        } else {
+            CHECK(apply(std::nullopt));
+        }
+    }
+
+   private:
+    bool apply(const std::optional<std::string>& val) const {
+#ifdef _WIN32
+        return _putenv_s(var_name.c_str(), val ? val->c_str() : "") == 0;
+#else
+        if (val) {
+            return setenv(var_name.c_str(), val->c_str(), 1) == 0;
+        }
+        return unsetenv(var_name.c_str()) == 0;
+#endif
+    }
+};
+
+void writeTextFile(const std::filesystem::path& file_path, const std::string& content) {
+    std::ofstream f(file_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.is_open());
+    f << content;
+    f.flush();
+    REQUIRE(f.good());
+}
+
+std::string readTextFile(const std::filesystem::path& file_path) {
+    std::ifstream f(file_path, std::ios::binary);
+    REQUIRE(f.is_open());
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+std::filesystem::path writeSampleArmUrdf(const std::filesystem::path& file_path) {
+    writeTextFile(file_path, R"(
+        <robot name="sample_arm">
+            <material name="blue">
+                <color rgba="0.1 0.2 0.8 1.0"/>
+            </material>
+            <link name="base">
+                <inertial>
+                    <mass value="2.0"/>
+                    <inertia ixx="0.1" iyy="0.1" izz="0.1" ixy="0" ixz="0" iyz="0"/>
+                </inertial>
+                <visual>
+                    <geometry><box size="0.4 0.4 0.4"/></geometry>
+                    <material name="blue"/>
+                </visual>
+                <collision><geometry><box size="0.4 0.4 0.4"/></geometry></collision>
+            </link>
+            <link name="upper">
+                <inertial>
+                    <mass value="1.0"/>
+                    <inertia ixx="0.05" iyy="0.05" izz="0.05" ixy="0" ixz="0" iyz="0"/>
+                </inertial>
+                <visual><geometry><box size="0.2 0.2 0.5"/></geometry></visual>
+            </link>
+            <link name="tip">
+                <inertial>
+                    <mass value="1.0"/>
+                    <inertia ixx="0.05" iyy="0.05" izz="0.05" ixy="0" ixz="0" iyz="0"/>
+                </inertial>
+                <collision><geometry><box size="0.4 0.4 0.4"/></geometry></collision>
+            </link>
+            <joint name="j1" type="revolute">
+                <parent link="base"/><child link="upper"/>
+                <origin xyz="1.0 0 0" rpy="0 0 0"/>
+                <axis xyz="0 0 1"/>
+                <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+            </joint>
+            <joint name="j2" type="prismatic">
+                <parent link="upper"/><child link="tip"/>
+                <axis xyz="1 0 0"/>
+                <limit lower="-2.0" upper="2.0" effort="10" velocity="1"/>
+            </joint>
+            <transmission name="tx_j1"><joint name="j1"/></transmission>
+        </robot>
+    )");
+    return file_path;
+}
+
+class LiveBridgeFixture {
+   public:
+    using Handler = std::function<std::string(const std::string&)>;
+
+    LiveBridgeFixture(const std::string& open_file, const std::string& robot_name, Handler fn)
+        : runtime_dir_("ucli_rt"),
+          rt_env_("URDF_EDITOR_RUNTIME_DIR", runtime_dir_.path.string()),
+          pid_env_("URDF_EDITOR_PID", std::nullopt),
+          handler_(std::move(fn)) {
+        std::string start_err;
+        REQUIRE(server_.start(start_err, runtime_dir_.path));
+        server_.updateMetadata(open_file, "", robot_name);
+        worker_ = std::thread([this]() {
+            while (!stop_.load()) {
+                server_.poll([this](const std::string& req) {
+                    Handler current_handler;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        recorded_.push_back(req);
+                        current_handler = handler_;
+                    }
+                    return current_handler(req);
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+    }
+
+    LiveBridgeFixture(const LiveBridgeFixture&) = delete;
+    LiveBridgeFixture& operator=(const LiveBridgeFixture&) = delete;
+
+    ~LiveBridgeFixture() {
+        stop_.store(true);
+        if (worker_.joinable()) worker_.join();
+        server_.stop();
+    }
+
+    void setHandler(Handler fn) {
+        std::lock_guard<std::mutex> lock(mu_);
+        handler_ = std::move(fn);
+    }
+
+    std::vector<std::string> takeRecordedRequests() {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<std::string> copy;
+        copy.swap(recorded_);
+        return copy;
+    }
+
+    int64_t pid() const { return server_.pid(); }
+
+   private:
+    ShortRuntimeDir runtime_dir_;
+    EnvGuard rt_env_;
+    EnvGuard pid_env_;
+    ipc::BridgeServer server_;
+    std::mutex mu_;
+    Handler handler_;
+    std::vector<std::string> recorded_;
+    std::atomic<bool> stop_{false};
+    std::thread worker_;
 };
 
 }  // namespace
@@ -400,5 +622,1054 @@ TEST_CASE("cli::runHeadless guards pose overwrite, validates xacro-arg names, an
         std::ostringstream err;
         CHECK(cli::runHeadless({"stats", urdf_path.string()}, bad_out, err) == 1);
         CHECK(err.str().find("write output") != std::string::npos);
+    }
+}
+
+TEST_CASE(
+    "cli::shouldRunHeadless and runHeadless handle numeric -v, --headless, and subcommand help") {
+    char prog[] = "urdf-editor";
+    char file[] = "robot.urdf";
+    char vflag[] = "-v";
+    char vnum[] = "2";
+    char vneg[] = "-1";
+    char bridge[] = "--agent-bridge";
+    char headless[] = "--headless";
+    char validate[] = "validate";
+
+    char* gui_num_v[] = {prog, vflag, vnum, file};
+    CHECK_FALSE(cli::shouldRunHeadless(4, gui_num_v));
+
+    char* gui_neg_v[] = {prog, vflag, vneg, file};
+    CHECK_FALSE(cli::shouldRunHeadless(4, gui_neg_v));
+
+    char* headless_num_v[] = {prog, vflag, vnum, validate, file};
+    CHECK(cli::shouldRunHeadless(5, headless_num_v));
+
+    char* headless_only[] = {prog, headless, file};
+    CHECK(cli::shouldRunHeadless(3, headless_only));
+
+    char* gui_bridge_headless[] = {prog, bridge, headless, file};
+    CHECK_FALSE(cli::shouldRunHeadless(4, gui_bridge_headless));
+
+    TempDir dir("urdf_cli_verb");
+    const auto urdf_file = writeSampleArmUrdf(dir.path / "arm.urdf");
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({}, out, err) == 0);
+        CHECK(out.str().find("Usage:") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"--headless"}, out, err) == 2);
+        CHECK(err.str().find("--agent-bridge") != std::string::npos);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"-v", "1", "stats", urdf_file.string()}, out, err) == 0);
+        CHECK(json::parse(out.str())["result"]["robot"] == "sample_arm");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"-v", "INFO", "stats", urdf_file.string()}, out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "-v", "2", urdf_file.string()}, out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "-v", urdf_file.string()}, out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"validate", "--help"}, out, err) == 0);
+        CHECK(out.str().find("Headless JSON CLI") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "-h"}, out, err) == 0);
+        CHECK(out.str().find("Headless JSON CLI") != std::string::npos);
+    }
+}
+
+TEST_CASE("cli::runHeadless skill subcommand covers help, show, install, idempotency, and errors") {
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill"}, out, err) == 0);
+        CHECK(out.str().find("skill show") != std::string::npos);
+        CHECK(out.str().find("skill install") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "--help"}, out, err) == 0);
+        CHECK(out.str().find("skill show") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "show"}, out, err) == 0);
+        CHECK(out.str().find("urdf-editor") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "unknown_op"}, out, err) == 2);
+        CHECK(err.str().find("unknown skill subcommand") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir"}, out, err) == 2);
+        CHECK(err.str().find("--dir requires a path") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", ""}, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--bogus"}, out, err) == 2);
+        CHECK(err.str().find("unknown option") != std::string::npos);
+    }
+
+    TempDir dir("urdf_cli_skill");
+    const auto dest = dir.path / "urdf-editor" / "SKILL.md";
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(std::filesystem::is_regular_file(dest));
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+
+    writeTextFile(dest, "custom modified skill\n");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string()}, out, err) == 1);
+        CHECK(err.str().find("--overwrite") != std::string::npos);
+        CHECK(readTextFile(dest) == "custom modified skill\n");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", dir.path.string(), "--overwrite"}, out,
+                               err) == 0);
+        CHECK(readTextFile(dest) != "custom modified skill\n");
+    }
+
+    const auto blocker = dir.path / "not_a_dir";
+    writeTextFile(blocker, "blocker");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install", "--dir", blocker.string()}, out, err) == 1);
+        CHECK(err.str().find("failed to create") != std::string::npos);
+    }
+
+    TempDir fake_home("urdf_cli_home");
+#ifdef _WIN32
+    const std::string home_var = "USERPROFILE";
+#else
+    const std::string home_var = "HOME";
+#endif
+    {
+        EnvGuard home_guard(home_var, fake_home.path.string());
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install"}, out, err) == 0);
+        CHECK(std::filesystem::is_regular_file(fake_home.path / ".agents" / "skills" /
+                                               "urdf-editor" / "SKILL.md"));
+    }
+    {
+        EnvGuard empty_home(home_var, std::nullopt);
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"skill", "install"}, out, err) == 1);
+        CHECK(err.str().find("home directory") != std::string::npos);
+    }
+}
+
+TEST_CASE("cli::runHeadless parses typed flags, --args/--args-file, --patch-file, and errors") {
+    TempDir dir("urdf_cli_flags");
+    const auto urdf_file = writeSampleArmUrdf(dir.path / "arm.urdf");
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", "--link", "base", urdf_file.string(), "--json"}, out,
+                               err) == 0);
+        CHECK(json::parse(out.str())["result"]["name"] == "base");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--link"}, out, err) == 2);
+        CHECK(err.str().find("requires a value") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", urdf_file.string(), "--unknown-flag"}, out, err) == 2);
+        CHECK(err.str().find("unknown or unexpected") != std::string::npos);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", urdf_file.string(), "--min-tested-pairs", "-1"},
+                               out, err) == 2);
+        CHECK(err.str().find("non-negative integer") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", urdf_file.string(), "--min-tested-pairs", "1"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["check_passed"] == true);
+        CHECK(resp["result"]["meets_min_tested_pairs"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", urdf_file.string(), "--min-tested-pairs", "5"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["check_passed"] == false);
+        CHECK(resp["result"]["meets_min_tested_pairs"] == false);
+    }
+
+    const auto args_file = dir.path / "args.json";
+    writeTextFile(args_file, R"({"link":"base"})");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args", R"({"link":"upper"})"},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["result"]["name"] == "upper");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args", "[1,2]"}, out, err) == 2);
+        CHECK(err.str().find("JSON object") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args", "{bad"}, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args-file", args_file.string()},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["result"]["name"] == "base");
+    }
+    {
+        std::istringstream in(R"({"link":"tip"})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args-file", "-"}, out, err,
+                               &in) == 0);
+        CHECK(json::parse(out.str())["result"]["name"] == "tip");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-link", urdf_file.string(), "--args-file",
+                                (dir.path / "nope.json").string()},
+                               out, err) == 2);
+        CHECK(err.str().find("Could not open") != std::string::npos);
+    }
+    {
+        const auto rename_args = dir.path / "rename_args.json";
+        writeTextFile(rename_args, R"({"name":"renamed"})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", urdf_file.string(), "--args-file",
+                                rename_args.string(), "-o", rename_args.string()},
+                               out, err) == 2);
+        CHECK(err.str().find("must not overwrite input file") != std::string::npos);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(
+            cli::runHeadless({"add-joint", urdf_file.string(), "--parent", "base", "--name",
+                              "j_cont", "--child-link", "c_cont", "--type", "continuous", "--axis",
+                              "0,1,0", "--xyz", "0.1,0.2,0.3", "--rpy", "0,0,0.5", "--dry-run"},
+                             out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["changed"] == true);
+        CHECK(resp["output_written"] == false);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"add-joint", urdf_file.string(), "--axis", "0,1"}, out, err) == 2);
+        CHECK(err.str().find("--axis expects") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"add-joint", urdf_file.string(), "--xyz", "1,2"}, out, err) == 2);
+        CHECK(err.str().find("--xyz expects") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"add-joint", urdf_file.string(), "--rpy", "a,b,c"}, out, err) == 2);
+    }
+
+    for (const char* val : {"true", "1", "yes", "false", "0", "no"}) {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"mirror-subtree", urdf_file.string(), "--link", "upper", "--axis", "y", "--find",
+                   "upper", "--replace", "upper_r", "--mirror-mesh-scale", val, "--dry-run"},
+                  out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"mirror-subtree", urdf_file.string(), "--link", "upper",
+                                "--mirror-mesh-scale", "maybe", "--dry-run"},
+                               out, err) == 2);
+        CHECK(err.str().find("true or false") != std::string::npos);
+    }
+
+    const auto patch_file = dir.path / "patch.json";
+    writeTextFile(patch_file, R"({"inertial":{"mass":3.5}})");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"update-link", urdf_file.string(), "--link", "base", "--patch-file",
+                                patch_file.string(), "--dry-run"},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"update-link", urdf_file.string(), "--link", "base", "--patch-file",
+                                (dir.path / "missing_patch.json").string(), "--dry-run"},
+                               out, err) == 2);
+        CHECK(err.str().find("Could not open") != std::string::npos);
+    }
+
+    for (const auto& argv : std::vector<std::vector<std::string>>{
+             {"compute-inertia", urdf_file.string(), "--link", "base", "--mass", "not_a_num"},
+             {"compute-inertia", urdf_file.string(), "--link", "base", "--indices", "0,,1"},
+             {"compute-inertia", urdf_file.string(), "--link", "base", "--indices", "0,-1"},
+             {"compute-inertia", urdf_file.string(), "--link", "base", "--indices", "0,"},
+             {"compute-inertia", urdf_file.string(), "--link", "base", "--mass-fractions",
+              "0.5,abc"},
+         }) {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(argv, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"fit-collision", urdf_file.string(), "--link", "base", "--visual",
+                                "0", "--shape", "box", "--dry-run"},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"material-add", urdf_file.string(), "--name", "green", "--rgba",
+                                "0,1,0,1", "--texture", "green.png", "--dry-run"},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"material-update", urdf_file.string(), "--name", "blue", "--rgba",
+                                "null", "--texture", "null", "--dry-run"},
+                               out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"material-add", urdf_file.string(), "--name", "bad_mat", "--rgba",
+                                "1,0,0", "--dry-run"},
+                               out, err) == 2);
+        CHECK(err.str().find("--rgba expects") != std::string::npos);
+    }
+
+    const auto pose_file = dir.path / "pose.yaml";
+    writeTextFile(pose_file, "j1: 0.3\nj2: -0.2\n");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"set-pose", urdf_file.string(), "--set", "j1=0.25", "--set", "j2=-0.1"}, out,
+                  err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    for (const auto& argv : std::vector<std::vector<std::string>>{
+             {"set-pose", urdf_file.string(), "--set", "missing_eq"},
+             {"set-pose", urdf_file.string(), "--set", "j1=abc"},
+             {"set-pose", urdf_file.string(), "--yaml", (dir.path / "missing.yaml").string()},
+         }) {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(argv, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"set-pose", urdf_file.string(), "--yaml", pose_file.string()}, out,
+                               err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+}
+
+TEST_CASE(
+    "cli::runHeadless covers --new, request, batch --summary, persistence, and render guards") {
+    TempDir dir("urdf_cli_persist");
+    const auto urdf_file = writeSampleArmUrdf(dir.path / "arm.urdf");
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "--new"}, out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["result"]["robot"] == "robot");
+        CHECK(resp["result"]["links"] == 1);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", urdf_file.string(), "--new", "extra"}, out, err) == 2);
+        CHECK(err.str().find("cannot combine") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "--new", "bot", "--pose", "p.yaml"}, out, err) == 2);
+        CHECK(err.str().find("--pose cannot be combined") != std::string::npos);
+    }
+    {
+        std::string bad_name = "bad";
+        bad_name.push_back('\x01');
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", "--new", bad_name}, out, err) == 2);
+    }
+
+    const auto req_file = dir.path / "req.json";
+    writeTextFile(req_file, R"({"cmd":"stats"})");
+    for (const auto& argv : std::vector<std::vector<std::string>>{
+             {"request", urdf_file.string()},
+             {"request", urdf_file.string(), "--json"},
+             {"request", urdf_file.string(), "--file"},
+             {"request", urdf_file.string(), "--json", R"({"cmd":"stats"})", "extra_tok"},
+             {"request", urdf_file.string(), "--file", (dir.path / "no_req.json").string()},
+         }) {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(argv, out, err) == 2);
+    }
+    {
+        std::istringstream in(R"({"cmd":"stats"})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"request", urdf_file.string(), "--stdin"}, out, err, &in) == 0);
+        CHECK(json::parse(out.str())["result"]["robot"] == "sample_arm");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"request", urdf_file.string(), "--file", req_file.string()}, out,
+                               err) == 0);
+        CHECK(json::parse(out.str())["result"]["robot"] == "sample_arm");
+    }
+    {
+        const std::string apply_req =
+            R"({"cmd":"compute-inertia","args":{"link":"base","from":"visual","index":0,"mass":2.0,"apply":true}})";
+        std::ostringstream out1, err1;
+        CHECK(cli::runHeadless({"request", urdf_file.string(), "--json", apply_req}, out1, err1) ==
+              2);
+        CHECK(err1.str().find("--dry-run") != std::string::npos);
+
+        std::ostringstream out2, err2;
+        CHECK(cli::runHeadless({"request", urdf_file.string(), "--json", apply_req, "--dry-run"},
+                               out2, err2) == 0);
+        CHECK(json::parse(out2.str())["output_written"] == false);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"batch", urdf_file.string(), "--file", (dir.path / "no_batch.json").string()},
+                  out, err) == 2);
+    }
+    {
+        std::istringstream in(R"({"not_commands":[]})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--stdin", "--dry-run"}, out, err,
+                               &in) == 2);
+        CHECK(err.str().find("JSON array") != std::string::npos);
+    }
+    {
+        std::istringstream in(
+            R"({"commands":[{"cmd":"rename-robot","args":{"name":"sum_bot"}},{"cmd":"stats"}]})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--stdin", "--summary", "--dry-run"},
+                               out, err, &in) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["result"]["completed"] == 2);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o"}, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"rename-robot", urdf_file.string(), "--name", "x", "--in-place", "-o", "a.urdf"},
+                  out, err) == 2);
+        CHECK(err.str().find("cannot combine --in-place") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-robot", "--new", "x", "--name", "y", "--in-place"}, out,
+                               err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"export-urdf", urdf_file.string(), "-o", (dir.path / "bad.xacro").string()}, out,
+                  err) == 2);
+    }
+
+    const auto existing_out = dir.path / "existing.urdf";
+    writeTextFile(existing_out, "<robot name=\"old\"/>\n");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o", existing_out.string()},
+                               out, err) == 2);
+        CHECK(err.str().find("--overwrite") != std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"export-urdf", urdf_file.string(), "-o", existing_out.string(), "--overwrite"},
+                  out, err) == 0);
+        CHECK(readTextFile(existing_out).find("sample_arm") != std::string::npos);
+    }
+
+    const auto inplace_copy = writeSampleArmUrdf(dir.path / "inplace.urdf");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"rename-robot", inplace_copy.string(), "--name", "in_place_bot", "--in-place"},
+                  out, err) == 0);
+        CHECK(json::parse(out.str())["output_written"] == true);
+        CHECK(readTextFile(inplace_copy).find("in_place_bot") != std::string::npos);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"rename-joint", urdf_file.string(), "--old-name", "j1",
+                                "--new-name", "j1_new", "-o", "-"},
+                               out, err) == 0);
+        CHECK(out.str().find("j1_new") != std::string::npos);
+        CHECK(err.str().find("Warning:") != std::string::npos);
+    }
+    {
+        std::istringstream in(
+            R"([{"cmd":"rename-joint","args":{"old_name":"j1","new_name":"j1_batch"}}])");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--stdin", "-o", "-"}, out, err,
+                               &in) == 0);
+        CHECK(out.str().find("j1_batch") != std::string::npos);
+        CHECK(err.str().find("Warning:") != std::string::npos);
+    }
+
+    {
+        const auto bad_dest = dir.path / "missing_subdir" / "out.urdf";
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"export-urdf", urdf_file.string(), "-o", bad_dest.string()}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "write_failed");
+    }
+
+    const auto pose_file = dir.path / "render_pose.yaml";
+    writeTextFile(pose_file, "j1: 0.1\n");
+    const auto dummy_png = dir.path / "out.png";
+    for (const auto& argv : std::vector<std::vector<std::string>>{
+             {"render", urdf_file.string(), "-o", ""},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--dry-run"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--eye", "1,2"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--margin", "abc"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--bg", "invalid"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--size", "640"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--size", "0x480"},
+             {"render", urdf_file.string(), "-o", dummy_png.string(), "--focus"},
+         }) {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(argv, out, err) == 2);
+    }
+    const std::string orig_urdf_text = readTextFile(urdf_file);
+    const std::string orig_pose_text = readTextFile(pose_file);
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_file.string(), "-o", urdf_file.string()}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+        CHECK(resp["error"]["message"].get<std::string>().find("overwrite the input file") !=
+              std::string::npos);
+        CHECK(readTextFile(urdf_file) == orig_urdf_text);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"render", urdf_file.string(), "--pose", pose_file.string(), "-o",
+                                pose_file.string()},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+        CHECK(resp["error"]["message"].get<std::string>().find("overwrite the pose file") !=
+              std::string::npos);
+        CHECK(readTextFile(pose_file) == orig_pose_text);
+    }
+    {
+        const json batch_render =
+            json::array({json{{"cmd", "render"}, {"args", json{{"output", dummy_png.string()}}}}});
+        std::istringstream in(batch_render.dump());
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--stdin", "--dry-run"}, out, err,
+                               &in) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "dry_run");
+    }
+    {
+        const auto urdf_out = dir.path / "batch_out.urdf";
+        const json batch_render =
+            json::array({json{{"cmd", "render"}, {"args", json{{"output", urdf_out.string()}}}}});
+        std::istringstream in(batch_render.dump());
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--stdin", "-o", urdf_out.string()},
+                               out, err, &in) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+        CHECK(resp["error"]["message"].get<std::string>().find("URDF output file") !=
+              std::string::npos);
+        CHECK_FALSE(std::filesystem::exists(urdf_out));
+    }
+    {
+        const auto batch_file = dir.path / "render_batch.json";
+        const auto urdf_out2 = dir.path / "batch_out2.urdf";
+        const json batch_render =
+            json::array({json{{"cmd", "render"}, {"args", json{{"output", batch_file.string()}}}}});
+        const std::string batch_text = batch_render.dump();
+        writeTextFile(batch_file, batch_text);
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_file.string(), "--file", batch_file.string(), "-o",
+                                urdf_out2.string()},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["error"]["code"] == "invalid_argument");
+        CHECK(resp["error"]["message"].get<std::string>().find("overwrite input file") !=
+              std::string::npos);
+        CHECK(readTextFile(batch_file) == batch_text);
+    }
+}
+
+TEST_CASE("cli::runHeadless handles pose errors and .xacro expansion paths") {
+    TempDir dir("urdf_cli_xacro");
+    const auto urdf_file = writeSampleArmUrdf(dir.path / "arm.urdf");
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"stats", urdf_file.string(), "--pose", (dir.path / "no_pose.yaml").string()},
+                  out, err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "pose_failed");
+    }
+    const auto empty_pose = dir.path / "empty.yaml";
+    writeTextFile(empty_pose, "# only comments\n\n");
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", urdf_file.string(), "--pose", empty_pose.string()}, out,
+                               err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "pose_failed");
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"validate", "bot.urdf.xacro", "--xacro-arg"}, out, err) == 2);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", (dir.path / "missing.urdf.xacro").string()}, out, err) ==
+              1);
+        CHECK(json::parse(out.str())["error"]["code"] == "load_failed");
+    }
+
+#ifndef _WIN32
+    const auto bin_dir = dir.path / "bin";
+    REQUIRE(std::filesystem::create_directories(bin_dir));
+    const auto xacro_input = dir.path / "bot.urdf.xacro";
+    writeTextFile(xacro_input, "<robot name=\"stub\"/>\n");
+
+    const auto mock_xacro = bin_dir / "xacro";
+    writeTextFile(
+        mock_xacro,
+        "#!/bin/sh\n"
+        "if [ \"$2\" = \"mode:=bad\" ]; then\n"
+        "  echo '<robot name=\"bad\"><link name=\"a\"/><link name=\"b\"/>"
+        "<joint name=\"j\" type=\"ball\"><parent link=\"a\"/><child link=\"b\"/></joint></robot>'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo '<robot name=\"from_xacro\"><link name=\"base_link\"/></robot>'\n");
+    REQUIRE(chmod(mock_xacro.c_str(), 0755) == 0);
+
+    const char* cur_path = std::getenv("PATH");
+    const std::string new_path =
+        bin_dir.string() + (cur_path && *cur_path ? (std::string(":") + cur_path) : "");
+    EnvGuard path_guard("PATH", new_path);
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", xacro_input.string(), "--xacro-arg", "mode=good"}, out,
+                               err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["robot"] == "from_xacro");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"stats", xacro_input.string(), "--xacro-arg", "mode=bad"}, out,
+                               err) == 1);
+        CHECK(json::parse(out.str())["error"]["code"] == "load_failed");
+    }
+#endif
+}
+
+TEST_CASE("cli::runHeadless live subcommand covers help, validation, path normalization, and IPC") {
+    {
+        ShortRuntimeDir empty_rt("ucli_e");
+        EnvGuard rt_env("URDF_EDITOR_RUNTIME_DIR", empty_rt.path.string());
+        EnvGuard pid_env("URDF_EDITOR_PID", std::nullopt);
+
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live"}, out, err) == 0);
+            CHECK(out.str().find("live list") != std::string::npos);
+            CHECK(out.str().find("--expected-doc") != std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "--help"}, out, err) == 0);
+            CHECK(out.str().find("live render") != std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "list"}, out, err) == 0);
+            const json resp = json::parse(out.str());
+            CHECK(resp["ok"] == true);
+            CHECK(resp["instances"].empty());
+        }
+        {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "status"}, out, err) == 1);
+            const json resp = json::parse(out.str());
+            CHECK(resp["ok"] == false);
+            CHECK(resp["error"]["code"] == "no_instances");
+        }
+
+        const std::vector<std::vector<std::string>> bad_live_calls = {
+            {"live", "status", "--pid"},
+            {"live", "status", "--pid", "0"},
+            {"live", "status", "--pid", "-3"},
+            {"live", "status", "--pid", "abc"},
+            {"live", "status", "--match-file"},
+            {"live", "status", "--match-file", ""},
+            {"live", "status", "--timeout-ms"},
+            {"live", "status", "--timeout-ms", "0"},
+            {"live", "status", "--timeout-ms", "999999999999"},
+            {"live", "status", "--expected-doc"},
+            {"live", "status", "--expected-doc", ""},
+            {"live", "status", "--expected-rev"},
+            {"live", "status", "--expected-rev", "-1"},
+            {"live", "status", "--expected-rev", "abc"},
+            {"live", "request"},
+            {"live", "request", "--json"},
+            {"live", "request", "--file"},
+            {"live", "request", "--json", R"({"cmd":"status"})", "extra"},
+            {"live", "request", "--file", (empty_rt.path / "missing.json").string()},
+            {"live", "request", "--json", "{bad"},
+            {"live", "request", "--json", "[1,2]"},
+            {"live", "request", "--expected-doc", "docA", "--json",
+             R"({"cmd":"status","expected_document_id":"docB"})"},
+            {"live", "request", "--expected-rev", "1", "--json",
+             R"({"cmd":"status","expected_revision":2})"},
+            {"live", "open", "a.xacro", "--xacro-arg", "bad:=1"},
+        };
+        for (const auto& argv : bad_live_calls) {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless(argv, out, err) == 2);
+            CHECK_FALSE(err.str().empty());
+        }
+    }
+
+    TempDir work_dir("ucli_work");
+    const auto open_urdf = writeSampleArmUrdf(work_dir.path / "live_arm.urdf");
+    auto parsed_robot = urdf::buildRobot(open_urdf.string().c_str());
+    REQUIRE(parsed_robot.value.has_value());
+    urdf::RobotPtr robot = *parsed_robot.value;
+    robot->forwardKinematics();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+    const std::string doc_id = "doc-live-cli-1";
+
+    agent::ExecutionHooks hooks;
+    hooks.get_document_id = [&]() { return doc_id; };
+    hooks.get_document_revision = [&]() { return history.revision(); };
+    hooks.get_active_robot = [&]() { return robot; };
+    hooks.on_status = [&]() {
+        agent::HookResult hr;
+        hr.ok = true;
+        hr.result_json = json{{"robot_name", robot->getName()},
+                              {"file", open_urdf.string()},
+                              {"document_id", doc_id},
+                              {"document_revision", history.revision()}}
+                             .dump();
+        return hr;
+    };
+
+    auto default_handler = [&](const std::string& req_str) -> std::string {
+        const json req = json::parse(req_str, nullptr, false);
+        if (!req.is_discarded() && req.is_object() && req.contains("cmd") &&
+            req["cmd"].is_string()) {
+            const std::string c = req["cmd"].get<std::string>();
+            if (c == "open" || c == "save" || c == "render" || c == "select") {
+                return json{{"protocol", agent::kProtocolVersion},
+                            {"ok", true},
+                            {"cmd", c},
+                            {"result", {{"echo_args", req.value("args", json::object())}}}}
+                    .dump();
+            }
+        }
+        return agent::executeRequest(req_str, ctx, hooks, false).json;
+    };
+
+    LiveBridgeFixture live(open_urdf.string(), robot->getName(), default_handler);
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "list"}, out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        REQUIRE(resp["instances"].size() == 1);
+        CHECK(resp["instances"][0]["pid"] == live.pid());
+        CHECK(resp["instances"][0]["reachable"] == true);
+        CHECK(resp["instances"][0]["robot_name"] == "sample_arm");
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "status", "--pid", std::to_string(live.pid() + 99999)}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "instance_not_found");
+        REQUIRE(resp["instances"].size() == 1);
+        CHECK(resp["instances"][0]["pid"] == live.pid());
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"live", "status", "--pid", std::to_string(live.pid()), "--timeout-ms", "3000"},
+                  out, err) == 0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+
+    live.takeRecordedRequests();
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "status", "--match-file", open_urdf.string()}, out, err) ==
+              0);
+        CHECK(json::parse(out.str())["ok"] == true);
+        const auto reqs = live.takeRecordedRequests();
+        REQUIRE_FALSE(reqs.empty());
+        const json last_req = json::parse(reqs.back());
+        CHECK(last_req["expected_document_id"] == doc_id);
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "rename-robot", "--name", "live_renamed", "--expected-doc",
+                                doc_id, "--expected-rev", "0"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["document_revision"] == 1);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "rename-robot", "--name", "stale_name", "--expected-doc",
+                                doc_id, "--expected-rev", "0"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "conflict");
+    }
+
+    auto lastRecordedJson = [&]() -> json {
+        const auto reqs = live.takeRecordedRequests();
+        REQUIRE_FALSE(reqs.empty());
+        return json::parse(reqs.back());
+    };
+
+    live.takeRecordedRequests();
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "select", "--link", "base", "--focus"}, out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(last["args"]["link"] == "base");
+        CHECK(last["args"]["focus"] == true);
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"live", "open", "rel_dir/sub/../bot.urdf", "--xacro-arg", "side=left"}, out,
+                  err) == 0);
+        const json last = lastRecordedJson();
+        const std::filesystem::path got_path(last["args"]["path"].get<std::string>());
+        CHECK(got_path.is_absolute());
+        CHECK(got_path.filename() == "bot.urdf");
+        REQUIRE(last["args"]["xacro_args"].size() == 1);
+        CHECK(last["args"]["xacro_args"][0]["name"] == "side");
+        CHECK(last["args"]["xacro_args"][0]["value"] == "left");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "open", "--file", "rel_via_flag.urdf"}, out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(std::filesystem::path(last["args"]["path"].get<std::string>()).is_absolute());
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "save", "rel_out.urdf"}, out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(std::filesystem::path(last["args"]["path"].get<std::string>()).is_absolute());
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "save", "-o", "-"}, out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(last["args"]["path"] == "-");
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "render", "-o", "rel_img/frame.png", "--focus", "base",
+                                "--bg", "0.1,0.2,0.3", "--size", "320x240"},
+                               out, err) == 0);
+        const json last = lastRecordedJson();
+        const std::string out_p = last["args"]["output"].get<std::string>();
+        CHECK(std::filesystem::path(out_p).is_absolute());
+        CHECK(last["args"]["focus"] == "base");
+        CHECK(last["args"]["background"].size() == 3);
+        CHECK(last["args"]["width"] == 320);
+        CHECK(last["args"]["height"] == 240);
+    }
+    {
+        for (const std::string& tmpl :
+             std::vector<std::string>{"rel_img/{view}/../shot.png", "{view}/../shot.png"}) {
+            std::ostringstream out, err;
+            CHECK(cli::runHeadless({"live", "render", "-o", tmpl, "--views", "iso,front", "--bg",
+                                    "0.1,0.2,0.3,1.0"},
+                                   out, err) == 0);
+            const json last = lastRecordedJson();
+            const std::string out_p = last["args"]["output"].get<std::string>();
+            CHECK(std::filesystem::path(out_p).is_absolute());
+            CHECK(out_p.find("{view}") != std::string::npos);
+            CHECK(last["args"]["background"].size() == 4);
+        }
+    }
+
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "request", "--json",
+                                R"({"cmd":"export-urdf","args":{"target_dir":"rel_export"}})"},
+                               out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(std::filesystem::path(last["args"]["target_dir"].get<std::string>()).is_absolute());
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "request", "--json", R"({"cmd":"status"})"}, out, err) ==
+              0);
+        CHECK(json::parse(out.str())["ok"] == true);
+    }
+    {
+        const auto live_req_file = work_dir.path / "live_req.json";
+        writeTextFile(live_req_file, R"({"cmd":"status","args":{}})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "request", "--file", live_req_file.string(),
+                                "--expected-doc", doc_id, "--expected-rev", "1"},
+                               out, err) == 0);
+        const json last = lastRecordedJson();
+        CHECK(last["expected_document_id"] == doc_id);
+        CHECK(last["expected_revision"] == 1);
+    }
+    {
+        live.setHandler([&](const std::string& req_str) -> std::string {
+            const json req = json::parse(req_str, nullptr, false);
+            if (!req.is_discarded() && req.is_object() && req.value("cmd", "") == "batch") {
+                return json{{"protocol", agent::kProtocolVersion},
+                            {"ok", true},
+                            {"cmd", "batch"},
+                            {"result", {{"steps", json::array()}}}}
+                    .dump();
+            }
+            return default_handler(req_str);
+        });
+        std::istringstream in(R"({"cmd":"batch","args":{"commands":[)"
+                              R"({"cmd":"open","args":{"path":"nested_in.urdf"}},)"
+                              R"({"cmd":"render","args":{"output":"nested_out.png"}},)"
+                              R"({"cmd":"export-urdf","args":{"target_dir":"nested_dir"}}]}})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "request", "--stdin"}, out, err, &in) == 0);
+        const json last = lastRecordedJson();
+        const auto& steps = last["args"]["commands"];
+        REQUIRE(steps.size() == 3);
+        CHECK(std::filesystem::path(steps[0]["args"]["path"].get<std::string>()).is_absolute());
+        CHECK(std::filesystem::path(steps[1]["args"]["output"].get<std::string>()).is_absolute());
+        CHECK(
+            std::filesystem::path(steps[2]["args"]["target_dir"].get<std::string>()).is_absolute());
+    }
+
+    auto setTreeReply = [&](std::string reply, int delay_ms = 0) {
+        live.setHandler([&, r = std::move(reply), delay_ms](const std::string& req_str) {
+            const json req = json::parse(req_str, nullptr, false);
+            if (req.is_object() && req.value("cmd", "") == "tree") {
+                if (delay_ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                }
+                return r;
+            }
+            return default_handler(req_str);
+        });
+    };
+
+    {
+        setTreeReply(R"({"protocol":1,"ok":true})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "tree"}, out, err) == 0);
+    }
+    {
+        setTreeReply(
+            R"({"protocol":1,"ok":true,"cmd":"batch","result":{"steps":[{"cmd":"tree","ok":false}]}})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "tree"}, out, err) == 1);
+    }
+    {
+        setTreeReply(
+            R"({"protocol":1,"ok":true,"cmd":"batch","result":{"steps":[{"cmd":"validate","ok":true,"result":{"valid":false}}]}})");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "tree"}, out, err) == 1);
+    }
+    {
+        setTreeReply("not valid json payload");
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "tree"}, out, err) == 1);
+        CHECK(out.str().find("not valid json payload") != std::string::npos);
+    }
+    {
+        setTreeReply(R"({"protocol":1,"ok":true})", /*delay_ms=*/350);
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"live", "tree", "--timeout-ms", "80"}, out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "timeout");
     }
 }

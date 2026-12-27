@@ -33,6 +33,7 @@ namespace {
 
 using json = nlohmann::json;
 
+// Three-point studio lighting rig parameters used by createLightingShader().
 constexpr float kAmbientLightIntensity = 2.6F;
 const Vector3 kKeyLightDirection = {1.2F, 0.8F, 1.5F};
 const Vector3 kFillLightDirection = {-1.2F, -1.0F, 0.7F};
@@ -41,16 +42,19 @@ constexpr Color kKeyLightColor = {195, 195, 195, 255};
 constexpr Color kFillLightColor = {115, 120, 130, 255};
 constexpr Color kRimLightColor = {65, 68, 72, 255};
 
+// Default ground grid dimensions (meters), grayscale intensities, and world axes length (meters).
 constexpr int kGridSlices = 10;
 constexpr float kGridSpacing = 1.0F;
 constexpr float kGridAxisColor = 0.5F;
 constexpr float kGridLineColor = 0.75F;
 constexpr float kWorldAxesLength = 0.5F;
 
+// Visual overlay sizes in meters for link coordinate frames and center-of-mass markers.
 constexpr float kLinkFrameLength = 0.15F;
 constexpr float kLinkComRadius = 0.025F;
 constexpr float kTotalComRadius = 0.04F;
 
+// RAII guard that flushes the active render batch and disables depth testing for 3D overlays.
 struct ScopedNoDepthTest {
     ScopedNoDepthTest() {
         rlDrawRenderBatchActive();
@@ -62,6 +66,7 @@ struct ScopedNoDepthTest {
     }
 };
 
+// Builds a successful HookResult wrapping a serialized JSON payload.
 agent::HookResult hookOk(const json& payload, bool wrote_files = false) {
     agent::HookResult hr;
     hr.ok = true;
@@ -70,6 +75,7 @@ agent::HookResult hookOk(const json& payload, bool wrote_files = false) {
     return hr;
 }
 
+// Builds a failed HookResult with structured error code, message, and optional field name.
 agent::HookResult hookErr(const std::string& code, const std::string& msg,
                           const std::string& field = "", bool wrote_files = false) {
     agent::HookResult hr;
@@ -81,6 +87,7 @@ agent::HookResult hookErr(const std::string& code, const std::string& msg,
     return hr;
 }
 
+// Returns true if path has a ".png" extension (case-insensitive).
 bool hasPngExtension(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
@@ -88,6 +95,7 @@ bool hasPngExtension(const std::string& path) {
     return ext == ".png";
 }
 
+// Replaces every non-overlapping occurrence of needle in s with replacement.
 std::string replaceAll(std::string s, const std::string& needle, const std::string& replacement) {
     size_t pos = 0;
     while ((pos = s.find(needle, pos)) != std::string::npos) {
@@ -97,27 +105,34 @@ std::string replaceAll(std::string s, const std::string& needle, const std::stri
     return s;
 }
 
+// Returns a copy of s with ASCII letters converted to uppercase.
 std::string toUpperAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return s;
 }
 
+// Move-disabled RAII wrapper around a raylib CPU Image that unloads pixel memory on destruction.
 struct ScopedImage {
+    // Owned raylib image buffer (img.data == nullptr when empty).
     Image img{};
     ~ScopedImage() { reset(); }
     ScopedImage() = default;
     ScopedImage(const ScopedImage&) = delete;
     ScopedImage& operator=(const ScopedImage&) = delete;
 
+    // Unloads any currently held image and takes ownership of next.
     void reset(Image next = {}) {
         if (img.data != nullptr) UnloadImage(img);
         img = next;
     }
 };
 
+// RAII guard that restores lighting_shader's viewPos uniform on scope exit when restore_pos is set.
 struct ScopedViewPosGuard {
+    // Shader whose viewPos uniform is restored.
     Shader shader{};
+    // Non-owning pointer to the camera position to restore (nullable for no-op).
     const Vector3* restore_pos = nullptr;
     ~ScopedViewPosGuard() {
         if (!restore_pos) return;
@@ -126,7 +141,9 @@ struct ScopedViewPosGuard {
     }
 };
 
+// RAII guard that temporarily overrides rlgl's near and far depth clip planes (in meters).
 struct ScopedClipPlanesGuard {
+    // Previous near and far clip distances saved at construction.
     double prev_near = 0.01;
     double prev_far = 1000.0;
     ScopedClipPlanesGuard(double near_plane, double far_plane)
@@ -216,7 +233,9 @@ bool downsampleRgba2x(const Image& src, ScopedImage& dst, bool unpremultiply) {
 // supported GL_ALIASED_LINE_WIDTH_RANGE so OpenGL 3.3 Core Profile (e.g. macOS) never raises
 // GL_INVALID_VALUE.
 struct ScopedLineWidthGuard {
+    // Previous rlgl line width saved before applying the clamped override.
     float prev = 1.0F;
+    // True if the GL line width was modified and must be restored on destruction.
     bool changed = false;
 
     explicit ScopedLineWidthGuard(float target_width) {
@@ -240,6 +259,8 @@ struct ScopedLineWidthGuard {
     }
 };
 
+// Renders pv into capture_fb, flips the OpenGL pixel buffer vertically, applies 2x box
+// downsampling when supersample_factor == 2, and unpremultiplies straight alpha if transparent.
 bool captureOffscreenImage(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
                            Shader lighting_shader, const PreparedView& pv, int width, int height,
                            int supersample_factor, const SceneRenderParams& overlay_opts,
@@ -298,6 +319,7 @@ bool captureOffscreenImage(SceneFramebuffer& capture_fb, const urdf::RobotPtr& r
     return true;
 }
 
+// Encodes img to an in-memory PNG byte buffer; populates error_out on encoding failure.
 bool encodePngBytes(const Image& img, const std::string& label, std::string& out_bytes,
                     std::string& error_out) {
     int png_size = 0;
@@ -315,6 +337,7 @@ bool encodePngBytes(const Image& img, const std::string& label, std::string& out
     return true;
 }
 
+// Ensures parent directories exist and atomically writes png_bytes to output_path.
 bool publishPngBytesAtomically(const std::string& png_bytes, const std::string& output_path,
                                bool allow_replace, std::string& error_out,
                                bool& already_exists_out) {
@@ -352,6 +375,7 @@ bool copyRgbaTileVerbatim(Image& dst, const Image& src, int dst_x, int dst_y) {
     return true;
 }
 
+// Invokes fn on all 8 corners of the axis-aligned bounding box bounds.
 template <typename Fn>
 void forEachBoundsCorner(const ops::BoundsInfo& bounds, Fn&& fn) {
     const float xs[2] = {bounds.min_pt.x, bounds.max_pt.x};
@@ -366,6 +390,8 @@ void forEachBoundsCorner(const ops::BoundsInfo& bounds, Fn&& fn) {
     }
 }
 
+// Computes camera-to-target distance in meters for orthographic views so geometry stays in front
+// of the near clip plane.
 float orthoStandoff(float fovy, float half_d) {
     return std::max({fovy * 2.0F, half_d * 2.0F + 2.0F, 5.0F});
 }
@@ -801,6 +827,8 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const ops::B
     return rep;
 }
 
+// Validates that all output paths end with .png, do not alias each other, are not directories,
+// and obey the overwrite flag.
 std::optional<agent::HookResult> validateRenderOutputPaths(
     const std::vector<std::string>& output_paths, bool overwrite) {
     for (size_t i = 0; i < output_paths.size(); ++i) {
@@ -842,6 +870,8 @@ std::optional<agent::HookResult> validateRenderOutputPaths(
     return std::nullopt;
 }
 
+// Translates requested overlay names and background color into SceneRenderParams and computes
+// self-collision link highlights when "self-collisions" is requested.
 std::optional<agent::HookResult> configureRenderOverlays(const urdf::Robot& robot,
                                                          const agent::RenderSceneArgs& args,
                                                          PreparedRender& out) {
@@ -939,10 +969,6 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         }
         if (args.eye) {
             return hookErr("invalid_argument", "'views' cannot be combined with 'eye'.", "views");
-        }
-        if (args.target) {
-            return hookErr("invalid_argument", "'views' cannot be combined with 'target'.",
-                           "views");
         }
         if (args.explicit_view) {
             return hookErr("invalid_argument", "'views' cannot be combined with 'view'.", "views");
@@ -1163,6 +1189,7 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
 
 namespace {
 
+// Serializes a raylib Camera to the agent protocol JSON camera representation.
 json cameraToJson(const Camera& cam) {
     const bool is_ortho = (cam.projection == CAMERA_ORTHOGRAPHIC);
     json cam_json = {
@@ -1180,6 +1207,7 @@ json cameraToJson(const Camera& cam) {
     return cam_json;
 }
 
+// Serializes a FramingReport to the agent protocol JSON framing representation.
 json framingToJson(const FramingReport& framing) {
     json framing_json = {
         {"valid", framing.valid},
@@ -1193,6 +1221,8 @@ json framingToJson(const FramingReport& framing) {
     return framing_json;
 }
 
+// Executes a validated PreparedRender on the GPU, capturing views, compositing contact sheets,
+// and atomically writing all PNG outputs.
 agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
                                     Shader lighting_shader, const agent::RenderSceneArgs& args,
                                     const PreparedRender& prep, const Vector3* restore_camera_pos) {

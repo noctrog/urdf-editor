@@ -44,15 +44,46 @@ using json = nlohmann::json;
 
 namespace {
 
+// Maximum number of concurrent connected IPC clients (and named-pipe instances on Windows).
 constexpr size_t kMaxClients = 8;
+// Maximum accepted NDJSON response line size in bytes (16 MiB).
 constexpr size_t kMaxResponseBytes = 16 * 1024 * 1024;  // 16 MiB
-constexpr auto kClientIoTimeout = std::chrono::seconds(5);
+// Default deadline for a connected client to send a complete NDJSON request frame.
+constexpr auto kClientReadTimeout = std::chrono::seconds(5);
+// Default deadline for a complete buffered frame waiting to be dispatched by poll().
+constexpr auto kClientQueueTimeout = std::chrono::seconds(30);
+// Default deadline for flushing a serialized response back to a client.
+constexpr auto kClientWriteTimeout = std::chrono::seconds(5);
 #ifdef _WIN32
+// Grace period waiting for a Win32 pipe client to close after receiving its response.
 constexpr auto kDrainTimeout = std::chrono::seconds(2);
+// Per-client overlapped ReadFile staging buffer size in bytes on Windows.
 constexpr size_t kWinIoBufSize = 16384;
+// Upper bound on immediate ReadFile iterations per client per poll() tick on Windows.
 constexpr size_t kWinMaxReadsPerPoll = 64;
 #endif
 
+// Framing status of the first LF-delimited request buffered from a client.
+enum class FrameState { kIncomplete, kReady, kTooLarge };
+
+// Evaluates the first LF-delimited frame in read_buf independently of trailing pipelined bytes.
+// Searches for '\n' starting at search_from so incremental reads remain O(N).
+FrameState inspectIncomingFrame(const std::string& read_buf, size_t search_from, size_t& nl_out) {
+    if (nl_out == std::string::npos) {
+        nl_out = read_buf.find('\n', search_from);
+    }
+    if (nl_out != std::string::npos) {
+        const size_t payload_len =
+            (nl_out > 0 && read_buf[nl_out - 1] == '\r') ? (nl_out - 1) : nl_out;
+        return payload_len > kMaxRequestBytes ? FrameState::kTooLarge : FrameState::kReady;
+    }
+    // Without '\n', at most one trailing '\r' may precede the terminating '\n'.
+    const size_t max_incomplete =
+        (!read_buf.empty() && read_buf.back() == '\r') ? (kMaxRequestBytes + 1) : kMaxRequestBytes;
+    return read_buf.size() > max_incomplete ? FrameState::kTooLarge : FrameState::kIncomplete;
+}
+
+// Serializes a newline-terminated NDJSON error envelope for transport-level failures.
 std::string makeTransportErrorResponse(const std::string& code, const std::string& message) {
     json resp = {
         {"protocol", kProtocolVersion},
@@ -62,6 +93,8 @@ std::string makeTransportErrorResponse(const std::string& code, const std::strin
     return resp.dump() + "\n";
 }
 
+// Extracts the first line from read_buf, invokes handler with exception safety, and ensures a
+// trailing newline on the returned NDJSON response.
 std::string dispatchFramedRequest(const std::string& read_buf, size_t nl,
                                   const BridgeServer::RequestHandler& handler) {
     std::string line = read_buf.substr(0, nl);
@@ -79,6 +112,7 @@ std::string dispatchFramedRequest(const std::string& read_buf, size_t nl,
     return resp;
 }
 
+// Returns the value of environment variable name, or an empty string if unset.
 std::string getEnvString(const char* name) {
 #ifdef _WIN32
     char* buf = nullptr;
@@ -97,6 +131,7 @@ std::string getEnvString(const char* name) {
 #endif
 }
 
+// Returns the current OS process ID.
 int64_t currentPid() {
 #ifdef _WIN32
     return static_cast<int64_t>(GetCurrentProcessId());
@@ -105,12 +140,14 @@ int64_t currentPid() {
 #endif
 }
 
+// Returns true if id is an 8-to-64-character hexadecimal instance identifier.
 bool isValidInstanceId(const std::string& id) {
     if (id.size() < 8 || id.size() > 64) return false;
     return std::all_of(id.begin(), id.end(),
                        [](unsigned char ch) { return std::isxdigit(ch) != 0; });
 }
 
+// Computes the expected IPC endpoint path (Unix socket or Win32 named pipe) for an instance.
 std::string expectedEndpointFor(const std::filesystem::path& runtime_dir, int64_t pid,
                                 const std::string& instance_id) {
 #ifdef _WIN32
@@ -317,6 +354,8 @@ bool ensureSecureRuntimeDir(const std::filesystem::path& dir, std::string& error
     return validateSecureRuntimeDir(dir, error_out);
 }
 
+// Parses and validates a <pid>.json registry file, verifying ownership, schema, protocol
+// version, optional filename-to-PID match, and expected endpoint path.
 std::optional<InstanceInfo> readRegistryFile(const std::filesystem::path& path,
                                              const std::filesystem::path& runtime_dir,
                                              bool require_filename_match) {
@@ -379,6 +418,8 @@ std::optional<InstanceInfo> readRegistryFile(const std::filesystem::path& path,
     }
 }
 
+// Returns true if two non-empty paths refer to the same location after weak canonicalization
+// (falling back to lexical normalization).
 bool pathsMatchCanonical(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty()) return false;
     std::error_code ec1;
@@ -391,6 +432,7 @@ bool pathsMatchCanonical(const std::string& a, const std::string& b) {
 }
 
 #ifndef _WIN32
+// Configures a Unix domain socket fd for non-blocking I/O, close-on-exec, and no SIGPIPE.
 bool configureSocketFd(int fd) {
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
@@ -403,6 +445,7 @@ bool configureSocketFd(int fd) {
     return true;
 }
 
+// Verifies via OS peer credentials that the Unix socket peer runs as the current effective UID.
 bool verifyPeerOwner(int fd) {
 #if defined(__APPLE__)
     uid_t peer_uid = 0;
@@ -420,6 +463,7 @@ bool verifyPeerOwner(int fd) {
 #endif
 }
 
+// Sends bytes on a Unix socket while suppressing SIGPIPE via MSG_NOSIGNAL where available.
 ssize_t sendNoSigpipe(int fd, const char* data, size_t len) {
 #ifdef MSG_NOSIGNAL
     return send(fd, data, len, MSG_NOSIGNAL);
@@ -706,7 +750,9 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         WaitNamedPipeA(endpoint.c_str(), std::min<DWORD>(rem, 100));
     }
 
+    // RAII guard closing a Win32 HANDLE on scope exit.
     struct HandleGuard {
+        // Owned Win32 handle, or INVALID_HANDLE_VALUE/nullptr if empty.
         HANDLE h = INVALID_HANDLE_VALUE;
         ~HandleGuard() {
             if (h != INVALID_HANDLE_VALUE && h != nullptr) CloseHandle(h);
@@ -724,7 +770,11 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         (void)GetOverlappedResult(pipe, &ov, &ignored, TRUE);
     };
 
-    auto waitIo = [&](OVERLAPPED& ov, DWORD& transferred) -> bool {
+    auto isPipeReadClosed = [](DWORD err) {
+        return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED;
+    };
+
+    auto waitIo = [&](OVERLAPPED& ov, DWORD& transferred, bool allow_pipe_close) -> bool {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             cancelAndDrain(ov);
@@ -742,7 +792,7 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         }
         if (!GetOverlappedResult(pipe, &ov, &transferred, FALSE)) {
             const DWORD err = GetLastError();
-            if (err == ERROR_BROKEN_PIPE) {
+            if (allow_pipe_close && isPipeReadClosed(err)) {
                 transferred = 0;
                 return true;
             }
@@ -765,7 +815,7 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
             if (err != ERROR_IO_PENDING) {
                 return fail("io_error", fmt::format("Failed to write to pipe (error {}).", err));
             }
-            if (!waitIo(ov, written)) return res;
+            if (!waitIo(ov, written, /*allow_pipe_close=*/false)) return res;
         }
         sent += written;
     }
@@ -779,22 +829,26 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
         DWORD got = 0;
         if (!ReadFile(pipe, chunk_buf, sizeof(chunk_buf), &got, &ov)) {
             const DWORD err = GetLastError();
-            if (err == ERROR_BROKEN_PIPE) break;
+            if (isPipeReadClosed(err)) break;
             if (err != ERROR_IO_PENDING) {
                 return fail("io_error", fmt::format("Failed to read from pipe (error {}).", err));
             }
-            if (!waitIo(ov, got)) return res;
+            if (!waitIo(ov, got, /*allow_pipe_close=*/true)) return res;
         }
         if (got == 0) break;
+        const size_t prev_len = recv_buf.size();
         recv_buf.append(chunk_buf, got);
-        if (recv_buf.size() > kMaxResponseBytes) {
-            return fail("response_too_large", "Response exceeded maximum allowed size.");
-        }
-        const size_t nl = recv_buf.find('\n');
+        const size_t nl = recv_buf.find('\n', prev_len);
         if (nl != std::string::npos) {
+            if (nl > kMaxResponseBytes) {
+                return fail("response_too_large", "Response exceeded maximum allowed size.");
+            }
             res.ok = true;
             res.response_json = recv_buf.substr(0, nl);
             return res;
+        }
+        if (recv_buf.size() > kMaxResponseBytes) {
+            return fail("response_too_large", "Response exceeded maximum allowed size.");
         }
     }
     return fail("connection_closed", "Connection closed before receiving a complete response.");
@@ -805,7 +859,9 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
     const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return fail("connection_failed", fmt::format("socket() failed: {}", std::strerror(errno)));
+    // RAII guard closing a POSIX file descriptor on scope exit.
     struct FdGuard {
+        // Owned file descriptor, or -1 if empty.
         int fd = -1;
         ~FdGuard() {
             if (fd >= 0) close(fd);
@@ -891,15 +947,19 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
     while (true) {
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
+            const size_t prev_len = recv_buf.size();
             recv_buf.append(buf, static_cast<size_t>(n));
-            if (recv_buf.size() > kMaxResponseBytes) {
-                return fail("response_too_large", "Response exceeded maximum allowed size.");
-            }
-            const size_t nl = recv_buf.find('\n');
+            const size_t nl = recv_buf.find('\n', prev_len);
             if (nl != std::string::npos) {
+                if (nl > kMaxResponseBytes) {
+                    return fail("response_too_large", "Response exceeded maximum allowed size.");
+                }
                 res.ok = true;
                 res.response_json = recv_buf.substr(0, nl);
                 return res;
+            }
+            if (recv_buf.size() > kMaxResponseBytes) {
+                return fail("response_too_large", "Response exceeded maximum allowed size.");
             }
             continue;
         }
@@ -916,38 +976,76 @@ ClientResult sendRequest(const std::string& endpoint, const std::string& request
 #endif
 }
 
+// Platform-specific IPC server state, client connection pool, and registry management for
+// BridgeServer.
 struct BridgeServer::Impl {
+    // True while the server is bound, listening, and accepting client connections.
     bool running = false;
+    // Process ID published in this instance's registry entry and endpoint name.
     int64_t pid = 0;
+    // Random hex session identifier published in the registry and endpoint name.
     std::string instance_id;
+    // Active Unix domain socket path or Win32 named pipe path.
     std::string endpoint;
+    // Owner-only runtime directory containing registry files and Unix sockets.
     std::filesystem::path runtime_dir;
+    // Full path to this instance's <pid>.json registry file.
     std::filesystem::path registry_path;
+    // Published active URDF file path.
     std::string meta_file;
+    // Published .xacro source path when loaded from xacro.
     std::string meta_xacro;
+    // Published active robot name.
     std::string meta_robot_name;
+    // True when cached metadata differs from what is published on disk and needs a retry.
     bool meta_dirty = false;
+    // Most recent IPC or registry error diagnostic.
     std::string last_error;
+    // Per-client deadline for receiving a complete request frame.
+    std::chrono::milliseconds read_timeout = kClientReadTimeout;
+    // Per-client deadline while a complete frame awaits dispatch.
+    std::chrono::milliseconds queue_timeout = kClientQueueTimeout;
+    // Per-client deadline for flushing a response frame.
+    std::chrono::milliseconds write_timeout = kClientWriteTimeout;
 
 #ifdef _WIN32
+    // Per-slot state machine for an overlapped Win32 named-pipe server connection.
     struct PipeClient {
-        enum class State { kConnecting, kReading, kWriting, kDraining, kCancelling };
+        // Lifecycle phase of a Win32 pipe slot from listening through async cancel teardown.
+        enum class State { kConnecting, kReading, kQueued, kWriting, kDraining, kCancelling };
+        // Named-pipe instance handle (INVALID_HANDLE_VALUE once closed).
         HANDLE pipe = INVALID_HANDLE_VALUE;
+        // Manual-reset event signaled when the active overlapped I/O operation completes.
         HANDLE ev = nullptr;
+        // Overlapped I/O state; must remain pinned in memory while io_pending is true.
         OVERLAPPED ov{};
+        // Current connection phase.
         State state = State::kConnecting;
+        // True while an async Win32 pipe operation is in flight referencing ov and io_buf.
         bool io_pending = false;
+        // Staging buffer populated by overlapped ReadFile calls.
         char io_buf[kWinIoBufSize]{};
+        // Accumulated request bytes received on this pipe.
         std::string read_buf;
+        // Index of the first '\n' in read_buf, or npos until seen.
+        size_t frame_nl = std::string::npos;
+        // Serialized NDJSON response waiting to be written.
         std::string write_buf;
+        // Number of bytes of write_buf already written.
         size_t write_offset = 0;
+        // Monotonic deadline for the current active phase.
         std::chrono::steady_clock::time_point deadline;
     };
+    // Active and listening Win32 pipe slots (heap-allocated to keep OVERLAPPED addresses stable).
     std::vector<std::unique_ptr<PipeClient>> clients;
+    // Owner-only Win32 security descriptor allocated via SDDL and freed with LocalFree.
     SECURITY_DESCRIPTOR* sec_desc = nullptr;
+    // Security attributes referencing sec_desc for CreateNamedPipeA.
     SECURITY_ATTRIBUTES sec_attrs{};
+    // True when sec_desc and sec_attrs have been initialized.
     bool has_sec = false;
 
+    // Releases the SDDL-allocated security descriptor and clears security state.
     void freeSecurity() {
         if (sec_desc) {
             LocalFree(sec_desc);
@@ -956,6 +1054,7 @@ struct BridgeServer::Impl {
         has_sec = false;
     }
 
+    // Builds a current-user-only DACL from the process token for CreateNamedPipeA.
     bool initSecurity(std::string& error_out) {
         // Resolve the actual current user SID from the process token rather than relying on OW.
         HANDLE token = nullptr;
@@ -1003,6 +1102,7 @@ struct BridgeServer::Impl {
         return true;
     }
 
+    // Allocates one overlapped named-pipe instance and initiates waiting for a client connection.
     std::unique_ptr<PipeClient> createListeningPipe(std::string& error_out) {
         auto c = std::make_unique<PipeClient>();
         c->ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -1031,7 +1131,7 @@ struct BridgeServer::Impl {
                 // Client connected between CreateNamedPipe and ConnectNamedPipe; no pending I/O.
                 c->state = PipeClient::State::kReading;
                 c->io_pending = false;
-                c->deadline = std::chrono::steady_clock::now() + kClientIoTimeout;
+                c->deadline = std::chrono::steady_clock::now() + read_timeout;
             } else {
                 CloseHandle(c->pipe);
                 CloseHandle(c->ev);
@@ -1041,7 +1141,7 @@ struct BridgeServer::Impl {
         } else {
             c->state = PipeClient::State::kReading;
             c->io_pending = false;
-            c->deadline = std::chrono::steady_clock::now() + kClientIoTimeout;
+            c->deadline = std::chrono::steady_clock::now() + read_timeout;
         }
         return c;
     }
@@ -1087,18 +1187,32 @@ struct BridgeServer::Impl {
         finalizeClosedClient(c);
     }
 #else
+    // Per-connection non-blocking state for a POSIX Unix domain socket client.
     struct PosixClient {
+        // Connected client socket fd (-1 once closed).
         int fd = -1;
+        // Accumulated request bytes received from the client.
         std::string read_buf;
+        // Index of the first '\n' in read_buf, or npos until seen.
+        size_t frame_nl = std::string::npos;
+        // True once a complete, size-valid request frame is buffered and awaiting dispatch.
+        bool frame_ready = false;
+        // Serialized NDJSON response waiting to be flushed.
         std::string write_buf;
+        // Number of bytes of write_buf already sent.
         size_t write_offset = 0;
+        // True while flushing write_buf back to the client.
         bool writing = false;
+        // Monotonic deadline for the active read, queue, or write phase.
         std::chrono::steady_clock::time_point deadline;
     };
+    // Non-blocking listening Unix domain socket fd (-1 when stopped).
     int listen_fd = -1;
+    // Currently connected POSIX client slots.
     std::vector<PosixClient> clients;
 #endif
 
+    // Atomically writes this instance's JSON metadata to registry_path with owner-only permissions.
     bool publishRegistry(std::string& error_out) {
         if (registry_path.empty()) {
             error_out = "Registry path is not configured.";
@@ -1134,6 +1248,7 @@ struct BridgeServer::Impl {
         return true;
     }
 
+    // Removes registry_path only if it still matches this server's instance_id.
     void removeOwnRegistry() {
         if (registry_path.empty()) return;
         if (auto existing = readRegistryFile(registry_path, runtime_dir,
@@ -1289,9 +1404,45 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         (void)impl_->publishRegistry(pub_err);
     }
     size_t dispatched = 0;
-    const auto now = std::chrono::steady_clock::now();
+    const auto io_now = std::chrono::steady_clock::now();
 
 #ifdef _WIN32
+    auto pumpWinWrite = [](Impl::PipeClient& c, std::chrono::steady_clock::time_point now) -> bool {
+        if (now >= c.deadline) return true;
+        if (c.io_pending && WaitForSingleObject(c.ev, 0) == WAIT_OBJECT_0) {
+            DWORD written = 0;
+            c.io_pending = false;
+            if (GetOverlappedResult(c.pipe, &c.ov, &written, FALSE)) {
+                c.write_offset += written;
+            } else {
+                return true;
+            }
+        }
+        while (!c.io_pending && c.write_offset < c.write_buf.size()) {
+            ResetEvent(c.ev);
+            c.ov = {};
+            c.ov.hEvent = c.ev;
+            DWORD written = 0;
+            const DWORD rem = static_cast<DWORD>(c.write_buf.size() - c.write_offset);
+            if (WriteFile(c.pipe, c.write_buf.data() + c.write_offset, rem, &written, &c.ov)) {
+                c.write_offset += written;
+            } else if (GetLastError() == ERROR_IO_PENDING) {
+                c.io_pending = true;
+            } else {
+                return true;
+            }
+        }
+        if (!c.io_pending && c.write_offset >= c.write_buf.size()) {
+            // Wait for the client to finish reading and close its handle before calling
+            // DisconnectNamedPipe, which would otherwise discard unread pipe bytes.
+            c.state = Impl::PipeClient::State::kDraining;
+            c.deadline = now + kDrainTimeout;
+        }
+        return false;
+    };
+
+    // Phase 1: advance non-blocking I/O and classify ready frames across all clients before any
+    // synchronous handler executes so a slow handler cannot expire another client's read deadline.
     bool has_listener = false;
     for (size_t i = 0; i < impl_->clients.size();) {
         auto& c = *impl_->clients[i];
@@ -1319,7 +1470,7 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                 c.io_pending = false;
                 if (GetOverlappedResult(c.pipe, &c.ov, &dummy, FALSE)) {
                     c.state = Impl::PipeClient::State::kReading;
-                    c.deadline = now + kClientIoTimeout;
+                    c.deadline = io_now + impl_->read_timeout;
                     has_listener = false;
                 } else {
                     want_close = true;
@@ -1328,23 +1479,26 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         }
 
         if (!want_close && c.state == Impl::PipeClient::State::kReading) {
-            if (now >= c.deadline) {
+            if (io_now >= c.deadline) {
                 want_close = true;
             } else {
+                FrameState frame = FrameState::kIncomplete;
                 if (c.io_pending && WaitForSingleObject(c.ev, 0) == WAIT_OBJECT_0) {
                     DWORD got = 0;
                     c.io_pending = false;
                     if (GetOverlappedResult(c.pipe, &c.ov, &got, FALSE) && got > 0) {
+                        const size_t prev_len = c.read_buf.size();
                         c.read_buf.append(c.io_buf, got);
+                        frame = inspectIncomingFrame(c.read_buf, prev_len, c.frame_nl);
                     } else {
                         want_close = true;
                     }
                 }
                 // Drain immediately available chunks up to a bounded per-frame budget so a 1 MiB
                 // frame completes well within the client timeout even at low FPS.
-                for (size_t iter = 0; !want_close && !c.io_pending && iter < kWinMaxReadsPerPoll &&
-                                      c.read_buf.size() <= kMaxRequestBytes + 1 &&
-                                      c.read_buf.find('\n') == std::string::npos;
+                for (size_t iter = 0;
+                     !want_close && !c.io_pending && frame == FrameState::kIncomplete &&
+                     iter < kWinMaxReadsPerPoll;
                      ++iter) {
                     ResetEvent(c.ev);
                     c.ov = {};
@@ -1355,95 +1509,94 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
                             want_close = true;
                             break;
                         }
+                        const size_t prev_len = c.read_buf.size();
                         c.read_buf.append(c.io_buf, got);
+                        frame = inspectIncomingFrame(c.read_buf, prev_len, c.frame_nl);
                     } else if (GetLastError() == ERROR_IO_PENDING) {
                         c.io_pending = true;
                     } else {
                         want_close = true;
                     }
                 }
-                if (!want_close && c.read_buf.size() > kMaxRequestBytes + 1) {
-                    if (!c.io_pending) {
+                if (!want_close && !c.io_pending) {
+                    if (frame == FrameState::kTooLarge) {
                         c.write_buf = makeTransportErrorResponse(
                             "request_too_large", "Request exceeds maximum allowed size.");
                         c.write_offset = 0;
                         c.state = Impl::PipeClient::State::kWriting;
-                        c.deadline = now + kClientIoTimeout;
-                    }
-                } else if (!want_close && !c.io_pending && dispatched < max_requests) {
-                    const size_t nl = c.read_buf.find('\n');
-                    if (nl != std::string::npos) {
-                        c.write_buf = dispatchFramedRequest(c.read_buf, nl, handler);
-                        c.write_offset = 0;
-                        c.state = Impl::PipeClient::State::kWriting;
-                        c.deadline = now + kClientIoTimeout;
-                        ++dispatched;
+                        c.deadline = io_now + impl_->write_timeout;
+                    } else if (frame == FrameState::kReady) {
+                        c.state = Impl::PipeClient::State::kQueued;
+                        c.deadline = io_now + impl_->queue_timeout;
                     }
                 }
             }
         }
 
         if (!want_close && c.state == Impl::PipeClient::State::kWriting) {
-            if (now >= c.deadline) {
-                want_close = true;
-            } else {
-                if (c.io_pending && WaitForSingleObject(c.ev, 0) == WAIT_OBJECT_0) {
-                    DWORD written = 0;
-                    c.io_pending = false;
-                    if (GetOverlappedResult(c.pipe, &c.ov, &written, FALSE)) {
-                        c.write_offset += written;
-                    } else {
-                        want_close = true;
-                    }
-                }
-                while (!want_close && !c.io_pending && c.write_offset < c.write_buf.size()) {
-                    ResetEvent(c.ev);
-                    c.ov = {};
-                    c.ov.hEvent = c.ev;
-                    DWORD written = 0;
-                    const DWORD rem = static_cast<DWORD>(c.write_buf.size() - c.write_offset);
-                    if (WriteFile(c.pipe, c.write_buf.data() + c.write_offset, rem, &written,
-                                  &c.ov)) {
-                        c.write_offset += written;
-                    } else if (GetLastError() == ERROR_IO_PENDING) {
-                        c.io_pending = true;
-                    } else {
-                        want_close = true;
-                    }
-                }
-                if (!want_close && !c.io_pending && c.write_offset >= c.write_buf.size()) {
-                    // Wait for the client to finish reading and close its handle before calling
-                    // DisconnectNamedPipe, which would otherwise discard unread pipe bytes.
-                    c.state = Impl::PipeClient::State::kDraining;
-                    c.deadline = now + kDrainTimeout;
-                }
-            }
+            want_close = pumpWinWrite(c, io_now);
         }
 
         if (!want_close && c.state == Impl::PipeClient::State::kDraining) {
-            if (now >= c.deadline) {
+            if (io_now >= c.deadline) {
                 want_close = true;
-            } else if (!c.io_pending) {
-                ResetEvent(c.ev);
-                c.ov = {};
-                c.ov.hEvent = c.ev;
-                DWORD got = 0;
-                if (ReadFile(c.pipe, c.io_buf, 1, &got, &c.ov)) {
-                    want_close = true;
-                } else if (GetLastError() == ERROR_IO_PENDING) {
-                    c.io_pending = true;
-                } else {
-                    // ERROR_BROKEN_PIPE: client closed after consuming the response.
-                    want_close = true;
+            } else {
+                if (c.io_pending && WaitForSingleObject(c.ev, 0) == WAIT_OBJECT_0) {
+                    DWORD got = 0;
+                    c.io_pending = false;
+                    // Discard trailing pipelined bytes (got > 0); only close on EOF / broken pipe.
+                    if (!GetOverlappedResult(c.pipe, &c.ov, &got, FALSE) || got == 0) {
+                        want_close = true;
+                    }
                 }
-            } else if (WaitForSingleObject(c.ev, 0) == WAIT_OBJECT_0) {
-                DWORD got = 0;
-                c.io_pending = false;
-                (void)GetOverlappedResult(c.pipe, &c.ov, &got, FALSE);
-                want_close = true;
+                for (size_t iter = 0; !want_close && !c.io_pending && iter < kWinMaxReadsPerPoll;
+                     ++iter) {
+                    ResetEvent(c.ev);
+                    c.ov = {};
+                    c.ov.hEvent = c.ev;
+                    DWORD got = 0;
+                    if (ReadFile(c.pipe, c.io_buf, sizeof(c.io_buf), &got, &c.ov)) {
+                        if (got == 0) {
+                            want_close = true;
+                            break;
+                        }
+                        // Discard trailing pipelined input while waiting for peer closure.
+                    } else if (GetLastError() == ERROR_IO_PENDING) {
+                        c.io_pending = true;
+                    } else {
+                        // ERROR_BROKEN_PIPE: client closed after consuming the response.
+                        want_close = true;
+                    }
+                }
             }
         }
 
+        if (want_close) {
+            if (Impl::requestCloseOrCancel(c)) {
+                impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
+        ++i;
+    }
+
+    // Phase 2: dispatch queued frames within budget and flush newly produced responses immediately.
+    for (size_t i = 0; i < impl_->clients.size();) {
+        auto& c = *impl_->clients[i];
+        bool want_close = false;
+        if (c.state == Impl::PipeClient::State::kQueued) {
+            if (std::chrono::steady_clock::now() >= c.deadline) {
+                want_close = true;
+            } else if (dispatched < max_requests) {
+                c.write_buf = dispatchFramedRequest(c.read_buf, c.frame_nl, handler);
+                c.write_offset = 0;
+                c.state = Impl::PipeClient::State::kWriting;
+                const auto write_now = std::chrono::steady_clock::now();
+                c.deadline = write_now + impl_->write_timeout;
+                ++dispatched;
+                want_close = pumpWinWrite(c, write_now);
+            }
+        }
         if (want_close) {
             if (Impl::requestCloseOrCancel(c)) {
                 impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
@@ -1463,6 +1616,25 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         }
     }
 #else
+    auto flushPosixWrite = [](Impl::PosixClient& c,
+                              std::chrono::steady_clock::time_point now) -> bool {
+        if (now >= c.deadline) return true;
+        while (c.write_offset < c.write_buf.size()) {
+            const ssize_t n = sendNoSigpipe(c.fd, c.write_buf.data() + c.write_offset,
+                                            c.write_buf.size() - c.write_offset);
+            if (n > 0) {
+                c.write_offset += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+            return true;
+        }
+        return c.write_offset >= c.write_buf.size();
+    };
+
+    // Phase 1: accept connections, collect/classify available reads, and flush already-writing
+    // clients before any synchronous handler runs so a slow handler cannot expire another client.
     while (impl_->clients.size() < kMaxClients) {
         const int cfd = accept(impl_->listen_fd, nullptr, nullptr);
         if (cfd < 0) {
@@ -1475,69 +1647,55 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
         }
         Impl::PosixClient client;
         client.fd = cfd;
-        client.deadline = now + kClientIoTimeout;
+        client.deadline = io_now + impl_->read_timeout;
         impl_->clients.push_back(std::move(client));
     }
 
     for (size_t i = 0; i < impl_->clients.size();) {
         auto& c = impl_->clients[i];
-        bool drop = (now >= c.deadline);
+        bool drop = false;
 
-        if (!drop && !c.writing) {
-            char buf[4096];
-            while (true) {
-                const ssize_t n = recv(c.fd, buf, sizeof(buf), 0);
-                if (n > 0) {
-                    c.read_buf.append(buf, static_cast<size_t>(n));
-                    if (c.read_buf.size() > kMaxRequestBytes + 1) {
-                        c.write_buf = makeTransportErrorResponse(
-                            "request_too_large", "Request exceeds maximum allowed size.");
-                        c.write_offset = 0;
-                        c.writing = true;
-                        c.deadline = now + kClientIoTimeout;
+        if (!c.writing && !c.frame_ready) {
+            if (io_now >= c.deadline) {
+                drop = true;
+            } else {
+                char buf[4096];
+                while (true) {
+                    const ssize_t n = recv(c.fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        const size_t prev_len = c.read_buf.size();
+                        c.read_buf.append(buf, static_cast<size_t>(n));
+                        const FrameState frame =
+                            inspectIncomingFrame(c.read_buf, prev_len, c.frame_nl);
+                        if (frame == FrameState::kTooLarge) {
+                            c.write_buf = makeTransportErrorResponse(
+                                "request_too_large", "Request exceeds maximum allowed size.");
+                            c.write_offset = 0;
+                            c.writing = true;
+                            c.deadline = io_now + impl_->write_timeout;
+                            break;
+                        }
+                        if (frame == FrameState::kReady) {
+                            c.frame_ready = true;
+                            c.deadline = io_now + impl_->queue_timeout;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (n == 0) {
+                        drop = true;
                         break;
                     }
-                    if (c.read_buf.find('\n') != std::string::npos) break;
-                    continue;
-                }
-                if (n == 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                     drop = true;
                     break;
-                }
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                drop = true;
-                break;
-            }
-
-            if (!drop && !c.writing && dispatched < max_requests) {
-                const size_t nl = c.read_buf.find('\n');
-                if (nl != std::string::npos) {
-                    c.write_buf = dispatchFramedRequest(c.read_buf, nl, handler);
-                    c.write_offset = 0;
-                    c.writing = true;
-                    c.deadline = now + kClientIoTimeout;
-                    ++dispatched;
                 }
             }
         }
 
         if (!drop && c.writing) {
-            while (c.write_offset < c.write_buf.size()) {
-                const ssize_t n = sendNoSigpipe(c.fd, c.write_buf.data() + c.write_offset,
-                                                c.write_buf.size() - c.write_offset);
-                if (n > 0) {
-                    c.write_offset += static_cast<size_t>(n);
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                drop = true;
-                break;
-            }
-            if (!drop && c.write_offset >= c.write_buf.size()) {
-                drop = true;
-            }
+            drop = flushPosixWrite(c, io_now);
         }
 
         if (drop) {
@@ -1547,8 +1705,54 @@ size_t BridgeServer::poll(const RequestHandler& handler, size_t max_requests) {
             ++i;
         }
     }
+
+    // Phase 2: dispatch queued complete frames within max_requests and flush each new response
+    // immediately with a fresh post-handler write deadline.
+    for (size_t i = 0; i < impl_->clients.size();) {
+        auto& c = impl_->clients[i];
+        bool drop = false;
+        if (!c.writing && c.frame_ready) {
+            if (std::chrono::steady_clock::now() >= c.deadline) {
+                drop = true;
+            } else if (dispatched < max_requests) {
+                c.write_buf = dispatchFramedRequest(c.read_buf, c.frame_nl, handler);
+                c.write_offset = 0;
+                c.writing = true;
+                const auto write_now = std::chrono::steady_clock::now();
+                c.deadline = write_now + impl_->write_timeout;
+                ++dispatched;
+                drop = flushPosixWrite(c, write_now);
+            }
+        }
+        if (drop) {
+            close(c.fd);
+            impl_->clients.erase(impl_->clients.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
 #endif
     return dispatched;
+}
+
+void BridgeServer::setClientTimeouts(std::chrono::milliseconds read_timeout,
+                                     std::chrono::milliseconds queue_timeout,
+                                     std::chrono::milliseconds write_timeout) {
+    impl_->read_timeout = std::max(read_timeout, std::chrono::milliseconds(1));
+    impl_->queue_timeout = std::max(queue_timeout, std::chrono::milliseconds(1));
+    impl_->write_timeout = std::max(write_timeout, std::chrono::milliseconds(1));
+}
+
+size_t BridgeServer::queuedCount() const {
+    size_t count = 0;
+    for (const auto& c : impl_->clients) {
+#ifdef _WIN32
+        if (c->state == Impl::PipeClient::State::kQueued) ++count;
+#else
+        if (!c.writing && c.frame_ready) ++count;
+#endif
+    }
+    return count;
 }
 
 const std::string& BridgeServer::instanceId() const { return impl_->instance_id; }

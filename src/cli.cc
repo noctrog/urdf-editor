@@ -51,6 +51,7 @@ std::optional<loguru::Verbosity> parseVerbosityToken(const std::string& token) {
     return std::nullopt;
 }
 
+// Returns true if token names a supported headless or live CLI subcommand.
 bool isKnownSubcommand(const std::string& token) {
     static const std::set<std::string> kSubcommands = {
         "capabilities",    "live",           "skill",           "tree",
@@ -67,6 +68,8 @@ bool isKnownSubcommand(const std::string& token) {
     return kSubcommands.count(token) > 0;
 }
 
+// Returns true if cmd mutates the robot and unconditionally requires a headless persistence
+// target (-o, --in-place, or --dry-run).
 bool isMutatingSubcommand(const std::string& cmd) {
     if (!agent::isMutatingCommand(cmd)) return false;
     // Session/view commands and preview-by-default commands do not unconditionally write URDF.
@@ -109,6 +112,7 @@ int commandOptionArity(const std::string& cmd, const std::string& flag) {
     return kValueFlags.count(flag) > 0 ? 1 : 0;
 }
 
+// Returns true if path ends with a case-insensitive ".urdf" or ".xml" extension.
 bool isUrdfOrXmlExtension(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
@@ -122,6 +126,34 @@ std::string makeAbsolutePath(const std::string& path) {
     std::error_code ec;
     const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(path), ec);
     return ec ? path : abs.lexically_normal().string();
+}
+
+// Resolves relative/drive-relative prefixes before the first '{view}' segment so platform
+// canonicalization (notably Windows GetFullPathNameW inside std::filesystem::absolute) never
+// collapses '..' components across '{view}' before server-side template validation.
+std::string makeAbsoluteTemplatePath(const std::string& path) {
+    if (path.empty() || path == "-") return path;
+    const std::filesystem::path raw(path);
+    if (raw.is_absolute()) return path;
+
+    std::filesystem::path prefix;
+    std::filesystem::path suffix;
+    bool in_suffix = false;
+    for (const auto& part : raw) {
+        if (!in_suffix && part.string().find("{view}") != std::string::npos) {
+            in_suffix = true;
+        }
+        if (in_suffix) {
+            suffix /= part;
+        } else {
+            prefix /= part;
+        }
+    }
+    std::error_code ec;
+    const std::filesystem::path base =
+        prefix.empty() ? std::filesystem::current_path(ec) : std::filesystem::absolute(prefix, ec);
+    if (ec) return path;
+    return suffix.empty() ? base.string() : (base / suffix).string();
 }
 
 // Normalizes CLI-supplied relative filesystem operands inside a live request envelope (including
@@ -139,15 +171,8 @@ void normalizeLiveRequestPaths(json& obj) {
     } else if (cmd == "render" && args.contains("output") && args["output"].is_string()) {
         const std::string p = args["output"].get<std::string>();
         if (!p.empty()) {
-            if (p.find("{view}") != std::string::npos) {
-                // Keep placeholder path segments intact before server-side expansion so patterns
-                // like '{view}/../out.png' are not collapsed ahead of validation.
-                std::error_code ec;
-                const auto abs = std::filesystem::absolute(std::filesystem::path(p), ec);
-                args["output"] = ec ? p : abs.string();
-            } else {
-                args["output"] = makeAbsolutePath(p);
-            }
+            args["output"] = (p.find("{view}") != std::string::npos) ? makeAbsoluteTemplatePath(p)
+                                                                     : makeAbsolutePath(p);
         }
     } else if (cmd == "export-urdf" && args.contains("target_dir") &&
                args["target_dir"].is_string()) {
@@ -215,6 +240,7 @@ bool parseStrictJsonArg(const std::string& raw, const char* label, json& out, st
     return true;
 }
 
+// Parses exactly expected_count comma-separated finite doubles (C locale) into a JSON array.
 bool parseCsvDoubles(const std::string& s, size_t expected_count, json& out_arr) {
     std::vector<double> vals;
     std::istringstream iss(s);
@@ -235,6 +261,7 @@ bool parseCsvDoubles(const std::string& s, size_t expected_count, json& out_arr)
     return true;
 }
 
+// Parses a single finite double in the classic C locale, rejecting trailing characters.
 bool parseSingleDouble(const std::string& s, double& out) {
     std::istringstream num(editor::trimWhitespace(s));
     num.imbue(std::locale::classic());
@@ -242,6 +269,7 @@ bool parseSingleDouble(const std::string& s, double& out) {
     return (num >> out) && !(num >> extra) && std::isfinite(out);
 }
 
+// Parses a base-10 64-bit signed integer, rejecting trailing characters and range overflow.
 bool parseSingleInt64(const std::string& s, int64_t& out) {
     const std::string trimmed = editor::trimWhitespace(s);
     if (trimmed.empty()) return false;
@@ -253,6 +281,7 @@ bool parseSingleInt64(const std::string& s, int64_t& out) {
     return true;
 }
 
+// Parses a boolean CLI flag value ("true"/"1"/"yes" or "false"/"0"/"no").
 bool parseBoolFlagValue(const std::string& s, bool& out) {
     if (s == "true" || s == "1" || s == "yes") {
         out = true;
@@ -265,6 +294,7 @@ bool parseBoolFlagValue(const std::string& s, bool& out) {
     return false;
 }
 
+// Splits a "key=value" argument, rejecting empty or flag-like keys (and ':' if reject_colon).
 bool parseKeyValueArg(const std::string& kv, std::string& key, std::string& val,
                       bool reject_colon) {
     const size_t eq = kv.find('=');
@@ -378,6 +408,7 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
     return true;
 }
 
+// Prints usage help for `live` IPC client subcommands and target-selection options to out.
 void printLiveUsage(std::ostream& out) {
     out << "Usage: urdf-editor live <command> [options]\n\n"
         << "Target selection:\n"
@@ -803,6 +834,7 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
     return 0;
 }
 
+// Handles `skill show` and `skill install` to print or install the bundled SKILL.md.
 int runSkillSubcommand(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
     if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
         out << "Usage:\n"
@@ -902,6 +934,8 @@ int runSkillSubcommand(const std::vector<std::string>& args, std::ostream& out, 
     return 2;
 }
 
+// Handles `live ...` subcommands: lists bridge instances or resolves a target GUI and forwards
+// an NDJSON request over IPC.
 int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,
                       std::istream* in) {
     if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
@@ -1118,6 +1152,8 @@ int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, s
     return responsePassesSemanticChecks(parsed) ? 0 : 1;
 }
 
+// Executes a headless CLI subcommand: loads or creates the robot, dispatches the request,
+// evaluates semantic checks, and persists any URDF or rendered output.
 int runHeadlessSubcommand(const std::vector<std::string>& args,
                           std::optional<loguru::Verbosity> initial_verbosity, std::ostream& out,
                           std::ostream& err, std::istream* in) {
@@ -1376,7 +1412,9 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         }
     }
 
+    // RAII guard restoring loguru's global stderr verbosity on scope exit.
     struct VerbosityGuard {
+        // Prior stderr verbosity to restore upon destruction.
         loguru::Verbosity saved;
         ~VerbosityGuard() { loguru::g_stderr_verbosity = saved; }
     } verbosity_guard{loguru::g_stderr_verbosity};
