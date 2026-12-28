@@ -749,6 +749,13 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
         return OpResult<PoseApplyResult>::Failure(err->code, err->message, err->field);
     }
 
+    std::map<std::string, float> prev_effective;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
+        if (jn->joint.isArticulated()) {
+            prev_effective[jn->joint.name] = jn->q;
+        }
+    });
+
     for (const auto& [name, val] : candidate_q) {
         auto it = joints_by_name.find(name);
         if (it != joints_by_name.end() && it->second->q != val) {
@@ -764,6 +771,10 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
     robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
         if (jn->joint.isArticulated()) {
             result.effective[jn->joint.name] = jn->q;
+            if (auto pit = prev_effective.find(jn->joint.name);
+                pit == prev_effective.end() || pit->second != jn->q) {
+                result.changed_joints[jn->joint.name] = jn->q;
+            }
         }
     });
 
@@ -1695,19 +1706,64 @@ OpResult<ComputeInertiaResult> computeLinkInertia(EditContext& ctx, const std::s
     out_res.mass = mass;
     out_res.applied = apply;
     out_res.used_indices = indices;
+    out_res.overlapping_pairs.reserve(computed.overlapping_pairs.size());
+    std::vector<std::pair<size_t, size_t>> confirmed_pairs;
+    std::vector<std::pair<size_t, size_t>> approx_pairs;
+    for (const auto& op : computed.overlapping_pairs) {
+        if (op.first < indices.size() && op.second < indices.size()) {
+            const size_t ia = indices[op.first];
+            const size_t ib = indices[op.second];
+            out_res.overlapping_pairs.push_back(urdf::InertiaOverlapPair{ia, ib, op.approximate});
+            if (op.approximate) {
+                approx_pairs.emplace_back(ia, ib);
+            } else {
+                confirmed_pairs.emplace_back(ia, ib);
+            }
+        }
+    }
     out_res.weighting = has_fractions ? "mass_fractions" : "volume";
     std::vector<std::string> warnings;
     if (computed.has_overlap) {
-        const char* prefix =
-            computed.overlap_is_approximate
-                ? "Selected geometries may overlap (cylinders/meshes use OBB bounds)"
-                : "Selected geometries overlap";
+        auto formatPairList = [](const std::vector<std::pair<size_t, size_t>>& list,
+                                 size_t total_count, const char* label) -> std::string {
+            if (list.empty()) return {};
+            std::string out = fmt::format(" [{}: ", label);
+            const size_t shown = std::min<size_t>(list.size(), 6);
+            for (size_t i = 0; i < shown; ++i) {
+                if (i > 0) out += ", ";
+                out += fmt::format("({}, {})", list[i].first, list[i].second);
+            }
+            if (total_count > shown) {
+                out += fmt::format(", +{} more", total_count - shown);
+            }
+            out += "]";
+            return out;
+        };
+        const bool has_confirmed = computed.total_confirmed_overlap_pairs > 0;
+        const bool has_approx = computed.total_approximate_overlap_pairs > 0;
+        std::string headline;
+        if (has_confirmed && has_approx) {
+            headline = "Selected geometries overlap" +
+                       formatPairList(confirmed_pairs, computed.total_confirmed_overlap_pairs,
+                                      "confirmed pairs") +
+                       " and additional geometries may overlap via OBB bounds" +
+                       formatPairList(approx_pairs, computed.total_approximate_overlap_pairs,
+                                      "suspected OBB pairs");
+        } else if (has_confirmed) {
+            headline = "Selected geometries overlap" +
+                       formatPairList(confirmed_pairs, computed.total_confirmed_overlap_pairs,
+                                      "confirmed pairs");
+        } else {
+            headline = "Selected geometries may overlap (cylinders/meshes use OBB bounds)" +
+                       formatPairList(approx_pairs, computed.total_approximate_overlap_pairs,
+                                      "suspected OBB pairs");
+        }
         warnings.push_back(fmt::format(
             "{}; additive parallel-axis inertia double-counts overlapping volume. For exact mass "
             "properties, use a closed mesh representing the solid, a non-overlapping "
             "decomposition, or analytical inertial values (fit-collision fits a single visual and "
             "produces a bounding approximation).",
-            prefix));
+            headline));
     }
     return OpResult<ComputeInertiaResult>::Success(std::move(out_res), changed,
                                                    std::move(warnings));
@@ -2334,6 +2390,63 @@ OpResult<std::vector<ExpandedPart>> expandLabel(const CompoundShapeSpec& spec) {
     return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
 }
 
+// Expands a tapered cylinder (frustum/cone) into non-overlapping coaxial cylinder slices along Z.
+OpResult<std::vector<ExpandedPart>> expandTaperedCylinder(const CompoundShapeSpec& spec) {
+    if (!isFinite(spec.bottom_radius) || spec.bottom_radius < 0.0F) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Tapered cylinder 'bottom_radius' must be a finite number >= 0.",
+            "shape.bottom_radius");
+    }
+    if (!isFinite(spec.top_radius) || spec.top_radius < 0.0F) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Tapered cylinder 'top_radius' must be a finite number >= 0.",
+            "shape.top_radius");
+    }
+    if (!(spec.bottom_radius > 0.0F || spec.top_radius > 0.0F)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            "At least one of 'bottom_radius' or 'top_radius' must be strictly positive.", "shape");
+    }
+    if (!isPositiveFinite(spec.length)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument", "Tapered cylinder 'length' must be a positive finite number.",
+            "shape.length");
+    }
+    if (spec.segments < 2 || spec.segments > kMaxTaperedSegments) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            fmt::format("Tapered cylinder 'segments' must be in [2, {}].", kMaxTaperedSegments),
+            "shape.segments");
+    }
+
+    const double slice_h_d = static_cast<double>(spec.length) / static_cast<double>(spec.segments);
+    const float slice_h = static_cast<float>(slice_h_d);
+    if (!isPositiveFinite(slice_h)) {
+        return OpResult<std::vector<ExpandedPart>>::Failure(
+            "invalid_argument",
+            "Tapered cylinder slice height underflows or overflows float range.", "shape.length");
+    }
+
+    std::vector<ExpandedPart> parts;
+    parts.reserve(spec.segments);
+    const double r0 = static_cast<double>(spec.bottom_radius);
+    const double r1 = static_cast<double>(spec.top_radius);
+    const double z_start = -0.5 * static_cast<double>(spec.length);
+    for (size_t i = 0; i < spec.segments; ++i) {
+        const double t = (static_cast<double>(i) + 0.5) / static_cast<double>(spec.segments);
+        const float r = static_cast<float>(r0 + t * (r1 - r0));
+        const float z = static_cast<float>(z_start + (static_cast<double>(i) + 0.5) * slice_h_d);
+        if (!isPositiveFinite(r) || !isFinite(z)) {
+            return OpResult<std::vector<ExpandedPart>>::Failure(
+                "invalid_argument", "Tapered cylinder slice dimensions overflow float range.",
+                "shape");
+        }
+        parts.push_back({urdf::Origin({0.0F, 0.0F, z}, Vector3Zero()),
+                         urdf::Geometry(urdf::Cylinder(r, slice_h))});
+    }
+    return OpResult<std::vector<ExpandedPart>>::Success(std::move(parts), false);
+}
+
 }  // namespace
 
 OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::string& link_name,
@@ -2386,9 +2499,10 @@ OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::strin
     const urdf::LinkNodePtr& link = *found.value;
 
     OpResult<std::vector<ExpandedPart>> expanded =
-        (spec.kind == CompoundShapeSpec::Kind::kCapsule)      ? expandCapsule(spec)
-        : (spec.kind == CompoundShapeSpec::Kind::kRoundedBox) ? expandRoundedBox(spec)
-                                                              : expandLabel(spec);
+        (spec.kind == CompoundShapeSpec::Kind::kCapsule)           ? expandCapsule(spec)
+        : (spec.kind == CompoundShapeSpec::Kind::kRoundedBox)      ? expandRoundedBox(spec)
+        : (spec.kind == CompoundShapeSpec::Kind::kTaperedCylinder) ? expandTaperedCylinder(spec)
+                                                                   : expandLabel(spec);
     if (!expanded.ok || !expanded.value) {
         return OpResult<AddCompoundResult>::Failure(expanded.error.code, expanded.error.message,
                                                     expanded.error.field);
@@ -2407,6 +2521,25 @@ OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::strin
     if (add_vis) patch.visuals.reserve(parts.size());
     if (add_col) patch.collisions.reserve(parts.size());
 
+    std::optional<Vector3> prev_tapered_xyz;
+    const bool check_tapered_precision =
+        (spec.kind == CompoundShapeSpec::Kind::kTaperedCylinder && spec.segments >= 2);
+    const double ideal_slice_len =
+        check_tapered_precision ? (static_cast<double>(spec.length) / spec.segments) : 0.0;
+    // Compute outer rotation/translation in double precision so we can verify float32 rounding
+    // does not materially distort slice centers or axial spacing at large translations.
+    const double o_r00 = outer_mat.m0;
+    const double o_r01 = outer_mat.m4;
+    const double o_r02 = outer_mat.m8;
+    const double o_r10 = outer_mat.m1;
+    const double o_r11 = outer_mat.m5;
+    const double o_r12 = outer_mat.m9;
+    const double o_r20 = outer_mat.m2;
+    const double o_r21 = outer_mat.m6;
+    const double o_r22 = outer_mat.m10;
+    const double o_tx = outer_mat.m12;
+    const double o_ty = outer_mat.m13;
+    const double o_tz = outer_mat.m14;
     for (size_t i = 0; i < parts.size(); ++i) {
         urdf::Origin final_origin = parts[i].origin;
         if (has_outer) {
@@ -2417,6 +2550,40 @@ OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::strin
                     "invalid_argument",
                     "Compound primitive transform overflows finite float range.", "origin");
             }
+        }
+        if (check_tapered_precision) {
+            const double lx = parts[i].origin.xyz.x;
+            const double ly = parts[i].origin.xyz.y;
+            const double lz = parts[i].origin.xyz.z;
+            const double ix = has_outer ? (o_r00 * lx + o_r01 * ly + o_r02 * lz + o_tx) : lx;
+            const double iy = has_outer ? (o_r10 * lx + o_r11 * ly + o_r12 * lz + o_ty) : ly;
+            const double iz = has_outer ? (o_r20 * lx + o_r21 * ly + o_r22 * lz + o_tz) : lz;
+            const double dx = static_cast<double>(final_origin.xyz.x) - ix;
+            const double dy = static_cast<double>(final_origin.xyz.y) - iy;
+            const double dz = static_cast<double>(final_origin.xyz.z) - iz;
+            const double pos_err = std::sqrt(dx * dx + dy * dy + dz * dz);
+            bool distorted = pos_err > 0.02 * ideal_slice_len;
+            if (!distorted && prev_tapered_xyz) {
+                const double sx = static_cast<double>(final_origin.xyz.x) - prev_tapered_xyz->x;
+                const double sy = static_cast<double>(final_origin.xyz.y) - prev_tapered_xyz->y;
+                const double sz = static_cast<double>(final_origin.xyz.z) - prev_tapered_xyz->z;
+                const double step_dist = std::sqrt(sx * sx + sy * sy + sz * sz);
+                // Keep lower spacing within 5e-5 of ideal_slice_len so float32 rounding never
+                // creates an inter-slice overlap exceeding compute-inertia's 1e-4*r_min tolerance.
+                if (step_dist < (1.0 - 5e-5) * ideal_slice_len ||
+                    step_dist > 1.05 * ideal_slice_len) {
+                    distorted = true;
+                }
+            }
+            if (distorted) {
+                return OpResult<AddCompoundResult>::Failure(
+                    "invalid_argument",
+                    "Tapered cylinder slice origins lose float32 precision at this origin offset "
+                    "(causing gaps or overlaps); reduce the translation magnitude or segment "
+                    "count.",
+                    "origin");
+            }
+            prev_tapered_xyz = final_origin.xyz;
         }
         const std::optional<std::string> part_name =
             name_prefix.empty() ? std::nullopt

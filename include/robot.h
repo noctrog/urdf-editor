@@ -741,14 +741,30 @@ void drawModelWithCull(const Model& model, Color tint, bool wires = false);
 //   The primitive's inertia tensor, or zeros for unsupported/empty geometry.
 Inertia computeInertia(float mass, const Geometry& geometry);
 
+// Pair of combined-inertia input part indices flagged as overlapping.
+struct InertiaOverlapPair {
+    // Zero-based index of the first overlapping input part.
+    size_t first = 0;
+    // Zero-based index of the second overlapping input part.
+    size_t second = 0;
+    // True when overlap was detected via OBB approximation (Cylinder or Mesh), false when exact.
+    bool approximate = false;
+};
+
 // Mass properties computed from a primitive or closed triangle mesh.
 struct ComputedInertial {
     // True when volume, center_of_mass, and inertia are finite and physically valid.
     bool valid = false;
     // True when multi-part geometries overlap (parallel-axis sum may double-count mass).
     bool has_overlap = false;
-    // True when overlap was detected via OBB approximations (Cylinder or Mesh parts).
+    // True when overlap was detected only via OBB approximations (Cylinder or Mesh parts).
     bool overlap_is_approximate = false;
+    // Overlapping input part index pairs with per-pair approximation provenance (capped).
+    std::vector<InertiaOverlapPair> overlapping_pairs;
+    // Total number of confirmed exact overlapping pairs detected.
+    size_t total_confirmed_overlap_pairs = 0;
+    // Total number of OBB-approximate suspected overlapping pairs detected.
+    size_t total_approximate_overlap_pairs = 0;
     // Center of mass in the target frame (meters).
     Vector3 center_of_mass{};
     // Symmetric inertia tensor about center_of_mass (kg*m^2).
@@ -935,12 +951,16 @@ struct SelfCollisionReport {
     std::vector<SelfCollisionPair> pairs;
     // Diagnostics for collision elements that could not be tested.
     std::vector<std::string> skipped_geometries;
+    // Total number of links in the robot tree.
+    size_t total_links = 0;
     // Count of links declaring at least one collision element.
     size_t links_with_collision = 0;
     // Total collision elements encountered across all links.
     size_t collision_geometries = 0;
     // Total unordered pairs of collidable links considered.
     size_t candidate_pairs = 0;
+    // Maximum non-adjacent link pairs possible across the full robot topology.
+    size_t eligible_pairs = 0;
     // Non-adjacent link pairs actually evaluated for overlap.
     size_t tested_pairs = 0;
     // Direct parent-child link pairs skipped by adjacency filtering.
@@ -1027,6 +1047,8 @@ struct SubtreeCloneResult {
     std::map<std::string, std::string> link_map;
     // Mapping from original joint names to cloned/mirrored joint names.
     std::map<std::string, std::string> joint_map;
+    // Effective joint motion axes for articulated/planar joints created by mirroring.
+    std::map<std::string, Vector3> mirrored_joint_axes;
 };
 
 // Configuration for cloneSubtree() / cloneSubtreeDetailed().

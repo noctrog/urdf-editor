@@ -833,7 +833,8 @@ void App::drawActiveModal() {
                     ImGui::Spacing();
                     ImGui::Text(
                         "Camera: MMB or two-finger scroll to orbit, Shift to pan, Ctrl+scroll to "
-                        "zoom.");
+                        "zoom.\nDouble-click a link/joint (or press F) to focus; Shift+F focuses "
+                        "root.");
                     ImGui::Separator();
                     if (ImGui::Button("Close") || escape_dismiss) {
                         close_modal = true;

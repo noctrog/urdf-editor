@@ -760,15 +760,24 @@ json boundsToJson(const ops::BoundsInfo& b) {
     };
 }
 
-// Serializes clone/mirror subtree results including root names and old->new name maps.
-json subtreeResultToJson(const urdf::SubtreeCloneResult& sr) {
-    return json{
+// Serializes clone/mirror subtree results including root names, old->new name maps, and
+// mirrored joint axes (always emitted for mirror-subtree, even as {} on fixed-only subtrees).
+json subtreeResultToJson(const urdf::SubtreeCloneResult& sr, bool include_joint_axes) {
+    json out{
         {"root_joint", sr.joint ? json(sr.joint->joint.name) : json(nullptr)},
         {"root_link",
          (sr.joint && sr.joint->child) ? json(sr.joint->child->link.name) : json(nullptr)},
         {"link_map", sr.link_map},
         {"joint_map", sr.joint_map},
     };
+    if (include_joint_axes) {
+        json axes = json::object();
+        for (const auto& [jname, ax] : sr.mirrored_joint_axes) {
+            axes[jname] = vec3ToJson(ax);
+        }
+        out["joint_axes"] = std::move(axes);
+    }
+    return out;
 }
 
 // Returns the active document ID from hooks, or an empty string in headless mode.
@@ -786,6 +795,34 @@ uint64_t getDocRev(const ops::EditContext& ctx, const ExecutionHooks& hooks) {
 uint64_t getPoseRev(const ops::EditContext& ctx, const ExecutionHooks& hooks) {
     const urdf::RobotPtr active = hooks.get_active_robot ? hooks.get_active_robot() : ctx.robot;
     return active ? active->poseRevision() : 0;
+}
+
+// Best-effort metadata reader used exclusively when constructing error envelopes so a failing
+// hook never double-throws out of dispatchRequest().
+struct SafeErrorMetadata {
+    std::string doc_id;
+    uint64_t doc_rev = 0;
+    uint64_t pose_rev = 0;
+};
+
+SafeErrorMetadata readSafeErrorMetadata(const ops::EditContext& ctx, const ExecutionHooks& hooks) {
+    SafeErrorMetadata meta;
+    try {
+        meta.doc_id = getDocId(hooks);
+    } catch (...) {
+        meta.doc_id.clear();
+    }
+    try {
+        meta.doc_rev = getDocRev(ctx, hooks);
+    } catch (...) {
+        meta.doc_rev = ctx.history ? ctx.history->revision() : 0;
+    }
+    try {
+        meta.pose_rev = getPoseRev(ctx, hooks);
+    } catch (...) {
+        meta.pose_rev = ctx.robot ? ctx.robot->poseRevision() : 0;
+    }
+    return meta;
 }
 
 // Builds a standard protocol success response envelope containing result and revision metadata.
@@ -891,7 +928,8 @@ bool isKnownCommand(const std::string& cmd) {
     return kKnown.count(cmd) > 0;
 }
 
-// Evaluates whether a single validate or self-collision result payload passed its semantic check.
+// Evaluates whether a single validate, self-collision, or render result payload passed its
+// semantic check.
 bool singleCheckResultPassed(const std::string& cmd, const json& r) {
     if (!r.is_object()) return true;
     if (cmd == "validate") {
@@ -903,20 +941,36 @@ bool singleCheckResultPassed(const std::string& cmd, const json& r) {
         const bool meets_min =
             !r.contains("meets_min_tested_pairs") ||
             (r["meets_min_tested_pairs"].is_boolean() && r["meets_min_tested_pairs"].get<bool>());
-        return col_free && meets_min;
+        const bool meets_full =
+            !r.contains("meets_full_coverage") ||
+            (r["meets_full_coverage"].is_boolean() && r["meets_full_coverage"].get<bool>());
+        return col_free && meets_min && meets_full;
+    }
+    if (cmd == "render") {
+        return !r.contains("check_passed") ||
+               (r["check_passed"].is_boolean() && r["check_passed"].get<bool>());
     }
     return true;
 }
 
-// Computes the top-level check_passed flag for validate, self-collision, and batch responses.
+// Computes the top-level check_passed flag for validate, self-collision, render (when
+// fail_on_clipping is enabled), and batch responses.
 std::optional<bool> computeCheckPassed(const std::string& cmd, const SingleResult& sr) {
     if (cmd == "validate" || cmd == "self-collision") {
         if (!sr.ok) return std::nullopt;
         return singleCheckResultPassed(cmd, sr.result);
     }
+    if (cmd == "render") {
+        if (!sr.ok || !sr.result.is_object() || !sr.result.contains("check_passed") ||
+            !sr.result["check_passed"].is_boolean()) {
+            return std::nullopt;
+        }
+        return sr.result["check_passed"].get<bool>();
+    }
     if (cmd == "batch") {
         if (!sr.ok) {
-            if (sr.error.code == "validation_failed" || sr.error.code == "collision_failed") {
+            if (sr.error.code == "validation_failed" || sr.error.code == "collision_failed" ||
+                sr.error.code == "framing_clipped") {
                 return false;
             }
             return std::nullopt;
@@ -1115,12 +1169,15 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         return finishHook(hooks.on_select(parsed), /*sync_robot_after=*/false);
     }
     if (cmd == "render") {
-        if (auto unk =
-                rejectUnknownKeys(args,
-                                  {"output", "width", "height", "view", "views", "projection",
-                                   "focus", "eye", "target", "overlays", "margin", "ortho_height",
-                                   "fov_deg", "background", "supersample", "overwrite"},
-                                  "args")) {
+        if (auto unk = rejectUnknownKeys(args, {"output",        "width",       "height",
+                                                "view",          "views",       "projection",
+                                                "focus",         "focus_joint", "azimuth_deg",
+                                                "elevation_deg", "eye",         "target",
+                                                "auto_fit",      "overlays",    "margin",
+                                                "ortho_height",  "fov_deg",     "background",
+                                                "supersample",   "labels",      "fail_on_clipping",
+                                                "ground_shadow", "lighting",    "overwrite"},
+                                         "args")) {
             return failOp(*unk);
         }
         if (!hooks.on_render) {
@@ -1141,28 +1198,129 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             !readOptString(args, "view", parsed.view, err) ||
             !readOptString(args, "projection", parsed.projection, err) ||
             !readOptFloat(args, "margin", parsed.margin, "", err) ||
+            !readOptBool(args, "auto_fit", parsed.auto_fit, err) ||
+            !readOptBool(args, "labels", parsed.show_labels, err) ||
+            !readOptBool(args, "fail_on_clipping", parsed.fail_on_clipping, err) ||
+            !readOptBool(args, "ground_shadow", parsed.ground_shadow, err) ||
+            !readOptString(args, "lighting", parsed.lighting, err) ||
             !readOptBool(args, "overwrite", parsed.overwrite, err)) {
             return failOp(err);
         }
         if (args.contains("views")) {
             if (!args["views"].is_array() || args["views"].empty()) {
-                return fail("invalid_argument", "'views' must be a non-empty array of view names.",
+                return fail("invalid_argument",
+                            "'views' must be a non-empty array of view names or view objects.",
                             "views");
             }
-            if (args["views"].size() > 7) {
-                return fail("invalid_argument", "'views' supports at most 7 view presets.",
-                            "views");
+            if (args["views"].size() > 12) {
+                return fail("invalid_argument", "'views' supports at most 12 views.", "views");
             }
-            std::vector<std::string> vs;
-            vs.reserve(args["views"].size());
-            for (size_t i = 0; i < args["views"].size(); ++i) {
-                std::string s;
-                if (!readStrictString(args["views"][i], s, fmt::format("views[{}]", i), err)) {
-                    return failOp(err);
+            bool any_object = false;
+            for (const auto& item : args["views"]) {
+                if (item.is_object()) {
+                    any_object = true;
+                    break;
                 }
-                vs.push_back(std::move(s));
             }
-            parsed.views = std::move(vs);
+            if (!any_object) {
+                std::vector<std::string> vs;
+                vs.reserve(args["views"].size());
+                for (size_t i = 0; i < args["views"].size(); ++i) {
+                    std::string s;
+                    if (!readStrictString(args["views"][i], s, fmt::format("views[{}]", i), err)) {
+                        return failOp(err);
+                    }
+                    vs.push_back(std::move(s));
+                }
+                parsed.views = std::move(vs);
+            } else {
+                std::vector<RenderViewSpec> specs;
+                specs.reserve(args["views"].size());
+                for (size_t i = 0; i < args["views"].size(); ++i) {
+                    const json& item = args["views"][i];
+                    const std::string fp = fmt::format("views[{}]", i);
+                    RenderViewSpec spec;
+                    if (item.is_string()) {
+                        if (!readStrictString(item, spec.preset, fp, err)) return failOp(err);
+                    } else if (item.is_object()) {
+                        if (auto unk =
+                                rejectUnknownKeys(item,
+                                                  {"name", "view", "azimuth_deg", "elevation_deg",
+                                                   "eye", "target", "auto_fit"},
+                                                  fp)) {
+                            return failOp(*unk);
+                        }
+                        if (!readOptString(item, "name", spec.name, err) ||
+                            !readOptString(item, "view", spec.preset, err) ||
+                            !readOptBool(item, "auto_fit", spec.auto_fit, err)) {
+                            if (!err.field.empty()) err.field = fp + "." + err.field;
+                            return failOp(err);
+                        }
+                        if (item.contains("name")) {
+                            bool name_ok = !spec.name.empty() && spec.name.size() <= 64;
+                            for (unsigned char c : spec.name) {
+                                if (c < 0x20 || c > 0x7E) name_ok = false;
+                            }
+                            if (!name_ok) {
+                                return fail(
+                                    "invalid_argument",
+                                    "Custom view 'name' must be 1..64 printable ASCII bytes.",
+                                    fp + ".name");
+                            }
+                        }
+                        if (item.contains("auto_fit") && !item.contains("eye")) {
+                            return fail("invalid_argument",
+                                        "'auto_fit' is only valid when 'eye' is specified.",
+                                        fp + ".auto_fit");
+                        }
+                        if (item.contains("azimuth_deg")) {
+                            float az = 0.0F;
+                            if (!readStrictFloat(item["azimuth_deg"], az, fp + ".azimuth_deg",
+                                                 err)) {
+                                return failOp(err);
+                            }
+                            spec.azimuth_deg = az;
+                        }
+                        if (item.contains("elevation_deg")) {
+                            float el = 0.0F;
+                            if (!readStrictFloat(item["elevation_deg"], el, fp + ".elevation_deg",
+                                                 err)) {
+                                return failOp(err);
+                            }
+                            spec.elevation_deg = el;
+                        }
+                        if (item.contains("eye")) {
+                            Vector3 eye{};
+                            if (!readVec3(item["eye"], eye, fp + ".eye", err)) return failOp(err);
+                            spec.eye = eye;
+                        }
+                        if (item.contains("target")) {
+                            Vector3 tgt{};
+                            if (!readVec3(item["target"], tgt, fp + ".target", err)) {
+                                return failOp(err);
+                            }
+                            spec.target = tgt;
+                        }
+                    } else {
+                        return fail("invalid_argument",
+                                    "Each entry in 'views' must be a string or a view object.", fp);
+                    }
+                    specs.push_back(std::move(spec));
+                }
+                parsed.view_specs = std::move(specs);
+            }
+        }
+        if (args.contains("azimuth_deg")) {
+            float az = 0.0F;
+            if (!readStrictFloat(args["azimuth_deg"], az, "azimuth_deg", err)) return failOp(err);
+            parsed.azimuth_deg = az;
+        }
+        if (args.contains("elevation_deg")) {
+            float el = 0.0F;
+            if (!readStrictFloat(args["elevation_deg"], el, "elevation_deg", err)) {
+                return failOp(err);
+            }
+            parsed.elevation_deg = el;
         }
         if (args.contains("supersample")) {
             bool ss = false;
@@ -1233,10 +1391,19 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             return fail("invalid_argument", "'projection' must be 'persp' or 'ortho'.",
                         "projection");
         }
+        if (parsed.lighting != "default" && parsed.lighting != "studio") {
+            return fail("invalid_argument", "'lighting' must be 'default' or 'studio'.",
+                        "lighting");
+        }
         if (args.contains("focus") && !args["focus"].is_null()) {
             std::string f;
             if (!readStrictString(args["focus"], f, "focus", err)) return failOp(err);
             if (!f.empty()) parsed.focus_link = std::move(f);
+        }
+        if (args.contains("focus_joint") && !args["focus_joint"].is_null()) {
+            std::string fj;
+            if (!readStrictString(args["focus_joint"], fj, "focus_joint", err)) return failOp(err);
+            if (!fj.empty()) parsed.focus_joint = std::move(fj);
         }
         if (args.contains("eye")) {
             Vector3 eye{};
@@ -1271,15 +1438,17 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         if (in_batch) {
             return fail("invalid_argument", "Nested 'batch' commands are not allowed.", "commands");
         }
-        if (auto unk =
-                rejectUnknownKeys(args, {"commands", "stop_on_check_failure", "summary"}, "args")) {
+        if (auto unk = rejectUnknownKeys(
+                args, {"commands", "stop_on_check_failure", "summary", "group_undo"}, "args")) {
             return failOp(*unk);
         }
         bool stop_on_check_failure = true;
         bool summary = false;
+        bool group_undo = false;
         ops::OpError batch_err;
         if (!readOptBool(args, "stop_on_check_failure", stop_on_check_failure, batch_err) ||
-            !readOptBool(args, "summary", summary, batch_err)) {
+            !readOptBool(args, "summary", summary, batch_err) ||
+            !readOptBool(args, "group_undo", group_undo, batch_err)) {
             return failOp(batch_err);
         }
         if (!args.contains("commands") || !args["commands"].is_array()) {
@@ -1291,11 +1460,60 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                         fmt::format("Batch exceeds maximum step limit ({}).", kMaxBatchSteps),
                         "commands");
         }
+        if (group_undo) {
+            static const std::set<std::string> kForbiddenInUndoGroup = {
+                "new", "open", "reload", "undo", "redo",
+            };
+            for (size_t i = 0; i < cmds.size(); ++i) {
+                if (cmds[i].is_object() && cmds[i].contains("cmd") && cmds[i]["cmd"].is_string()) {
+                    const std::string c = cmds[i]["cmd"].get<std::string>();
+                    if (kForbiddenInUndoGroup.count(c) > 0) {
+                        return fail("invalid_argument",
+                                    fmt::format("Command '{}' cannot be used inside a batch with "
+                                                "'group_undo': true.",
+                                                c),
+                                    fmt::format("commands[{}].cmd", i));
+                    }
+                }
+            }
+        }
+        const size_t undo_before = ctx.history ? ctx.history->undoCount() : 0;
+        if (group_undo && ctx.history) {
+            ctx.history->breakMerge();
+        }
+        auto finalizeUndoGroup = [&]() -> size_t {
+            if (!ctx.history) return 0;
+            if (group_undo) {
+                ctx.history->collapseTail(undo_before);
+            }
+            const size_t undo_after = ctx.history->undoCount();
+            return (undo_after > undo_before) ? (undo_after - undo_before) : 0;
+        };
         json steps_out = json::array();
         bool any_changed = false;
+        const uint64_t rev_before = ctx.history ? ctx.history->revision() : 0;
+        // Wrap post-mutation callbacks so any applied mutation or pose edit marks any_changed
+        // before caller callbacks run (and even if a callback throws).
+        ExecutionHooks step_hooks = hooks;
+        if (hooks.on_mutated) {
+            step_hooks.on_mutated = [&]() {
+                any_changed = true;
+                hooks.on_mutated();
+            };
+        }
+        if (hooks.on_pose_changed) {
+            step_hooks.on_pose_changed = [&]() {
+                any_changed = true;
+                hooks.on_pose_changed();
+            };
+        }
         auto failBatchStep = [&](size_t i, const std::string& sub_cmd, const std::string& code,
                                  const std::string& field, const std::string& msg,
                                  json failed_step_result = nullptr) {
+            if (ctx.history && ctx.history->revision() != rev_before) {
+                any_changed = true;
+            }
+            const size_t undo_steps = finalizeUndoGroup();
             json failed_entry = {{"index", i},
                                  {"cmd", sub_cmd},
                                  {"ok", false},
@@ -1315,32 +1533,42 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             out.result = json{{"completed", i},
                               {"total", cmds.size()},
                               {"failed_index", i},
+                              {"undo_steps", undo_steps},
                               {"steps", std::move(steps_out)}};
             return out;
         };
 
         for (size_t i = 0; i < cmds.size(); ++i) {
-            if (hooks.get_active_robot) {
-                ctx.robot = hooks.get_active_robot();
-            }
-            const json& step = cmds[i];
-            if (!step.is_object()) {
-                return failBatchStep(i, "", "invalid_argument", "",
-                                     "Each batch step must be a JSON object.");
-            }
-            if (auto unk = rejectUnknownKeys(step, {"cmd", "args"}, "")) {
-                return failBatchStep(i, "", unk->code, unk->field, unk->message);
-            }
             std::string sub_cmd;
-            ops::OpError step_err;
-            if (!step.contains("cmd") || !readStrictString(step["cmd"], sub_cmd, "cmd", step_err)) {
-                return failBatchStep(i, "", "invalid_argument", "cmd",
-                                     step_err.code.empty()
-                                         ? "Each batch step must contain a string 'cmd'."
-                                         : step_err.message);
+            SingleResult sr;
+            try {
+                if (step_hooks.get_active_robot) {
+                    ctx.robot = step_hooks.get_active_robot();
+                }
+                const json& step = cmds[i];
+                if (!step.is_object()) {
+                    return failBatchStep(i, "", "invalid_argument", "",
+                                         "Each batch step must be a JSON object.");
+                }
+                if (auto unk = rejectUnknownKeys(step, {"cmd", "args"}, "")) {
+                    return failBatchStep(i, "", unk->code, unk->field, unk->message);
+                }
+                ops::OpError step_err;
+                if (!step.contains("cmd") ||
+                    !readStrictString(step["cmd"], sub_cmd, "cmd", step_err)) {
+                    return failBatchStep(i, "", "invalid_argument", "cmd",
+                                         step_err.code.empty()
+                                             ? "Each batch step must contain a string 'cmd'."
+                                             : step_err.message);
+                }
+                const json sub_args = step.contains("args") ? step["args"] : json::object();
+                sr = dispatchSingle(sub_cmd, sub_args, ctx, step_hooks, /*in_batch=*/true);
+            } catch (const std::exception& e) {
+                return failBatchStep(i, sub_cmd, "internal_error", "", e.what());
+            } catch (...) {
+                return failBatchStep(i, sub_cmd, "internal_error", "",
+                                     "Unexpected error while executing batch step.");
             }
-            const json sub_args = step.contains("args") ? step["args"] : json::object();
-            SingleResult sr = dispatchSingle(sub_cmd, sub_args, ctx, hooks, /*in_batch=*/true);
             if (!sr.ok) {
                 if (sr.changed) any_changed = true;
                 return failBatchStep(i, sub_cmd, sr.error.code, sr.error.field, sr.error.message);
@@ -1356,9 +1584,20 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                     const bool meets_min = !sr.result.contains("meets_min_tested_pairs") ||
                                            (sr.result["meets_min_tested_pairs"].is_boolean() &&
                                             sr.result["meets_min_tested_pairs"].get<bool>());
+                    const bool meets_full = !sr.result.contains("meets_full_coverage") ||
+                                            (sr.result["meets_full_coverage"].is_boolean() &&
+                                             sr.result["meets_full_coverage"].get<bool>());
                     return failBatchStep(i, sub_cmd, "collision_failed", "",
-                                         !meets_min ? "Self-collision coverage check failed."
-                                                    : "Self-collision check failed.",
+                                         (!meets_min || !meets_full)
+                                             ? "Self-collision coverage check failed."
+                                             : "Self-collision check failed.",
+                                         std::move(sr.result));
+                }
+                if (sub_cmd == "render" && sr.result.contains("check_passed") &&
+                    sr.result["check_passed"].is_boolean() &&
+                    !sr.result["check_passed"].get<bool>()) {
+                    return failBatchStep(i, sub_cmd, "framing_clipped", "",
+                                         "Render framing check failed (geometry clipped).",
                                          std::move(sr.result));
                 }
             }
@@ -1384,10 +1623,13 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             if (!sr.warnings.empty()) step_entry["warnings"] = std::move(sr.warnings);
             steps_out.push_back(std::move(step_entry));
         }
+        const size_t undo_steps = finalizeUndoGroup();
         out.ok = true;
         out.changed = any_changed;
-        out.result = json{
-            {"completed", cmds.size()}, {"total", cmds.size()}, {"steps", std::move(steps_out)}};
+        out.result = json{{"completed", cmds.size()},
+                          {"total", cmds.size()},
+                          {"undo_steps", undo_steps},
+                          {"steps", std::move(steps_out)}};
         return out;
     }
 
@@ -1490,32 +1732,86 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "get-transform") {
-        if (auto unk = rejectUnknownKeys(args, {"link", "joint"}, "args")) return failOp(*unk);
+        if (auto unk = rejectUnknownKeys(args, {"link", "joint", "links", "joints"}, "args")) {
+            return failOp(*unk);
+        }
         const bool has_link = args.contains("link") && !args["link"].is_null();
         const bool has_joint = args.contains("joint") && !args["joint"].is_null();
-        if (has_link == has_joint) {
-            return fail("invalid_argument", "Specify exactly one of 'link' or 'joint'.");
+        const bool has_links = args.contains("links") && !args["links"].is_null();
+        const bool has_joints = args.contains("joints") && !args["joints"].is_null();
+        const bool any_single = has_link || has_joint;
+        const bool any_multi = has_links || has_joints;
+        if (any_single && any_multi) {
+            return fail("invalid_argument",
+                        "Cannot combine single 'link'/'joint' with multi-target 'links'/'joints'.");
+        }
+        if (!any_single && !any_multi) {
+            return fail("invalid_argument",
+                        "Specify one of 'link', 'joint', or multi-target 'links'/'joints'.");
         }
         ops::OpError err;
-        if (has_link) {
+        if (any_single) {
+            if (has_link == has_joint) {
+                return fail("invalid_argument", "Specify exactly one of 'link' or 'joint'.");
+            }
+            if (has_link) {
+                std::string name;
+                if (!readStrictString(args["link"], name, "link", err)) return failOp(err);
+                auto res = ops::getLinkTransform(*ctx.robot, name);
+                if (!res.ok || !res.value) return failOp(res.error);
+                out.ok = true;
+                out.result = transformToJson(*res.value);
+                out.result["target_type"] = "link";
+                out.result["target"] = name;
+                return out;
+            }
             std::string name;
-            if (!readStrictString(args["link"], name, "link", err)) return failOp(err);
-            auto res = ops::getLinkTransform(*ctx.robot, name);
+            if (!readStrictString(args["joint"], name, "joint", err)) return failOp(err);
+            auto res = ops::getJointTransform(*ctx.robot, name);
             if (!res.ok || !res.value) return failOp(res.error);
             out.ok = true;
             out.result = transformToJson(*res.value);
-            out.result["target_type"] = "link";
+            out.result["target_type"] = "joint";
             out.result["target"] = name;
             return out;
         }
-        std::string name;
-        if (!readStrictString(args["joint"], name, "joint", err)) return failOp(err);
-        auto res = ops::getJointTransform(*ctx.robot, name);
-        if (!res.ok || !res.value) return failOp(res.error);
+
+        json multi_result = json::object();
+        auto collectTransforms = [&](const char* key, const char* kind_label,
+                                     auto getter) -> std::optional<ops::OpError> {
+            if (!args[key].is_array() || args[key].empty()) {
+                return ops::OpError{
+                    "invalid_argument", key,
+                    fmt::format("'{}' must be a non-empty array of {} names.", key, kind_label)};
+            }
+            json out_map = json::object();
+            for (size_t i = 0; i < args[key].size(); ++i) {
+                std::string name;
+                const std::string field = fmt::format("{}[{}]", key, i);
+                if (!readStrictString(args[key][i], name, field, err)) return err;
+                auto res = getter(*ctx.robot, name);
+                if (!res.ok || !res.value) {
+                    ops::OpError mapped = res.error;
+                    mapped.field = field;
+                    return mapped;
+                }
+                out_map[name] = transformToJson(*res.value);
+            }
+            multi_result[key] = std::move(out_map);
+            return std::nullopt;
+        };
+        if (has_links) {
+            if (auto e = collectTransforms("links", "link", ops::getLinkTransform)) {
+                return failOp(*e);
+            }
+        }
+        if (has_joints) {
+            if (auto e = collectTransforms("joints", "joint", ops::getJointTransform)) {
+                return failOp(*e);
+            }
+        }
         out.ok = true;
-        out.result = transformToJson(*res.value);
-        out.result["target_type"] = "joint";
-        out.result["target"] = name;
+        out.result = std::move(multi_result);
         return out;
     }
 
@@ -1588,19 +1884,32 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
     }
 
     if (cmd == "self-collision") {
-        if (auto unk = rejectUnknownKeys(args, {"min_tested_pairs"}, "args")) return failOp(*unk);
+        if (auto unk =
+                rejectUnknownKeys(args, {"min_tested_pairs", "require_full_coverage"}, "args")) {
+            return failOp(*unk);
+        }
         std::optional<size_t> min_tested_pairs;
+        bool require_full_coverage = false;
+        ops::OpError err;
         if (args.contains("min_tested_pairs")) {
             size_t min_p = 0;
-            ops::OpError err;
             if (!readStrictSize(args["min_tested_pairs"], min_p, "min_tested_pairs", err)) {
                 return failOp(err);
             }
             min_tested_pairs = min_p;
         }
+        if (!readOptBool(args, "require_full_coverage", require_full_coverage, err)) {
+            return failOp(err);
+        }
         const urdf::SelfCollisionReport rep = urdf::detectSelfCollisionsDetailed(*ctx.robot);
+        const bool full_coverage =
+            (rep.tested_pairs == rep.eligible_pairs) && rep.skipped_geometries.empty();
         const bool meets_min_tested_pairs =
             !min_tested_pairs || rep.tested_pairs >= *min_tested_pairs;
+        const bool meets_full_coverage = !require_full_coverage || full_coverage;
+        const size_t links_without_collision = (rep.total_links >= rep.links_with_collision)
+                                                   ? (rep.total_links - rep.links_with_collision)
+                                                   : 0;
         json pairs = json::array();
         json contacts = json::array();
         for (const auto& p : rep.pairs) {
@@ -1622,20 +1931,28 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             {"collision_free", rep.pairs.empty() && rep.skipped_geometries.empty()},
             {"complete", rep.skipped_geometries.empty()},
             {"meets_min_tested_pairs", meets_min_tested_pairs},
+            {"meets_full_coverage", meets_full_coverage},
             {"algorithm", "obb_sphere_sat"},
             {"count", rep.pairs.size()},
             {"pairs", std::move(pairs)},
             {"contacts", std::move(contacts)},
             {"skipped_geometries", rep.skipped_geometries},
             {"coverage",
-             {{"links_with_collision", rep.links_with_collision},
+             {{"total_links", rep.total_links},
+              {"links_with_collision", rep.links_with_collision},
+              {"links_without_collision", links_without_collision},
               {"collision_geometries", rep.collision_geometries},
               {"candidate_pairs", rep.candidate_pairs},
+              {"eligible_pairs", rep.eligible_pairs},
               {"tested_pairs", rep.tested_pairs},
-              {"excluded_adjacent_pairs", rep.excluded_adjacent_pairs}}},
+              {"excluded_adjacent_pairs", rep.excluded_adjacent_pairs},
+              {"full_coverage", full_coverage}}},
         };
         if (min_tested_pairs) {
             out.result["min_tested_pairs"] = *min_tested_pairs;
+        }
+        if (require_full_coverage) {
+            out.result["require_full_coverage"] = true;
         }
         return out;
     }
@@ -1857,7 +2174,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         if (res.changed && hooks.on_mutated) hooks.on_mutated();
         out.ok = true;
         out.changed = res.changed;
-        out.result = subtreeResultToJson(*res.value);
+        out.result = subtreeResultToJson(*res.value, /*include_joint_axes=*/false);
         return out;
     }
 
@@ -1895,7 +2212,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         if (res.changed && hooks.on_mutated) hooks.on_mutated();
         out.ok = true;
         out.changed = res.changed;
-        out.result = subtreeResultToJson(*res.value);
+        out.result = subtreeResultToJson(*res.value, /*include_joint_axes=*/true);
         return out;
     }
 
@@ -2212,12 +2529,18 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                        : (res.value->used_indices.size() > 1
                               ? "non_overlapping_uniform_solids_combined_via_parallel_axis"
                               : "uniform_density_closed_solid_in_link_frame"));
+        json overlap_pairs_json = json::array();
+        for (const auto& op : res.value->overlapping_pairs) {
+            overlap_pairs_json.push_back(json{{"indices", json::array({op.first, op.second})},
+                                              {"approximate", op.approximate}});
+        }
         out.result = json{
             {"applied", res.value->applied},
             {"used_indices", res.value->used_indices},
             {"weighting", res.value->weighting},
             {"overlap_detected", res.value->inertial.has_overlap},
             {"overlap_is_approximate", res.value->inertial.overlap_is_approximate},
+            {"overlapping_pairs", std::move(overlap_pairs_json)},
             {"volume", numOrNull(res.value->inertial.volume)},
             {"assumptions", assumptions},
             {"inertial", inertialToJson(proposed)},
@@ -2360,10 +2683,38 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 }
                 spec.stroke_width = sw;
             }
+        } else if (shape_type == "tapered_cylinder") {
+            if (auto unk = rejectUnknownKeys(
+                    shape_json, {"type", "bottom_radius", "top_radius", "length", "segments"},
+                    "shape")) {
+                return failOp(*unk);
+            }
+            spec.kind = ops::CompoundShapeSpec::Kind::kTaperedCylinder;
+            if (!shape_json.contains("bottom_radius") ||
+                !readStrictFloat(shape_json["bottom_radius"], spec.bottom_radius,
+                                 "shape.bottom_radius", err) ||
+                !shape_json.contains("top_radius") ||
+                !readStrictFloat(shape_json["top_radius"], spec.top_radius, "shape.top_radius",
+                                 err) ||
+                !shape_json.contains("length") ||
+                !readStrictFloat(shape_json["length"], spec.length, "shape.length", err)) {
+                if (err.code.empty()) {
+                    return fail("invalid_argument",
+                                "Tapered cylinder shape requires 'bottom_radius', 'top_radius', "
+                                "and 'length'.",
+                                "shape");
+                }
+                return failOp(err);
+            }
+            if (shape_json.contains("segments")) {
+                if (!readStrictSize(shape_json["segments"], spec.segments, "shape.segments", err)) {
+                    return failOp(err);
+                }
+            }
         } else {
             return fail("invalid_argument",
                         "Unsupported compound shape type '" + shape_type +
-                            "'. Expected capsule, rounded_box, or label.",
+                            "'. Expected capsule, rounded_box, tapered_cylinder, or label.",
                         "shape.type");
         }
 
@@ -2475,9 +2826,13 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         out.ok = true;
         out.changed = res.changed;
         out.result = json{
-            {"applied", res.value->applied},   {"clamped", res.value->clamped},
-            {"unknown", res.value->unknown},   {"mimic_driven", res.value->mimic_driven},
-            {"rejected", res.value->rejected}, {"effective", res.value->effective},
+            {"applied", res.value->applied},
+            {"clamped", res.value->clamped},
+            {"changed_joints", res.value->changed_joints},
+            {"unknown", res.value->unknown},
+            {"mimic_driven", res.value->mimic_driven},
+            {"rejected", res.value->rejected},
+            {"effective", res.value->effective},
         };
         return out;
     }
@@ -2572,11 +2927,18 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"get-joint", {{"joint", "string"}}},
         {"get-materials", json::object()},
         {"get-pose", json::object()},
-        {"get-transform", {{"link", "string?"}, {"joint", "string?"}}},
+        {"get-transform",
+         {{"link", "string?"},
+          {"joint", "string?"},
+          {"links", "[string]?(multi-link query; mutually exclusive with link/joint)"},
+          {"joints", "[string]?(multi-joint query; mutually exclusive with link/joint)"}}},
         {"bounds", {{"link", "string?"}}},
         {"validate", {{"strict", "bool?"}}},
         {"stats", json::object()},
-        {"self-collision", {{"min_tested_pairs", "uint?(fail check if tested_pairs < N)"}}},
+        {"self-collision",
+         {{"min_tested_pairs", "uint?(fail check if tested_pairs < N)"},
+          {"require_full_coverage",
+           "bool?(fail check unless tested_pairs == eligible_pairs and no skipped geometries)"}}},
         {"export-urdf", {{"target_dir", "string?"}}},
         {"rename-robot", {{"name", "string"}}},
         {"add-joint",
@@ -2666,27 +3028,39 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"height", fmt::format("int[{}..{}]?(default 768)", kMinRenderDim, kMaxRenderDim)},
           {"view", "iso|front|back|left|right|top|bottom?(default iso)"},
           {"views",
-           "[iso|front|back|left|right|top|bottom]?(1..7 unique presets; default tile 640x480 for "
-           "contact sheet)"},
+           "[preset|'az=<deg>:el=<deg>'|render_view_spec]?(1..12 unique views; default tile "
+           "640x480 for contact sheet)"},
           {"projection", "persp|ortho?(default persp)"},
-          {"focus", "string?"},
+          {"focus", "string?(link name; mutually exclusive with focus_joint)"},
+          {"focus_joint", "string?(joint name; centers on joint origin and frames child link)"},
+          {"azimuth_deg", "float?(Z-up degrees, 0=+X front, +90=+Y left; auto-framed)"},
+          {"elevation_deg", "float[-90..90]?(degrees above XY horizon; auto-framed)"},
           {"eye", "vec3?"},
           {"target", "vec3?"},
+          {"auto_fit", "bool?(with eye: keep eye->target direction and auto-fit distance/height)"},
           {"overlays",
            "[visuals|collisions|frames|inertials|grid|xray|self-collisions]?(default "
            "[visuals,grid]; pass [visuals] for a clean render)"},
           {"margin", "float[0..0.45)?(default 0.08)"},
           {"ortho_height", "float>0?(ortho only, meters)"},
           {"fov_deg", "float(1..170)?(persp only, default 45)"},
-          {"background", "render_background?(default LIGHTGRAY)"},
+          {"background", "render_background?(default LIGHTGRAY, or #E8ECF0 with studio lighting)"},
           {"supersample", "bool?(default auto 2x when 2*tile<=4096, else 1x; false disables SSAA)"},
+          {"labels", "bool?(contact sheet non-overlapping top label bar; default true)"},
+          {"fail_on_clipping", "bool?(default false; sets check_passed=false if any view clips)"},
+          {"ground_shadow", "bool?(default false; draws planar ground shadow)"},
+          {"lighting", "default|studio?(default 'default'; 'studio' adds balanced fill/rim light)"},
           {"overwrite", "bool?(default false)"}}},
         {"batch",
          {{"commands", "[{cmd,args?}]"},
           {"stop_on_check_failure", "bool?(default true)"},
           {"summary",
            "bool?(default false; omits bulky per-step mutation results, preserves read-only, "
-           "preview, and clone/mirror name maps)"}}},
+           "preview, and clone/mirror name maps)"},
+          {"group_undo",
+           "bool?(default false; collapses all undoable document edits in the batch into one "
+           "undo step; pose changes via set-pose remain outside undo history; forbids "
+           "new/open/reload/undo/redo inside the batch)"}}},
     };
     json types = {
         {"vec3", "[x, y, z] finite numbers"},
@@ -2708,6 +3082,14 @@ std::string buildCapabilitiesJson(bool pretty) {
            {{"type", "rounded_box"},
             {"size", "[sx, sy, sz] > 0(outer dimensions)"},
             {"radius", "float(0 < 2*radius < min(size))"}}},
+          {"tapered_cylinder",
+           {{"type", "tapered_cylinder"},
+            {"bottom_radius", "float>=0(at z=-length/2; at least one radius > 0)"},
+            {"top_radius", "float>=0(at z=+length/2; 0 produces a cone)"},
+            {"length", "float>0(total height along local Z)"},
+            {"segments",
+             fmt::format("uint[2..{}]?(default 8; non-overlapping coaxial cylinder slices)",
+                         ops::kMaxTaperedSegments)}}},
           {"label",
            {{"type", "label"},
             {"text",
@@ -2718,6 +3100,14 @@ std::string buildCapabilitiesJson(bool pretty) {
             {"thickness", "float>0?(default 0.002)"},
             {"stroke_width", "float(0 < w <= 0.5*height)?(default 0.14*height)"},
             {"align", "left|center|right?(default center)"}}}}},
+        {"render_view_spec",
+         {{"name", "string?(label and '{view}' filename token)"},
+          {"view", "iso|front|back|left|right|top|bottom|'az=<deg>:el=<deg>'?"},
+          {"azimuth_deg", "float?"},
+          {"elevation_deg", "float[-90..90]?"},
+          {"eye", "vec3?"},
+          {"target", "vec3?(requires eye)"},
+          {"auto_fit", "bool?(requires eye)"}}},
         {"inertia",
          {{"ixx", "float>=0"},
           {"iyy", "float>=0"},
@@ -2763,13 +3153,286 @@ std::string buildCapabilitiesJson(bool pretty) {
            "{k_velocity?,k_position?,soft_lower_limit?,soft_upper_limit?}|null?"}}},
         {"render_background", "'#RRGGBB', '#RRGGBBAA', [r,g,b], or [r,g,b,a] in [0,1]"},
         {"pose_file",
-         "JSON object {\"joint\": value} or {\"joints\": {\"joint\": value}} (preferred), or "
-         "strict flat YAML 'joint: value' (rejects malformed values, duplicate keys, unknown, "
-         "non-articulated, and mimic-driven joints; clamps out-of-range values with a warning)"},
+         "Non-empty JSON object {\"joint\": value} or {\"joints\": {\"joint\": value}} "
+         "(preferred; empty {} or {\"joints\": {}} and mixing 'joints' with sibling keys are "
+         "rejected), or strict flat YAML 'joint: value' (rejects malformed values, duplicate "
+         "keys, unknown, non-articulated, and mimic-driven joints; clamps out-of-range values "
+         "with a warning)"},
         {"pose_yaml",
-         "Strict flat YAML mapping 'joint_name: <radians_or_meters>' (also accepts JSON objects; "
-         "rejects malformed values and duplicate keys; --pose always enforces strict joint "
-         "checks, while set-pose --yaml enforces them when --strict is passed)"},
+         "Non-empty strict flat YAML mapping 'joint_name: <radians_or_meters>' (also accepts JSON "
+         "objects; rejects empty files, malformed values, and duplicate keys; --pose always "
+         "enforces strict joint checks, while set-pose --yaml enforces them when --strict is "
+         "passed)"},
+    };
+    json vec3_schema = {
+        {"type", "array"}, {"items", {{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}};
+    json pos_vec3_schema = {{"type", "array"},
+                            {"items", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                            {"minItems", 3},
+                            {"maxItems", 3}};
+    json origin_schema = {
+        {"type", "object"},
+        {"additionalProperties", false},
+        {"properties", {{"xyz", {{"$ref", "#/$defs/vec3"}}}, {"rpy", {{"$ref", "#/$defs/vec3"}}}}},
+    };
+    json preset_enum = json::array({"iso", "front", "back", "left", "right", "top", "bottom"});
+    json bg_schema = {
+        {"oneOf", json::array({
+                      {{"type", "string"}, {"pattern", "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"}},
+                      {{"type", "array"},
+                       {"items", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+                       {"minItems", 3},
+                       {"maxItems", 4}},
+                  })},
+    };
+    json json_schema = {
+        {"$schema", "https://json-schema.org/draft/2020-12/schema"},
+        {"title", "urdf-editor Agent Protocol"},
+        {"$ref", "#/$defs/request_envelope"},
+        {"$defs",
+         {
+             {"vec3", vec3_schema},
+             {"origin", origin_schema},
+             {"render_background", bg_schema},
+             {"geometry",
+              {{"oneOf",
+                json::array({
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "size"})},
+                     {"properties", {{"type", {{"const", "box"}}}, {"size", pos_vec3_schema}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "radius", "length"})},
+                     {"properties",
+                      {{"type", {{"const", "cylinder"}}},
+                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "radius"})},
+                     {"properties",
+                      {{"type", {{"const", "sphere"}}},
+                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "filename"})},
+                     {"properties",
+                      {{"type", {{"const", "mesh"}}},
+                       {"filename", {{"type", "string"}, {"minLength", 1}}},
+                       {"scale", {{"$ref", "#/$defs/vec3"}}}}}},
+                })}}},
+             {"compound_shape",
+              {{"oneOf",
+                json::array({
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "radius", "length"})},
+                     {"properties",
+                      {{"type", {{"const", "capsule"}}},
+                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "size", "radius"})},
+                     {"properties",
+                      {{"type", {{"const", "rounded_box"}}},
+                       {"size", pos_vec3_schema},
+                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "bottom_radius", "top_radius", "length"})},
+                     {"anyOf",
+                      json::array({
+                          {{"properties",
+                            {{"bottom_radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                          {{"properties",
+                            {{"top_radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
+                      })},
+                     {"properties",
+                      {{"type", {{"const", "tapered_cylinder"}}},
+                       {"bottom_radius", {{"type", "number"}, {"minimum", 0}}},
+                       {"top_radius", {{"type", "number"}, {"minimum", 0}}},
+                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"segments",
+                        {{"type", "integer"},
+                         {"minimum", 2},
+                         {"maximum", ops::kMaxTaperedSegments}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"type", "text"})},
+                     {"properties",
+                      {{"type", {{"const", "label"}}},
+                       {"text",
+                        {{"type", "string"}, {"minLength", 1}, {"maxLength", ops::kMaxLabelChars}}},
+                       {"height", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"thickness", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"stroke_width", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                       {"align", {{"enum", json::array({"left", "center", "right"})}}}}}},
+                })}}},
+             {"render_view_spec",
+              {{"oneOf",
+                json::array({
+                    {{"type", "string"},
+                     {"minLength", 1},
+                     {"maxLength", 64},
+                     {"pattern", "^[ -~]{1,64}$"}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"view"})},
+                     {"properties",
+                      {{"name",
+                        {{"type", "string"},
+                         {"minLength", 1},
+                         {"maxLength", 64},
+                         {"pattern", "^[ -~]{1,64}$"}}},
+                       {"view", {{"type", "string"}, {"minLength", 1}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"anyOf", json::array({{{"required", json::array({"azimuth_deg"})}},
+                                            {{"required", json::array({"elevation_deg"})}}})},
+                     {"properties",
+                      {{"name",
+                        {{"type", "string"},
+                         {"minLength", 1},
+                         {"maxLength", 64},
+                         {"pattern", "^[ -~]{1,64}$"}}},
+                       {"azimuth_deg", {{"type", "number"}}},
+                       {"elevation_deg",
+                        {{"type", "number"}, {"minimum", -90}, {"maximum", 90}}}}}},
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"eye"})},
+                     {"properties",
+                      {{"name",
+                        {{"type", "string"},
+                         {"minLength", 1},
+                         {"maxLength", 64},
+                         {"pattern", "^[ -~]{1,64}$"}}},
+                       {"eye", {{"$ref", "#/$defs/vec3"}}},
+                       {"target", {{"$ref", "#/$defs/vec3"}}},
+                       {"auto_fit", {{"type", "boolean"}}}}}},
+                })}}},
+             {"render_args",
+              {{"type", "object"},
+               {"additionalProperties", false},
+               {"required", json::array({"output"})},
+               {"dependentRequired",
+                {{"auto_fit", json::array({"eye"})}, {"target", json::array({"eye"})}}},
+               {"allOf", json::array({
+                             {{"not", {{"required", json::array({"focus", "focus_joint"})}}}},
+                             {{"not", {{"required", json::array({"view", "views"})}}}},
+                             {{"not", {{"required", json::array({"view", "eye"})}}}},
+                             {{"not", {{"required", json::array({"view", "azimuth_deg"})}}}},
+                             {{"not", {{"required", json::array({"view", "elevation_deg"})}}}},
+                             {{"not", {{"required", json::array({"views", "eye"})}}}},
+                             {{"not", {{"required", json::array({"views", "azimuth_deg"})}}}},
+                             {{"not", {{"required", json::array({"views", "elevation_deg"})}}}},
+                             {{"not", {{"required", json::array({"eye", "azimuth_deg"})}}}},
+                             {{"not", {{"required", json::array({"eye", "elevation_deg"})}}}},
+                             {{"if",
+                               {{"properties", {{"projection", {{"const", "ortho"}}}}},
+                                {"required", json::array({"projection"})}}},
+                              {"then", {{"not", {{"required", json::array({"fov_deg"})}}}}}},
+                             {{"if",
+                               {{"not",
+                                 {{"properties", {{"projection", {{"const", "ortho"}}}}},
+                                  {"required", json::array({"projection"})}}}}},
+                              {"then", {{"not", {{"required", json::array({"ortho_height"})}}}}}},
+                         })},
+               {"properties",
+                {{"output", {{"type", "string"}, {"minLength", 1}}},
+                 {"width",
+                  {{"type", "integer"}, {"minimum", kMinRenderDim}, {"maximum", kMaxRenderDim}}},
+                 {"height",
+                  {{"type", "integer"}, {"minimum", kMinRenderDim}, {"maximum", kMaxRenderDim}}},
+                 {"view", {{"enum", preset_enum}}},
+                 {"views",
+                  {{"type", "array"},
+                   {"minItems", 1},
+                   {"maxItems", 12},
+                   {"items", {{"$ref", "#/$defs/render_view_spec"}}}}},
+                 {"projection", {{"enum", json::array({"persp", "ortho"})}}},
+                 {"focus", {{"type", "string"}}},
+                 {"focus_joint", {{"type", "string"}}},
+                 {"azimuth_deg", {{"type", "number"}}},
+                 {"elevation_deg", {{"type", "number"}, {"minimum", -90}, {"maximum", 90}}},
+                 {"eye", {{"$ref", "#/$defs/vec3"}}},
+                 {"target", {{"$ref", "#/$defs/vec3"}}},
+                 {"auto_fit", {{"type", "boolean"}}},
+                 {"overlays",
+                  {{"type", "array"},
+                   {"items",
+                    {{"enum", json::array({"visuals", "collisions", "frames", "inertials", "grid",
+                                           "xray", "self-collisions"})}}}}},
+                 {"margin", {{"type", "number"}, {"minimum", 0}, {"exclusiveMaximum", 0.45}}},
+                 {"ortho_height", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                 {"fov_deg",
+                  {{"type", "number"}, {"exclusiveMinimum", 1}, {"exclusiveMaximum", 170}}},
+                 {"background", {{"$ref", "#/$defs/render_background"}}},
+                 {"supersample", {{"type", "boolean"}}},
+                 {"labels", {{"type", "boolean"}}},
+                 {"fail_on_clipping", {{"type", "boolean"}}},
+                 {"ground_shadow", {{"type", "boolean"}}},
+                 {"lighting", {{"enum", json::array({"default", "studio"})}}},
+                 {"overwrite", {{"type", "boolean"}}}}}}},
+             {"batch_args",
+              {{"type", "object"},
+               {"additionalProperties", false},
+               {"required", json::array({"commands"})},
+               {"allOf", json::array({
+                             {{"if",
+                               {{"properties", {{"group_undo", {{"const", true}}}}},
+                                {"required", json::array({"group_undo"})}}},
+                              {"then",
+                               {{"properties",
+                                 {{"commands",
+                                   {{"items",
+                                     {{"properties",
+                                       {{"cmd",
+                                         {{"not",
+                                           {{"enum", json::array({"new", "open", "reload", "undo",
+                                                                  "redo"})}}}}}}}}}}}}}}}},
+                         })},
+               {"properties",
+                {{"commands",
+                  {{"type", "array"},
+                   {"maxItems", kMaxBatchSteps},
+                   {"items",
+                    {{"type", "object"},
+                     {"additionalProperties", false},
+                     {"required", json::array({"cmd"})},
+                     {"properties",
+                      {{"cmd", {{"type", "string"}}}, {"args", {{"type", "object"}}}}}}}}},
+                 {"stop_on_check_failure", {{"type", "boolean"}}},
+                 {"summary", {{"type", "boolean"}}},
+                 {"group_undo", {{"type", "boolean"}}}}}}},
+             {"request_envelope",
+              {{"type", "object"},
+               {"description",
+                "Request envelope schema plus reusable $defs for geometry, compound_shape, "
+                "render_args, and batch_args (enforced for cmd='render' and cmd='batch'; see "
+                "'commands' for all other per-command argument contracts)."},
+               {"additionalProperties", false},
+               {"required", json::array({"cmd"})},
+               {"allOf", json::array({
+                             {{"if", {{"properties", {{"cmd", {{"const", "render"}}}}}}},
+                              {"then",
+                               {{"required", json::array({"args"})},
+                                {"properties", {{"args", {{"$ref", "#/$defs/render_args"}}}}}}}},
+                             {{"if", {{"properties", {{"cmd", {{"const", "batch"}}}}}}},
+                              {"then",
+                               {{"required", json::array({"args"})},
+                                {"properties", {{"args", {{"$ref", "#/$defs/batch_args"}}}}}}}},
+                         })},
+               {"properties",
+                {{"protocol", {{"const", kProtocolVersion}}},
+                 {"id", {{"type", "string"}}},
+                 {"cmd", {{"type", "string"}}},
+                 {"args", {{"type", "object"}}},
+                 {"expected_document_id", {{"type", "string"}, {"minLength", 1}}},
+                 {"expected_revision", {{"type", "integer"}, {"minimum", 0}}}}}}},
+         }},
     };
     json cap = {
         {"protocol", kProtocolVersion},
@@ -2782,15 +3445,15 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"default_root_link", "base_link"}}},
         {"camera_axes",
          {{"up", "+Z"},
-          {"front", "camera at +X looking toward origin (screen-right is +Y)"},
-          {"back", "camera at -X looking toward origin (screen-right is -Y)"},
-          {"right", "camera at -Y looking toward origin (screen-right is +X)"},
-          {"left", "camera at +Y looking toward origin (screen-right is -X)"},
-          {"top", "camera at +Z looking down (screen-right is +X)"},
-          {"bottom", "camera at -Z looking up"},
-          {"iso", "camera at normalized (+1, -1, +1)"}}},
+          {"front", "camera at +X looking toward origin (screen-right is +Y; az=0, el=0)"},
+          {"back", "camera at -X looking toward origin (screen-right is -Y; az=180, el=0)"},
+          {"right", "camera at -Y looking toward origin (screen-right is +X; az=-90, el=0)"},
+          {"left", "camera at +Y looking toward origin (screen-right is -X; az=90, el=0)"},
+          {"top", "camera at +Z looking down (screen-right is +X; az=-90, el=90)"},
+          {"bottom", "camera at -Z looking up (az=-90, el=-90)"},
+          {"iso", "camera at normalized (+1, -1, +1) (az=-45, el=35.26)"}}},
         {"exit_codes",
-         {{"0", "Command succeeded and semantic checks (validate/self-collision) passed"},
+         {{"0", "Command succeeded and semantic checks (validate/self-collision/render) passed"},
           {"1",
            "Command failed, IPC error, or semantic check returned check_passed=false (inspect "
            "stdout JSON)"},
@@ -2820,6 +3483,7 @@ std::string buildCapabilitiesJson(bool pretty) {
          }},
         {"types", std::move(types)},
         {"command_args", std::move(schemas)},
+        {"json_schema", std::move(json_schema)},
         {"concurrency",
          {{"expected_document_id", "optional string; fails with code 'conflict' if mismatched"},
           {"expected_revision", "optional integer; fails with code 'conflict' if mismatched"}}},
@@ -2932,9 +3596,9 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         SingleResult sr = dispatchSingle(cmd, args, ctx, hooks, /*in_batch=*/false);
         const std::optional<bool> check_passed = computeCheckPassed(cmd, sr);
         if (!sr.ok) {
+            const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
             json env = makeErrEnvelope(id, cmd, sr.error.code, sr.error.message, sr.error.field,
-                                       getDocId(hooks), getDocRev(ctx, hooks),
-                                       getPoseRev(ctx, hooks), sr.changed);
+                                       em.doc_id, em.doc_rev, em.pose_rev, sr.changed);
             if (check_passed.has_value()) {
                 env["check_passed"] = *check_passed;
             }
@@ -2951,13 +3615,15 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         }
         return {true, sr.changed, dumpSafeJson(env, indent)};
     } catch (const std::exception& e) {
-        json env = makeErrEnvelope(id, cmd, "internal_error", e.what(), "", getDocId(hooks),
-                                   getDocRev(ctx, hooks), getPoseRev(ctx, hooks));
+        const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
+        json env = makeErrEnvelope(id, cmd, "internal_error", e.what(), "", em.doc_id, em.doc_rev,
+                                   em.pose_rev);
         return {false, false, dumpSafeJson(env, indent)};
     } catch (...) {
+        const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
         json env =
             makeErrEnvelope(id, cmd, "internal_error", "Unexpected error while executing request.",
-                            "", getDocId(hooks), getDocRev(ctx, hooks), getPoseRev(ctx, hooks));
+                            "", em.doc_id, em.doc_rev, em.pose_rev);
         return {false, false, dumpSafeJson(env, indent)};
     }
 }

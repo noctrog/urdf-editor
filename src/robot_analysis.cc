@@ -330,6 +330,12 @@ struct PartOverlapSummary {
     bool has_overlap = false;
     // True if overlap was only detected via OBB approximations (Cylinder or Mesh).
     bool is_approximate = false;
+    // Overlapping input part index pairs with per-pair approximation provenance (capped).
+    std::vector<InertiaOverlapPair> pairs;
+    // Total number of confirmed exact overlapping pairs detected.
+    size_t total_confirmed_pairs = 0;
+    // Total number of OBB-approximate suspected overlapping pairs detected.
+    size_t total_approximate_pairs = 0;
 };
 
 // Tests pairs of combined-inertia parts for overlap to warn about double-counted mass.
@@ -951,6 +957,9 @@ ComputedInertial computeCombinedInertial(float total_mass,
     const PartOverlapSummary ov = analyzePartOverlaps(parts, unit_parts);
     result.has_overlap = ov.has_overlap;
     result.overlap_is_approximate = ov.is_approximate;
+    result.overlapping_pairs = ov.pairs;
+    result.total_confirmed_overlap_pairs = ov.total_confirmed_pairs;
+    result.total_approximate_overlap_pairs = ov.total_approximate_pairs;
     return result;
 }
 
@@ -1599,20 +1608,31 @@ PartOverlapSummary analyzePartOverlaps(const std::vector<InertiaPartSpec>& parts
             shapes.push_back({s, approx});
         }
     }
-    bool approx_overlap = false;
+    constexpr size_t kMaxReportedOverlapPairs = 64;
     for (size_t i = 0; i < shapes.size(); ++i) {
         for (size_t j = i + 1; j < shapes.size(); ++j) {
             if (shapesOverlap(shapes[i].shape, shapes[j].shape, /*contact_eps=*/1e-4F,
                               /*axis_relative_eps=*/true)
                     .colliding) {
-                if (!shapes[i].is_obb_approx && !shapes[j].is_obb_approx) {
-                    return {true, false};  // Confirmed exact Box/Sphere overlap.
+                const bool is_approx = shapes[i].is_obb_approx || shapes[j].is_obb_approx;
+                if (is_approx) {
+                    ++summary.total_approximate_pairs;
+                } else {
+                    ++summary.total_confirmed_pairs;
                 }
-                approx_overlap = true;
+                if (summary.pairs.size() < kMaxReportedOverlapPairs) {
+                    summary.pairs.push_back(InertiaOverlapPair{shapes[i].shape.collision_index,
+                                                               shapes[j].shape.collision_index,
+                                                               is_approx});
+                }
             }
         }
     }
-    return {approx_overlap, approx_overlap};
+    summary.has_overlap =
+        (summary.total_confirmed_pairs > 0) || (summary.total_approximate_pairs > 0);
+    summary.is_approximate =
+        (summary.total_approximate_pairs > 0) && (summary.total_confirmed_pairs == 0);
+    return summary;
 }
 
 }  // namespace
@@ -1696,6 +1716,7 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
     std::vector<LinkCollisionData> collidable;
 
     robot.forEveryLink([&](const LinkNodePtr& link) {
+        ++report.total_links;
         if (link->link.collision.empty()) return;
         ++report.links_with_collision;
         LinkCollisionData entry;
@@ -1757,6 +1778,10 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
             }
         }
     }
+    const size_t total_link_pairs =
+        (report.total_links >= 2) ? (report.total_links * (report.total_links - 1)) / 2 : 0;
+    report.eligible_pairs =
+        (total_link_pairs >= adjacent.size()) ? (total_link_pairs - adjacent.size()) : 0;
     return report;
 }
 

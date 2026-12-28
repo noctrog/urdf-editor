@@ -141,8 +141,16 @@ class App {
     void setCameraPreset(CameraPreset preset);
     // Toggles between perspective and orthographic camera projections.
     void toggleCameraProjection();
-    // Centers the camera target on the currently selected link or joint.
+    // Centers and frames the camera on the currently selected link or joint.
     void focusSelected();
+    // Centers and frames the camera on a specific link or joint node (recording focused_node_).
+    // When use_sub_origin is true and node matches selected_node_, centers on the active visual/
+    // collision/inertial sub-origin instead of the link's full bounds.
+    void focusNode(const urdf::TreeNodePtr& node, bool use_sub_origin = false);
+    // Returns camera focus to the robot root / full robot bounds and clears non-root focus state.
+    void focusRoot();
+    // Returns true when camera focus is currently locked onto a non-root link or joint.
+    bool isFocusedOnNonRoot() const;
     // Handles application-wide keyboard shortcuts.
     void handleShortcuts();
     // Creates a new empty robot document with a clean undo history.
@@ -331,6 +339,12 @@ class App {
     urdf::TreeNodePtr hovered_node_;
     // Currently selected link or joint node in the editor, if any.
     urdf::TreeNodePtr selected_node_;
+    // Link or joint node currently focused by the viewport camera (null or root = root focus).
+    urdf::TreeNodePtr focused_node_;
+    // Last left-click timestamp, screen position, and hit link for viewport double-click focus.
+    double last_viewport_click_time_{-1.0};
+    Vector2 last_viewport_click_pos_{0.0F, 0.0F};
+    std::weak_ptr<urdf::LinkNode> last_viewport_click_link_;
     // Selected link sub-element origin (visual, collision, or inertial) targeted by the 3D gizmo.
     urdf::OriginRef selected_origin_ref_;
 

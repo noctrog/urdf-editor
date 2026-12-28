@@ -205,6 +205,8 @@ struct PoseApplyResult {
     std::map<std::string, float> applied;
     // Subset of `applied` whose requested targets were clamped to joint limits.
     std::map<std::string, float> clamped;
+    // Articulated joints whose effective position changed relative to the pre-update pose.
+    std::map<std::string, float> changed_joints;
     // Requested joint names not found in the robot.
     std::vector<std::string> unknown;
     // Requested joint names skipped because they are driven by <mimic>.
@@ -349,6 +351,9 @@ struct ComputeInertiaResult {
     bool applied = false;
     // Visual or collision indices combined in the calculation.
     std::vector<size_t> used_indices;
+    // Link visual/collision index pairs suspected or confirmed overlapping (mapped from
+    // `used_indices`, preserving per-pair OBB approximation provenance).
+    std::vector<urdf::InertiaOverlapPair> overlapping_pairs;
     // Weighting scheme used to split mass across parts ("volume" or "mass_fractions").
     std::string weighting = "volume";
 };
@@ -371,18 +376,25 @@ inline constexpr size_t kMaxCompoundNamePrefixBytes = 256;
 inline constexpr size_t kMaxLabelChars = 64;
 // Maximum number of box primitives emitted by a single stroke-font label expansion.
 inline constexpr size_t kMaxLabelPrimitives = 512;
+// Maximum number of stepped cylinder segments allowed in a tapered_cylinder compound shape.
+inline constexpr size_t kMaxTaperedSegments = 32;
 
 // Specification for expanding a compound helper shape into standard URDF Box/Cylinder/Sphere
 // primitives on a link.
 struct CompoundShapeSpec {
     // Supported compound helper geometries expanded into standard URDF primitives.
-    enum class Kind { kCapsule, kRoundedBox, kLabel };
+    enum class Kind { kCapsule, kRoundedBox, kLabel, kTaperedCylinder };
     // Compound shape variant to expand.
     Kind kind = Kind::kCapsule;
     // Capsule radius or rounded-box fillet radius in meters.
     float radius = 0.0F;
-    // Capsule cylindrical body length along Z (excluding hemispherical end caps) in meters.
+    // Capsule cylindrical body length or tapered_cylinder total height along local Z (meters).
     float length = 0.0F;
+    // Bottom radius (z = -length/2) and top radius (z = +length/2) for kTaperedCylinder (meters).
+    float bottom_radius = 0.0F;
+    float top_radius = 0.0F;
+    // Number of stepped coaxial cylinder segments for kTaperedCylinder (2..kMaxTaperedSegments).
+    size_t segments = 8;
     // Outer X/Y/Z extents of a rounded box in meters.
     Vector3 size{0.0F, 0.0F, 0.0F};
     // Text string rendered by kLabel using the built-in uppercase vector stroke font.

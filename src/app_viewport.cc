@@ -74,6 +74,47 @@ void syncOrthoStandoff(Camera3D* camera) {
     camera->position = Vector3Add(camera->target, Vector3Scale(dir, standoff));
 }
 
+// Reframes camera onto target while preserving its current viewing direction, scaling distance
+// or orthographic height to fit desired_radius across both viewport axes when available.
+void applyCameraFocus(Camera3D& camera, Vector3 target, std::optional<float> desired_radius,
+                      float aspect, float ortho_radius_scale, float persp_padding) {
+    const Vector3 offset = Vector3Subtract(camera.position, camera.target);
+    const float current_dist = Vector3Length(offset);
+    const Vector3 dir =
+        (current_dist > 1e-4F)
+            ? Vector3Scale(offset, 1.0F / current_dist)
+            : Vector3Normalize(Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget));
+    const float safe_aspect = std::max(aspect, 0.1F);
+
+    camera.target = target;
+    if (desired_radius && std::isfinite(*desired_radius) && *desired_radius > 1e-4F) {
+        const float r = *desired_radius;
+        if (camera.projection == CAMERA_ORTHOGRAPHIC) {
+            const float needed_h =
+                std::max(r * ortho_radius_scale, (r * ortho_radius_scale) / safe_aspect);
+            camera.fovy = std::clamp(needed_h, kMinOrthoSize, kMaxOrthoSize);
+            camera.position = Vector3Add(target, Vector3Scale(dir, std::max(current_dist, 1.0F)));
+            syncOrthoStandoff(&camera);
+        } else {
+            const float tan_v = std::tan(kCameraPerspFov * DEG2RAD * 0.5F);
+            const float tan_h = tan_v * safe_aspect;
+            const float sin_v = tan_v / std::sqrt(1.0F + tan_v * tan_v);
+            const float sin_h = tan_h / std::sqrt(1.0F + tan_h * tan_h);
+            const float sin_eff = std::min(sin_v, sin_h);
+            const float needed_d = (r / sin_eff) * persp_padding;
+            const float dist = std::clamp(needed_d, kMinPerspDistance * 2.0F, kMaxPerspDistance);
+            camera.position = Vector3Add(target, Vector3Scale(dir, dist));
+        }
+        return;
+    }
+
+    const float dist = (current_dist < 0.1F)
+                           ? Vector3Distance(kDefaultCameraPosition, kDefaultCameraTarget)
+                           : current_dist;
+    camera.position = Vector3Add(target, Vector3Scale(dir, dist));
+    syncOrthoStandoff(&camera);
+}
+
 // RAII guard for depth-test-disabled viewport overlays.
 struct ScopedNoDepthTest {
     ScopedNoDepthTest() {
@@ -191,6 +232,7 @@ void App::resetCamera() {
     camera_.up = kDefaultCameraUp;
     camera_.fovy = kCameraPerspFov;
     camera_.projection = CAMERA_PERSPECTIVE;
+    focused_node_.reset();
 }
 
 void App::setCameraPreset(CameraPreset preset) {
@@ -226,29 +268,91 @@ void App::toggleCameraProjection() {
     }
 }
 
-void App::focusSelected() {
-    if (!selected_node_) return;
+bool App::isFocusedOnNonRoot() const {
+    if (!robot_ || !focused_node_) return false;
+    const urdf::LinkNodePtr root = robot_->getRoot();
+    return !root || focused_node_.get() != root.get();
+}
+
+void App::focusNode(const urdf::TreeNodePtr& node, bool use_sub_origin) {
+    if (!node || !robot_) return;
+
+    const urdf::LinkNodePtr root = robot_->getRoot();
+    if (root && node.get() == root.get() && !use_sub_origin) {
+        focusRoot();
+        return;
+    }
+
     Vector3 target = Vector3Zero();
-    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-        if (const urdf::Origin* link_origin = selected_origin_ref_.resolve(link)) {
-            Matrix w_t_o = MatrixMultiply(link_origin->toMatrix(), link->w_T_l);
-            target = urdf::PosFromMatrix(w_t_o);
+    std::optional<float> desired_radius;
+    if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(node)) {
+        const urdf::Origin* sub_origin = (use_sub_origin && node == selected_node_)
+                                             ? selected_origin_ref_.resolve(link)
+                                             : nullptr;
+        if (sub_origin) {
+            target = urdf::PosFromMatrix(MatrixMultiply(sub_origin->toMatrix(), link->w_T_l));
         } else {
-            target = urdf::PosFromMatrix(link->w_T_l);
+            if (root && link.get() == root.get()) {
+                focusRoot();
+                return;
+            }
+            const auto bounds = ops::computeBounds(*robot_, link->link.name);
+            if (bounds.ok && bounds.value && bounds.value->valid) {
+                target = bounds.value->center;
+                desired_radius = 0.5F * Vector3Length(bounds.value->size);
+            } else {
+                target = urdf::PosFromMatrix(link->w_T_l);
+            }
         }
-    } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
+    } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(node)) {
         if (auto parent_link = joint->parent.lock()) {
             const auto& joint_origin = joint->joint.origin;
-            Matrix p_t_j = joint_origin ? joint_origin->toMatrix() : MatrixIdentity();
+            const Matrix p_t_j = joint_origin ? joint_origin->toMatrix() : MatrixIdentity();
             target = urdf::PosFromMatrix(MatrixMultiply(p_t_j, parent_link->w_T_l));
         }
+        if (joint->child) {
+            const auto child_bounds = ops::computeBounds(*robot_, joint->child->link.name);
+            if (child_bounds.ok && child_bounds.value && child_bounds.value->valid) {
+                const float r_to_center = Vector3Distance(target, child_bounds.value->center);
+                desired_radius =
+                    std::max(0.15F, r_to_center + 0.5F * Vector3Length(child_bounds.value->size));
+            }
+        }
     }
-    Vector3 offset = Vector3Subtract(camera_.position, camera_.target);
-    if (Vector3Length(offset) < 0.1F) {
-        offset = Vector3Subtract(kDefaultCameraPosition, kDefaultCameraTarget);
+
+    const Rectangle vp = getViewportRect();
+    const float aspect = std::max(vp.width, 1.0F) / std::max(vp.height, 1.0F);
+    applyCameraFocus(camera_, target, desired_radius, aspect, /*ortho_radius_scale=*/2.6F,
+                     /*persp_padding=*/1.35F);
+    focused_node_ = node;
+}
+
+void App::focusSelected() {
+    if (!selected_node_) return;
+    focusNode(selected_node_, /*use_sub_origin=*/true);
+}
+
+void App::focusRoot() {
+    focused_node_.reset();
+    if (!robot_) {
+        resetCamera();
+        return;
     }
-    camera_.target = target;
-    camera_.position = Vector3Add(target, offset);
+
+    Vector3 target = Vector3Zero();
+    std::optional<float> desired_radius;
+    const auto bounds = ops::computeBounds(*robot_);
+    if (bounds.ok && bounds.value && bounds.value->valid) {
+        target = bounds.value->center;
+        desired_radius = 0.5F * Vector3Length(bounds.value->size);
+    } else if (const urdf::LinkNodePtr root = robot_->getRoot()) {
+        target = urdf::PosFromMatrix(root->w_T_l);
+    }
+
+    const Rectangle vp = getViewportRect();
+    const float aspect = std::max(vp.width, 1.0F) / std::max(vp.height, 1.0F);
+    applyCameraFocus(camera_, target, desired_radius, aspect, /*ortho_radius_scale=*/2.4F,
+                     /*persp_padding=*/1.25F);
 }
 
 void App::drawViewport() {
@@ -284,6 +388,7 @@ void App::drawViewport() {
         };
 
         const bool is_ortho = (camera_.projection == CAMERA_ORTHOGRAPHIC);
+        const bool show_focus_root = isFocusedOnNonRoot();
         constexpr float kHudMargin = 8.0F;
         constexpr float kBtnSpacing = 4.0F;
         const ImVec2 pad = ImGui::GetStyle().FramePadding;
@@ -292,7 +397,8 @@ void App::drawViewport() {
         };
         // Fixed projection button width prevents the HUD from shifting when toggled.
         const float proj_w = std::max(btnWidth("Persp"), btnWidth("Ortho"));
-        float total_w = proj_w;
+        const float focus_root_w = show_focus_root ? btnWidth("Focus Root") : 0.0F;
+        float total_w = proj_w + (show_focus_root ? (focus_root_w + kBtnSpacing) : 0.0F);
         for (const auto& b : kPresetButtons) {
             total_w += kBtnSpacing + btnWidth(b.label);
         }
@@ -305,6 +411,28 @@ void App::drawViewport() {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.14F, 0.16F, 0.72F));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26F, 0.36F, 0.52F, 0.88F));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.20F, 0.45F, 0.72F, 0.95F));
+
+        if (show_focus_root) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20F, 0.36F, 0.54F, 0.85F));
+            if (ImGui::Button("Focus Root###FocusRootBtn", ImVec2(focus_root_w, hud_h))) {
+                focusRoot();
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                std::string focused_name;
+                if (auto fl = std::dynamic_pointer_cast<urdf::LinkNode>(focused_node_)) {
+                    focused_name = fl->link.name;
+                } else if (auto fj = std::dynamic_pointer_cast<urdf::JointNode>(focused_node_)) {
+                    focused_name = fj->joint.name;
+                }
+                const std::string root_name =
+                    (robot_ && robot_->getRoot()) ? robot_->getRoot()->link.name : "root";
+                ImGui::SetTooltip("Return camera focus to %s (Shift+F)\nFocused: %s",
+                                  root_name.c_str(), focused_name.c_str());
+            }
+            hud_interacted |= ImGui::IsItemHovered() || ImGui::IsItemActive();
+            ImGui::SameLine();
+        }
 
         if (ImGui::Button(is_ortho ? "Ortho###CamProj" : "Persp###CamProj",
                           ImVec2(proj_w, hud_h))) {

@@ -2472,7 +2472,7 @@ TEST_CASE("Multi-shape compute-inertia, min-tested-pairs, supersample policy, an
             CHECK(cli::runHeadless({"tree", "--new", std::string("bad\x01")}, nout, nerr) == 2);
             agent::ExecutionHooks new_hooks;
             new_hooks.on_new = [](const agent::NewDocArgs&) {
-                return agent::HookResult{true, true, false, "{}", "", "", "", {}};
+                return agent::HookResult{true, true, false, "{}", "", "", "", {}, {}};
             };
             const auto new_res = agent::executeRequest(
                 R"({"protocol":1,"cmd":"new","args":{"name":"bad\u0001"}})", ctx, new_hooks);

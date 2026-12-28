@@ -519,7 +519,8 @@ TEST_CASE("agent_protocol: capabilities and live hooks (status, new, open, reloa
     hooks.get_active_robot = [&]() { return active_robot; };
     hooks.on_status = [&]() -> agent::HookResult {
         if (status_should_fail) {
-            return {false, false, false, "", "session_error", "state", "Status unavailable", {}};
+            return {false, false, false, "", "session_error", "state", "Status unavailable",
+                    {},    {}};
         }
         agent::HookResult hr;
         hr.ok = true;
@@ -531,25 +532,25 @@ TEST_CASE("agent_protocol: capabilities and live hooks (status, new, open, reloa
         last_new = a;
         active_robot = buildRobotChecked(std::string("<robot name=\"") + a.name +
                                          R"("><link name="base_link"/></robot>)");
-        return {true, true, false, R"({"created":true})", "", "", "", {}};
+        return {true, true, false, R"({"created":true})", "", "", "", {}, {}};
     };
     hooks.on_open = [&](const agent::OpenDocArgs& a) -> agent::HookResult {
         last_open = a;
         active_robot = buildRobotChecked(R"(<robot name="opened_bot"><link name="root"/></robot>)");
-        return {true, true, false, R"({"opened":true})", "", "", "", {}};
+        return {true, true, false, R"({"opened":true})", "", "", "", {}, {}};
     };
     hooks.on_reload = [&](const agent::ReloadDocArgs& a) -> agent::HookResult {
         last_reload = a;
         active_robot = makeRichRobot();
-        return {true, true, false, R"({"reloaded":true})", "", "", "", {}};
+        return {true, true, false, R"({"reloaded":true})", "", "", "", {}, {}};
     };
     hooks.on_save = [&](const agent::SaveDocArgs& a) -> agent::HookResult {
         last_save = a;
-        return {true, false, true, R"({"saved":true})", "", "", "", {}};
+        return {true, false, true, R"({"saved":true})", "", "", "", {}, {}};
     };
     hooks.on_select = [&](const agent::SelectNodeArgs& a) -> agent::HookResult {
         last_select = a;
-        return {true, true, false, R"({"selected":true})", "", "", "", {}};
+        return {true, true, false, R"({"selected":true})", "", "", "", {}, {}};
     };
 
     {
@@ -723,7 +724,7 @@ TEST_CASE("agent_protocol: render argument parsing, colors, projections, and ran
     agent::ExecutionHooks hooks;
     hooks.on_render = [&](const agent::RenderSceneArgs& a) -> agent::HookResult {
         captured = a;
-        return {true, false, true, R"({"rendered":true})", "", "", "", {}};
+        return {true, false, true, R"({"rendered":true})", "", "", "", {}, {}};
     };
 
     CHECK_FALSE(
@@ -752,13 +753,15 @@ TEST_CASE("agent_protocol: render argument parsing, colors, projections, and ran
         runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"views", json::array()}}}}, ctx,
                hooks)
             .ok);
-    CHECK_FALSE(runReq({{"cmd", "render"},
-                        {"args",
-                         {{"output", "a.png"},
-                          {"views", json::array({"iso", "front", "back", "left", "right", "top",
-                                                 "bottom", "extra"})}}}},
-                       ctx, hooks)
-                    .ok);
+    CHECK_FALSE(
+        runReq({{"cmd", "render"},
+                {"args",
+                 {{"output", "a.png"},
+                  {"views", json::array({"iso", "front", "back", "left", "right", "top", "bottom",
+                                         "az=10:el=10", "az=20:el=10", "az=30:el=10", "az=40:el=10",
+                                         "az=50:el=10", "az=60:el=10"})}}}},
+               ctx, hooks)
+            .ok);
     CHECK_FALSE(
         runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"views", json::array({123})}}}},
                ctx, hooks)
@@ -2134,5 +2137,683 @@ TEST_CASE("agent_protocol: material CRUD, set-pose, undo, and redo") {
         auto u_err = runReq({{"cmd", "undo"}}, no_hist_ctx);
         CHECK_FALSE(u_err.ok);
         CHECK(u_err.body["error"]["code"] == "invalid_argument");
+    }
+}
+
+TEST_CASE("agent_protocol: grouped batch undo, diagnostics, tapered_cylinder, and json_schema") {
+    auto robot = makeRichRobot();
+    CommandBuffer history;
+    ops::EditContext ctx{robot, &history, Shader{}};
+
+    // 1. Grouped batch undo collapses multiple mutations into one undo/redo step.
+    {
+        history.setSavePoint();
+        REQUIRE_FALSE(history.isDirty());
+        auto grp = runReq(
+            {{"cmd", "batch"},
+             {"args",
+              {{"group_undo", true},
+               {"commands",
+                json::array({
+                    {{"cmd", "material-add"},
+                     {"args", {{"name", "teal"}, {"rgba", {0, 0.7, 0.7, 1}}}}},
+                    {{"cmd", "add-joint"},
+                     {"args",
+                      {{"parent", "base"},
+                       {"name", "grp_j1"},
+                       {"child_link", "grp_l1"},
+                       {"type", "revolute"},
+                       {"axis", {0, 1, 0}},
+                       {"limit", {{"lower", -1}, {"upper", 1}, {"effort", 5}, {"velocity", 2}}}}}},
+                    {{"cmd", "add-compound"},
+                     {"args",
+                      {{"link", "grp_l1"},
+                       {"target", "both"},
+                       {"material", "teal"},
+                       {"shape",
+                        {{"type", "tapered_cylinder"},
+                         {"bottom_radius", 0.05},
+                         {"top_radius", 0.02},
+                         {"length", 0.2},
+                         {"segments", 6}}}}}},
+                })}}}},
+            ctx);
+        REQUIRE(grp.ok);
+        CHECK(grp.changed);
+        CHECK(grp.body["result"]["undo_steps"] == 1);
+        CHECK(history.undoCount() == 1U);
+        CHECK(history.isDirty());
+
+        // Single undo reverts all three mutations and restores clean save point.
+        auto u = runReq({{"cmd", "undo"}, {"args", {{"steps", 1}}}}, ctx);
+        REQUIRE(u.ok);
+        CHECK(u.body["result"]["performed"] == 1);
+        CHECK(history.undoCount() == 0U);
+        CHECK_FALSE(history.isDirty());
+        CHECK_FALSE(ops::findLinkStrict(*robot, "grp_l1").ok);
+        CHECK(robot->getMaterials().count("teal") == 0U);
+
+        // Single redo replays all three mutations cleanly.
+        auto r = runReq({{"cmd", "redo"}, {"args", {{"steps", 1}}}}, ctx);
+        REQUIRE(r.ok);
+        CHECK(r.body["result"]["performed"] == 1);
+        CHECK(ops::findLinkStrict(*robot, "grp_l1").ok);
+        CHECK(robot->getMaterials().count("teal") == 1U);
+
+        // Forbidden history-resetting command rejected when group_undo is true.
+        auto bad_grp =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"group_undo", true},
+                      {"commands", json::array({{{"cmd", "undo"}, {"args", {{"steps", 1}}}}})}}}},
+                   ctx);
+        CHECK_FALSE(bad_grp.ok);
+        CHECK(bad_grp.body["error"]["code"] == "invalid_argument");
+
+        // Partial batch failure still collapses applied prefix into 1 undo step.
+        const size_t before_partial = history.undoCount();
+        auto partial = runReq(
+            {{"cmd", "batch"},
+             {"args",
+              {{"group_undo", true},
+               {"commands",
+                json::array({
+                    {{"cmd", "material-add"}, {"args", {{"name", "tmp1"}, {"rgba", {1, 0, 0, 1}}}}},
+                    {{"cmd", "material-add"}, {"args", {{"name", "tmp2"}, {"rgba", {0, 1, 0, 1}}}}},
+                    {{"cmd", "delete-link"}, {"args", {{"link", "does_not_exist"}}}},
+                })}}}},
+            ctx);
+        CHECK_FALSE(partial.ok);
+        CHECK(partial.body["result"]["undo_steps"] == 1);
+        CHECK(history.undoCount() == before_partial + 1U);
+        history.undo();
+        CHECK(robot->getMaterials().count("tmp1") == 0U);
+        CHECK(robot->getMaterials().count("tmp2") == 0U);
+
+        // Throwing step inside a grouped batch still finalizes the applied prefix into 1 undo
+        // step and reports accurate failure metadata instead of leaking ungrouped entries.
+        const size_t before_throw = history.undoCount();
+        agent::ExecutionHooks throw_hooks;
+        throw_hooks.on_render = [&](const agent::RenderSceneArgs&) -> agent::HookResult {
+            throw std::runtime_error("simulated render hook exception");
+        };
+        auto thrown =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"group_undo", true},
+                      {"commands", json::array({
+                                       {{"cmd", "material-add"},
+                                        {"args", {{"name", "throw_m1"}, {"rgba", {1, 0, 0, 1}}}}},
+                                       {{"cmd", "material-add"},
+                                        {"args", {{"name", "throw_m2"}, {"rgba", {0, 1, 0, 1}}}}},
+                                       {{"cmd", "render"}, {"args", {{"output", "boom.png"}}}},
+                                   })}}}},
+                   ctx, throw_hooks);
+        CHECK_FALSE(thrown.ok);
+        CHECK(thrown.changed);
+        CHECK(thrown.body["error"]["code"] == "internal_error");
+        CHECK(thrown.body["result"]["completed"] == 2);
+        CHECK(thrown.body["result"]["failed_index"] == 2);
+        CHECK(thrown.body["result"]["undo_steps"] == 1);
+        CHECK(history.undoCount() == before_throw + 1U);
+        history.undo();
+        CHECK(robot->getMaterials().count("throw_m1") == 0U);
+        CHECK(robot->getMaterials().count("throw_m2") == 0U);
+
+        // Save point inside a collapsed tail is invalidated cleanly (never falsely clean).
+        CommandBuffer sp_hist;
+        urdf::Material mat_a;
+        mat_a.name = "sp_a";
+        mat_a.rgba = {1.0F, 0.0F, 0.0F, 1.0F};
+        urdf::Material mat_b;
+        mat_b.name = "sp_b";
+        mat_b.rgba = {0.0F, 1.0F, 0.0F, 1.0F};
+        REQUIRE(sp_hist.executeNow(std::make_shared<AddMaterialCommand>(robot, mat_a)).applied());
+        sp_hist.setSavePoint();
+        REQUIRE_FALSE(sp_hist.isDirty());
+        REQUIRE(sp_hist.executeNow(std::make_shared<AddMaterialCommand>(robot, mat_b)).applied());
+        sp_hist.collapseTail(0);
+        CHECK(sp_hist.undoCount() == 1U);
+        CHECK(sp_hist.isDirty());
+        sp_hist.undo();
+        CHECK(sp_hist.isDirty());
+        CHECK(robot->getMaterials().count("sp_a") == 0U);
+        CHECK(robot->getMaterials().count("sp_b") == 0U);
+
+        // Post-mutation on_mutated exception still reports changed=true and finalizes the undo
+        // group.
+        const size_t before_mut_throw = history.undoCount();
+        agent::ExecutionHooks mut_throw_hooks;
+        mut_throw_hooks.on_mutated = [&]() { throw std::runtime_error("on_mutated boom"); };
+        auto mut_thrown =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"group_undo", true},
+                      {"commands",
+                       json::array({
+                           {{"cmd", "rename-robot"}, {"args", {{"name", "renamed_before_throw"}}}},
+                       })}}}},
+                   ctx, mut_throw_hooks);
+        CHECK_FALSE(mut_thrown.ok);
+        CHECK(mut_thrown.changed);
+        CHECK(mut_thrown.body["result"]["failed_index"] == 0);
+        CHECK(mut_thrown.body["result"]["undo_steps"] == 1);
+        CHECK(history.undoCount() == before_mut_throw + 1U);
+        history.undo();
+
+        // Post-pose on_pose_changed exception still reports changed=true even though set-pose
+        // lives outside undo history.
+        agent::ExecutionHooks pose_throw_hooks;
+        pose_throw_hooks.on_pose_changed = [&]() { throw std::runtime_error("on_pose boom"); };
+        auto pose_thrown = runReq(
+            {{"cmd", "batch"},
+             {"args",
+              {{"group_undo", true},
+               {"commands", json::array({
+                                {{"cmd", "set-pose"}, {"args", {{"joints", {{"shoulder", 0.25}}}}}},
+                            })}}}},
+            ctx, pose_throw_hooks);
+        CHECK_FALSE(pose_thrown.ok);
+        CHECK(pose_thrown.changed);
+        CHECK(pose_thrown.body["result"]["failed_index"] == 0);
+
+        // Throwing get_active_robot on a later step still finalizes the earlier applied steps
+        // into one undo group and preserves batch failure metadata.
+        const size_t before_acq_throw = history.undoCount();
+        agent::ExecutionHooks acq_throw_hooks;
+        acq_throw_hooks.get_active_robot = [&]() -> urdf::RobotPtr {
+            if (robot->getMaterials().count("acq_m2") == 1U) {
+                throw std::runtime_error("get_active_robot boom");
+            }
+            return robot;
+        };
+        auto acq_thrown =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"group_undo", true},
+                      {"commands", json::array({
+                                       {{"cmd", "material-add"},
+                                        {"args", {{"name", "acq_m1"}, {"rgba", {1, 0, 0, 1}}}}},
+                                       {{"cmd", "material-add"},
+                                        {"args", {{"name", "acq_m2"}, {"rgba", {0, 1, 0, 1}}}}},
+                                       {{"cmd", "stats"}},
+                                   })}}}},
+                   ctx, acq_throw_hooks);
+        CHECK_FALSE(acq_thrown.ok);
+        CHECK(acq_thrown.changed);
+        CHECK(acq_thrown.body["result"]["completed"] == 2);
+        CHECK(acq_thrown.body["result"]["failed_index"] == 2);
+        CHECK(acq_thrown.body["result"]["undo_steps"] == 1);
+        CHECK(history.undoCount() == before_acq_throw + 1U);
+        history.undo();
+        CHECK(robot->getMaterials().count("acq_m1") == 0U);
+        CHECK(robot->getMaterials().count("acq_m2") == 0U);
+
+        // CommandGroup::execute() rolls back applied prefix when a later sub-command rejects or
+        // throws on redo, and tracks applied_indices_ so kUnchanged children are not undone.
+        struct ScriptedCmd : public Command {
+            int& val;
+            int exec_calls = 0;
+            int undo_calls = 0;
+            int mode = 0;  // 0 = Applied, 1 = Rejected, 2 = Unchanged, 3 = Throw
+            explicit ScriptedCmd(int& v) : val(v) {}
+            CommandResult execute() override {
+                ++exec_calls;
+                if (mode == 1) return CommandResult::Rejected("blocked", "simulated failure");
+                if (mode == 2) return CommandResult::Unchanged();
+                if (mode == 3) throw std::runtime_error("simulated command throw");
+                ++val;
+                return CommandResult::Applied();
+            }
+            void undo() override {
+                ++undo_calls;
+                --val;
+            }
+        };
+        int c1 = 0;
+        int c2 = 0;
+        auto sc1 = std::make_shared<ScriptedCmd>(c1);
+        auto sc2 = std::make_shared<ScriptedCmd>(c2);
+        CommandBuffer grp_rb_hist;
+        REQUIRE(grp_rb_hist.executeNow(sc1).applied());
+        REQUIRE(grp_rb_hist.executeNow(sc2).applied());
+        grp_rb_hist.collapseTail(0);
+        CHECK(c1 == 1);
+        CHECK(c2 == 1);
+        grp_rb_hist.undo();
+        CHECK(c1 == 0);
+        CHECK(c2 == 0);
+
+        // Only sc2 rejects -> sc1 MUST execute and then be rolled back via undo().
+        sc2->mode = 1;
+        const int sc1_exec_before = sc1->exec_calls;
+        const int sc1_undo_before = sc1->undo_calls;
+        CHECK_FALSE(grp_rb_hist.redo().ok());
+        CHECK(sc1->exec_calls == sc1_exec_before + 1);
+        CHECK(sc1->undo_calls == sc1_undo_before + 1);
+        CHECK(c1 == 0);
+        CHECK(c2 == 0);
+        CHECK(grp_rb_hist.undoCount() == 0U);
+        CHECK(grp_rb_hist.redoCount() == 1U);
+
+        // Only sc2 throws -> sc1 executes and is rolled back before the exception propagates.
+        sc2->mode = 3;
+        CHECK_THROWS_AS(grp_rb_hist.redo(), std::runtime_error);
+        CHECK(sc1->exec_calls == sc1_exec_before + 2);
+        CHECK(sc1->undo_calls == sc1_undo_before + 2);
+        CHECK(c1 == 0);
+        CHECK(c2 == 0);
+
+        // On replay where sc1 returns Unchanged and sc2 applies, subsequent undo must NOT call
+        // sc1->undo().
+        sc1->mode = 2;
+        sc2->mode = 0;
+        REQUIRE(grp_rb_hist.redo().applied());
+        CHECK(c1 == 0);
+        CHECK(c2 == 1);
+        const int sc1_undo_before_unchanged = sc1->undo_calls;
+        grp_rb_hist.undo();
+        CHECK(sc1->undo_calls == sc1_undo_before_unchanged);
+        CHECK(c1 == 0);
+        CHECK(c2 == 0);
+    }
+
+    // 2. tapered_cylinder cone (top_radius == 0), non-overlapping inertia (including large origin
+    //    offset Z=100), float32 collapse rejection at Z=1e6, and validation.
+    {
+        auto cone = runReq({{"cmd", "add-compound"},
+                            {"args",
+                             {{"link", "grp_l1"},
+                              {"target", "visual"},
+                              {"name_prefix", "cone"},
+                              {"shape",
+                               {{"type", "tapered_cylinder"},
+                                {"bottom_radius", 0.04},
+                                {"top_radius", 0.0},
+                                {"length", 0.16},
+                                {"segments", 4}}}}}},
+                           ctx);
+        REQUIRE(cone.ok);
+        CHECK(cone.body["result"]["primitive_count"] == 4);
+
+        // Non-overlapping tapered_cylinder slices produce overlap_detected == false.
+        auto ci_clean = runReq(
+            {{"cmd", "compute-inertia"},
+             {"args", {{"link", "grp_l1"}, {"from", "collision"}, {"all", true}, {"mass", 2.0}}}},
+            ctx);
+        REQUIRE(ci_clean.ok);
+        CHECK(ci_clean.body["result"]["overlap_detected"] == false);
+        CHECK(ci_clean.body["result"]["overlapping_pairs"].empty());
+
+        // Offset Z=100 stays well above float32 ULP collapse and reports zero false overlaps.
+        auto far_taper = runReq({{"cmd", "add-compound"},
+                                 {"args",
+                                  {{"link", "base"},
+                                   {"target", "collision"},
+                                   {"name_prefix", "far_cone"},
+                                   {"origin", {{"xyz", {0.0, 0.0, 100.0}}}},
+                                   {"shape",
+                                    {{"type", "tapered_cylinder"},
+                                     {"bottom_radius", 0.05},
+                                     {"top_radius", 0.02},
+                                     {"length", 0.2},
+                                     {"segments", 6}}}}}},
+                                ctx);
+        REQUIRE(far_taper.ok);
+        auto ci_far = runReq({{"cmd", "compute-inertia"},
+                              {"args",
+                               {{"link", "base"},
+                                {"from", "collision"},
+                                {"indices", far_taper.body["result"]["collision_indices"]},
+                                {"mass", 1.0}}}},
+                             ctx);
+        REQUIRE(ci_far.ok);
+        CHECK(ci_far.body["result"]["overlap_detected"] == false);
+        CHECK(ci_far.body["result"]["overlapping_pairs"].empty());
+
+        // Large offset Z=200000 distorts float32 slice spacing (gaps/overlaps) and is rejected.
+        auto distorted_taper = runReq({{"cmd", "add-compound"},
+                                       {"args",
+                                        {{"link", "base"},
+                                         {"target", "collision"},
+                                         {"origin", {{"xyz", {0.0, 0.0, 2.0e5}}}},
+                                         {"shape",
+                                          {{"type", "tapered_cylinder"},
+                                           {"bottom_radius", 0.04},
+                                           {"top_radius", 0.02},
+                                           {"length", 0.2},
+                                           {"segments", 8}}}}}},
+                                      ctx);
+        CHECK_FALSE(distorted_taper.ok);
+        CHECK(distorted_taper.body["error"]["code"] == "invalid_argument");
+
+        // Extreme offset Z=1e6 collapses thin slices in float32 and is rejected upfront.
+        auto collapsed_taper = runReq({{"cmd", "add-compound"},
+                                       {"args",
+                                        {{"link", "base"},
+                                         {"target", "collision"},
+                                         {"origin", {{"xyz", {0.0, 0.0, 1.0e6}}}},
+                                         {"shape",
+                                          {{"type", "tapered_cylinder"},
+                                           {"bottom_radius", 0.05},
+                                           {"top_radius", 0.02},
+                                           {"length", 0.01},
+                                           {"segments", 8}}}}}},
+                                      ctx);
+        CHECK_FALSE(collapsed_taper.ok);
+        CHECK(collapsed_taper.body["error"]["code"] == "invalid_argument");
+
+        // Invalid tapered_cylinder specs rejected cleanly.
+        CHECK_FALSE(runReq({{"cmd", "add-compound"},
+                            {"args",
+                             {{"link", "grp_l1"},
+                              {"shape",
+                               {{"type", "tapered_cylinder"},
+                                {"bottom_radius", 0.0},
+                                {"top_radius", 0.0},
+                                {"length", 0.2}}}}}},
+                           ctx)
+                        .ok);
+        CHECK_FALSE(runReq({{"cmd", "add-compound"},
+                            {"args",
+                             {{"link", "grp_l1"},
+                              {"shape",
+                               {{"type", "tapered_cylinder"},
+                                {"bottom_radius", 0.04},
+                                {"top_radius", 0.02},
+                                {"length", 0.2},
+                                {"segments", 1}}}}}},
+                           ctx)
+                        .ok);
+    }
+
+    // 3. Overlapping compute-inertia reports per-pair approximate provenance and distinguishes
+    //    confirmed overlaps from OBB-suspected pairs in warnings.
+    {
+        auto cap = runReq({{"cmd", "add-compound"},
+                           {"args",
+                            {{"link", "base"},
+                             {"target", "collision"},
+                             {"shape", {{"type", "capsule"}, {"radius", 0.05}, {"length", 0.1}}}}}},
+                          ctx);
+        REQUIRE(cap.ok);
+        const auto& cidx = cap.body["result"]["collision_indices"];
+        auto ci_ov = runReq(
+            {{"cmd", "compute-inertia"},
+             {"args", {{"link", "base"}, {"from", "collision"}, {"indices", cidx}, {"mass", 1.5}}}},
+            ctx);
+        REQUIRE(ci_ov.ok);
+        CHECK(ci_ov.body["result"]["overlap_detected"] == true);
+        REQUIRE_FALSE(ci_ov.body["result"]["overlapping_pairs"].empty());
+        CHECK(ci_ov.body["result"]["overlapping_pairs"][0]["indices"][0] == cidx[0]);
+        CHECK(ci_ov.body["result"]["overlapping_pairs"][0]["approximate"].is_boolean());
+        REQUIRE(ci_ov.body.contains("warnings"));
+        CHECK(ci_ov.body["warnings"][0].get<std::string>().find("suspected OBB pairs:") !=
+              std::string::npos);
+
+        // Mixed link: two overlapping spheres (exact, approximate=false) + two disjoint cylinders
+        // whose OBB corners overlap (approximate=true).
+        auto mix_robot = buildRobotChecked(R"(
+            <robot name="mix_overlap_bot">
+                <link name="base">
+                    <collision>
+                        <origin xyz="0 0 0" rpy="0 0 0"/>
+                        <geometry><sphere radius="0.1"/></geometry>
+                    </collision>
+                    <collision>
+                        <origin xyz="0.05 0 0" rpy="0 0 0"/>
+                        <geometry><sphere radius="0.1"/></geometry>
+                    </collision>
+                    <collision>
+                        <origin xyz="5.0 0.0 0.0" rpy="0 0 0"/>
+                        <geometry><cylinder radius="0.1" length="0.2"/></geometry>
+                    </collision>
+                    <collision>
+                        <origin xyz="5.16 0.16 0.0" rpy="0 0 0"/>
+                        <geometry><cylinder radius="0.1" length="0.2"/></geometry>
+                    </collision>
+                </link>
+            </robot>
+        )");
+        ops::EditContext mix_ctx{mix_robot, nullptr, Shader{}};
+        auto ci_mix = runReq(
+            {{"cmd", "compute-inertia"},
+             {"args", {{"link", "base"}, {"from", "collision"}, {"all", true}, {"mass", 1.0}}}},
+            mix_ctx);
+        REQUIRE(ci_mix.ok);
+        CHECK(ci_mix.body["result"]["overlap_detected"] == true);
+        CHECK(ci_mix.body["result"]["overlap_is_approximate"] == false);
+        const auto& pairs = ci_mix.body["result"]["overlapping_pairs"];
+        REQUIRE(pairs.size() == 2U);
+        bool saw_exact = false;
+        bool saw_approx = false;
+        for (const auto& p : pairs) {
+            if (p["indices"] == json::array({0, 1})) {
+                saw_exact = true;
+                CHECK(p["approximate"] == false);
+            }
+            if (p["indices"] == json::array({2, 3})) {
+                saw_approx = true;
+                CHECK(p["approximate"] == true);
+            }
+        }
+        CHECK(saw_exact);
+        CHECK(saw_approx);
+        REQUIRE(ci_mix.body.contains("warnings"));
+        const std::string warn = ci_mix.body["warnings"][0].get<std::string>();
+        CHECK(warn.find("confirmed pairs: (0, 1)") != std::string::npos);
+        CHECK(warn.find("suspected OBB pairs: (2, 3)") != std::string::npos);
+
+        // Translation invariance: coincident, exact partial-penetration (2.34%), and flush
+        // touching boxes produce identical overlap results at Z=0, Z=32, and Z=1000.
+        for (const std::string z_str : {"0", "1000"}) {
+            const std::string xml =
+                "<robot name=\"thin_ov\"><link name=\"base\">"
+                "<visual><origin xyz=\"0 0 " +
+                z_str +
+                "\" rpy=\"0 0 0\"/><geometry><box size=\"1 1 0.0005\"/></geometry></visual>"
+                "<visual><origin xyz=\"0 0 " +
+                z_str +
+                "\" rpy=\"0 0 0\"/><geometry><box size=\"1 1 0.0005\"/></geometry></visual>"
+                "</link></robot>";
+            auto thin_robot = buildRobotChecked(xml);
+            ops::EditContext thin_ctx{thin_robot, nullptr, Shader{}};
+            auto ci_thin = runReq(
+                {{"cmd", "compute-inertia"},
+                 {"args", {{"link", "base"}, {"from", "visual"}, {"all", true}, {"mass", 1.0}}}},
+                thin_ctx);
+            REQUIRE(ci_thin.ok);
+            CHECK(ci_thin.body["result"]["overlap_detected"] == true);
+            REQUIRE(ci_thin.body["result"]["overlapping_pairs"].size() == 1U);
+            CHECK(ci_thin.body["result"]["overlapping_pairs"][0]["indices"] == json::array({0, 1}));
+            CHECK(ci_thin.body["result"]["overlapping_pairs"][0]["approximate"] == false);
+        }
+        // Exact float32 partial penetration (2.34375% of 0.0009765625m thickness) at Z=0 and Z=32,
+        // plus flush touching at Z=32 (overlap_detected=false).
+        for (const auto& [z1, z2, expect_overlap] :
+             std::vector<std::tuple<std::string, std::string, bool>>{
+                 {"0", "0.00095367431640625", true},
+                 {"32", "32.00095367431640625", true},
+                 {"32", "32.0009765625", false},
+             }) {
+            const std::string xml =
+                "<robot name=\"partial_ov\"><link name=\"base\">"
+                "<visual><origin xyz=\"0 0 " +
+                z1 +
+                "\" rpy=\"0 0 0\"/><geometry><box size=\"1 1 0.0009765625\"/></geometry></visual>"
+                "<visual><origin xyz=\"0 0 " +
+                z2 +
+                "\" rpy=\"0 0 0\"/><geometry><box size=\"1 1 0.0009765625\"/></geometry></visual>"
+                "</link></robot>";
+            auto partial_robot = buildRobotChecked(xml);
+            ops::EditContext partial_ctx{partial_robot, nullptr, Shader{}};
+            auto ci_part = runReq(
+                {{"cmd", "compute-inertia"},
+                 {"args", {{"link", "base"}, {"from", "visual"}, {"all", true}, {"mass", 1.0}}}},
+                partial_ctx);
+            REQUIRE(ci_part.ok);
+            CHECK(ci_part.body["result"]["overlap_detected"] == expect_overlap);
+        }
+    }
+
+    // 4. Multi-target get-transform, set-pose changed_joints, mirror-subtree joint_axes, and
+    //    self-collision eligible_pairs / require_full_coverage.
+    {
+        auto mt = runReq({{"cmd", "get-transform"},
+                          {"args",
+                           {{"links", json::array({"base", "grp_l1"})},
+                            {"joints", json::array({"shoulder", "grp_j1"})}}}},
+                         ctx);
+        REQUIRE(mt.ok);
+        CHECK(mt.body["result"]["links"].contains("base"));
+        CHECK(mt.body["result"]["links"].contains("grp_l1"));
+        CHECK(mt.body["result"]["joints"].contains("shoulder"));
+        CHECK(mt.body["result"]["joints"].contains("grp_j1"));
+
+        CHECK_FALSE(runReq({{"cmd", "get-transform"},
+                            {"args", {{"link", "base"}, {"links", json::array({"grp_l1"})}}}},
+                           ctx)
+                        .ok);
+        CHECK_FALSE(
+            runReq({{"cmd", "get-transform"}, {"args", {{"links", json::array({"no_such_link"})}}}},
+                   ctx)
+                .ok);
+
+        auto sp1 = runReq({{"cmd", "set-pose"}, {"args", {{"joints", {{"shoulder", 0.35}}}}}}, ctx);
+        REQUIRE(sp1.ok);
+        CHECK(sp1.changed);
+        CHECK(sp1.body["result"]["changed_joints"]["shoulder"].get<double>() ==
+              doctest::Approx(0.35));
+        CHECK(sp1.body["result"]["changed_joints"].contains("finger_joint"));
+
+        // Repeating the same pose is a no-op with empty changed_joints.
+        auto sp2 = runReq({{"cmd", "set-pose"}, {"args", {{"joints", {{"shoulder", 0.35}}}}}}, ctx);
+        REQUIRE(sp2.ok);
+        CHECK_FALSE(sp2.changed);
+        CHECK(sp2.body["result"]["changed_joints"].empty());
+
+        auto mir = runReq(
+            {{"cmd", "mirror-subtree"},
+             {"args", {{"link", "grp_l1"}, {"axis", "y"}, {"find", "grp_"}, {"replace", "m_"}}}},
+            ctx);
+        REQUIRE(mir.ok);
+        REQUIRE(mir.body["result"].contains("joint_axes"));
+        REQUIRE(mir.body["result"]["joint_axes"].contains("m_j1"));
+        CHECK(mir.body["result"]["joint_axes"]["m_j1"][1].get<double>() == doctest::Approx(1.0));
+
+        // Fixed-only mirrored subtree still emits joint_axes as an empty JSON object.
+        auto mir_fixed = runReq(
+            {{"cmd", "mirror-subtree"},
+             {"args", {{"link", "sensor"}, {"axis", "y"}, {"find", "sensor"}, {"replace", "s2"}}}},
+            ctx);
+        REQUIRE(mir_fixed.ok);
+        REQUIRE(mir_fixed.body["result"].contains("joint_axes"));
+        CHECK(mir_fixed.body["result"]["joint_axes"].is_object());
+        CHECK(mir_fixed.body["result"]["joint_axes"].empty());
+
+        auto sc_cov =
+            runReq({{"cmd", "self-collision"}, {"args", {{"require_full_coverage", true}}}}, ctx);
+        REQUIRE(sc_cov.ok);
+        const auto& cov = sc_cov.body["result"]["coverage"];
+        CHECK(cov.contains("total_links"));
+        CHECK(cov.contains("eligible_pairs"));
+        CHECK(cov.contains("links_without_collision"));
+        CHECK(cov.contains("full_coverage"));
+        CHECK(sc_cov.body["result"]["meets_full_coverage"] == cov["full_coverage"]);
+        CHECK(sc_cov.body["check_passed"] == (sc_cov.body["result"]["collision_free"].get<bool>() &&
+                                              cov["full_coverage"].get<bool>()));
+    }
+
+    // 5. Capabilities exposes machine-readable Draft 2020-12 json_schema rooted at
+    //    request_envelope with complete background, tapered_cylinder, and render_view_spec defs.
+    {
+        const json cap = json::parse(agent::buildCapabilitiesJson(false));
+        REQUIRE(cap.contains("json_schema"));
+        CHECK(cap["json_schema"]["$schema"] == "https://json-schema.org/draft/2020-12/schema");
+        CHECK(cap["json_schema"]["$ref"] == "#/$defs/request_envelope");
+        const auto& defs = cap["json_schema"]["$defs"];
+        CHECK(defs.contains("geometry"));
+        CHECK(defs.contains("compound_shape"));
+        CHECK(defs.contains("render_args"));
+        CHECK(defs.contains("render_background"));
+        CHECK(defs.contains("render_view_spec"));
+        CHECK(defs.contains("batch_args"));
+        CHECK(defs.contains("request_envelope"));
+        CHECK(defs["render_args"]["properties"]["background"]["$ref"] ==
+              "#/$defs/render_background");
+        CHECK(defs["render_view_spec"].contains("oneOf"));
+        bool found_tapered_anyof = false;
+        for (const auto& variant : defs["compound_shape"]["oneOf"]) {
+            if (variant.contains("properties") && variant["properties"].contains("type") &&
+                variant["properties"]["type"].value("const", "") == "tapered_cylinder") {
+                found_tapered_anyof = variant.contains("anyOf");
+            }
+        }
+        CHECK(found_tapered_anyof);
+    }
+
+    // 6. Render protocol parsing for focus_joint, spherical angles, auto_fit, labels, lighting,
+    //    ground_shadow, fail_on_clipping, and structured views objects.
+    {
+        agent::RenderSceneArgs captured;
+        agent::ExecutionHooks rhooks;
+        rhooks.on_render = [&](const agent::RenderSceneArgs& a) -> agent::HookResult {
+            captured = a;
+            return {true, false, true, R"({"rendered":true,"check_passed":false})", "", "",
+                    "",   {},    {}};
+        };
+        auto rr = runReq(
+            {{"cmd", "render"},
+             {"args",
+              {{"output", "shot.png"},
+               {"focus_joint", "shoulder"},
+               {"lighting", "studio"},
+               {"ground_shadow", true},
+               {"labels", false},
+               {"fail_on_clipping", true},
+               {"views",
+                json::array(
+                    {"front",
+                     {{"name", "hero"}, {"azimuth_deg", -35.0}, {"elevation_deg", 20.0}},
+                     {{"name", "close"}, {"eye", {1.0, -1.0, 0.5}}, {"auto_fit", true}}})}}}},
+            ctx, rhooks);
+        REQUIRE(rr.ok);
+        CHECK(rr.body["check_passed"] == false);
+        REQUIRE(captured.focus_joint.has_value());
+        CHECK(*captured.focus_joint == "shoulder");
+        CHECK(captured.lighting == "studio");
+        CHECK(captured.ground_shadow == true);
+        CHECK(captured.show_labels == false);
+        CHECK(captured.fail_on_clipping == true);
+        REQUIRE(captured.view_specs.has_value());
+        REQUIRE(captured.view_specs->size() == 3U);
+        CHECK((*captured.view_specs)[1].name == "hero");
+        CHECK((*captured.view_specs)[2].auto_fit == true);
+
+        CHECK_FALSE(
+            runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"lighting", "neon"}}}}, ctx,
+                   rhooks)
+                .ok);
+        // Protocol parser rejects empty/non-ASCII custom view names and auto_fit without eye
+        // before calling the render hook.
+        CHECK_FALSE(runReq({{"cmd", "render"},
+                            {"args",
+                             {{"output", "a.png"},
+                              {"views", json::array({{{"name", ""}, {"view", "front"}}})}}}},
+                           ctx, rhooks)
+                        .ok);
+        CHECK_FALSE(
+            runReq({{"cmd", "render"},
+                    {"args",
+                     {{"output", "a.png"},
+                      {"views", json::array({{{"name", "\xC3\x89lan"}, {"view", "front"}}})}}}},
+                   ctx, rhooks)
+                .ok);
+        CHECK_FALSE(runReq({{"cmd", "render"},
+                            {"args",
+                             {{"output", "a.png"},
+                              {"views", json::array({{{"view", "front"}, {"auto_fit", false}}})}}}},
+                           ctx, rhooks)
+                        .ok);
     }
 }

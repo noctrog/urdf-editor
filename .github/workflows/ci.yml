@@ -193,6 +193,7 @@ jobs:
       - name: Generate coverage report
         run: |
           gcovr -r . build-cov \
+            --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
             --filter '^src/(agent_ipc|agent_protocol|cli|command|import_mesh|robot|robot_analysis|robot_ops|robot_ops_api|robot_validation|scene_renderer|urdf_export|urdf_parse|xacro)\.cc$' \
             --filter '^include/(agent_ipc|agent_protocol|cli|command|editor_utils|import_mesh|robot|robot_ops_api|scene_renderer|urdf_xml|xacro)\.h$' \
             --txt-metric line \

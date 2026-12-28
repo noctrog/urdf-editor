@@ -353,6 +353,11 @@ void App::drawRobotTree() {
                 if (ImGui::IsItemClicked() && selected_node_ != link) {
                     selectNode(link);
                 }
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                    !ImGui::IsItemToggledOpen()) {
+                    selectNode(link);
+                    focusNode(link);
+                }
 
                 if (ImGui::BeginPopupContextItem()) {
                     if (selected_node_ != link) {
@@ -426,6 +431,12 @@ void App::drawRobotTree() {
 
                         if (ImGui::IsItemClicked()) {
                             selectNode(joint);
+                        }
+                        if (ImGui::IsItemHovered() &&
+                            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                            !ImGui::IsItemToggledOpen()) {
+                            selectNode(joint);
+                            focusNode(joint);
                         }
 
                         if (ImGui::BeginPopupContextItem()) {

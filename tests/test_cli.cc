@@ -1902,3 +1902,121 @@ TEST_CASE(
         server.stop();
     }
 }
+
+TEST_CASE("cli: mixed/empty JSON poses, written_paths, multi-target get-transform, and flags") {
+    TempDir dir("cli_v3_polish");
+    const std::filesystem::path urdf_path = dir.path / "bot.urdf";
+    {
+        std::ofstream f(urdf_path);
+        f << R"(
+            <robot name="v3_bot">
+                <link name="base_link">
+                    <visual><geometry><box size="0.3 0.3 0.2"/></geometry></visual>
+                    <collision><geometry><box size="0.3 0.3 0.2"/></geometry></collision>
+                </link>
+                <link name="arm">
+                    <visual><geometry><cylinder radius="0.04" length="0.3"/></geometry></visual>
+                    <collision><geometry><cylinder radius="0.04" length="0.3"/></geometry></collision>
+                </link>
+                <link name="tip">
+                    <visual><geometry><sphere radius="0.04"/></geometry></visual>
+                </link>
+                <joint name="j1" type="revolute">
+                    <parent link="base_link"/>
+                    <child link="arm"/>
+                    <origin xyz="0 0 0.2" rpy="0 0 0"/>
+                    <axis xyz="0 1 0"/>
+                    <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+                </joint>
+                <joint name="j2" type="fixed">
+                    <parent link="arm"/>
+                    <child link="tip"/>
+                    <origin xyz="0 0 0.3" rpy="0 0 0"/>
+                </joint>
+            </robot>
+        )";
+    }
+
+    // 1. Mixed JSON pose ({"joints":{...}, "j1": 0.1}) yields an explicit mixed-wrapper diagnostic.
+    const std::filesystem::path mixed_pose = dir.path / "mixed.json";
+    {
+        std::ofstream f(mixed_pose);
+        f << R"({"joints":{"j1":0.0},"j1":0.1})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-pose", urdf_path.string(), "--pose", mixed_pose.string()}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "pose_failed");
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["written_paths"].is_array());
+        CHECK(resp["written_paths"].empty());
+        CHECK(resp["error"]["message"].get<std::string>().find("cannot mix") != std::string::npos);
+    }
+
+    // 2. Empty JSON pose ({"joints":{}}) yields pose_failed with output_written=false.
+    const std::filesystem::path empty_pose = dir.path / "empty.json";
+    {
+        std::ofstream f(empty_pose);
+        f << R"({"joints":{}})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-pose", urdf_path.string(), "--pose", empty_pose.string()}, out,
+                               err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "pose_failed");
+        CHECK(resp["output_written"] == false);
+        CHECK(resp["written_paths"].empty());
+    }
+
+    // 3. Multi-target get-transform CLI flags (--links, --joints).
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-transform", urdf_path.string(), "--links", "base_link,arm",
+                                "--joints", "j1"},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["links"].contains("base_link"));
+        CHECK(resp["result"]["links"].contains("arm"));
+        CHECK(resp["result"]["joints"].contains("j1"));
+    }
+
+    // 4. self-collision --require-full-coverage fails because link 'tip' lacks collision geometry.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"self-collision", urdf_path.string(), "--require-full-coverage"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["check_passed"] == false);
+        CHECK(resp["result"]["coverage"]["total_links"] == 3);
+        CHECK(resp["result"]["coverage"]["links_without_collision"] == 1);
+        CHECK(resp["result"]["coverage"]["eligible_pairs"] == 1);
+        CHECK(resp["result"]["coverage"]["full_coverage"] == false);
+    }
+
+    // 5. Headless batch --group-undo writes URDF and populates written_paths.
+    {
+        const std::filesystem::path out_urdf = dir.path / "out.urdf";
+        const std::filesystem::path batch_file = dir.path / "batch.json";
+        {
+            std::ofstream f(batch_file);
+            f << R"([{"cmd":"rename-robot","args":{"name":"renamed_v3"}}])";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"batch", urdf_path.string(), "--file", batch_file.string(),
+                                "--group-undo", "-o", out_urdf.string()},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["output_written"] == true);
+        REQUIRE(resp["written_paths"].size() == 1U);
+        CHECK(resp["written_paths"][0] == out_urdf.string());
+        CHECK(resp["result"]["undo_steps"] == 1);
+    }
+}

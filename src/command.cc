@@ -333,6 +333,55 @@ void CompoundCommand::undo() {
     }
 }
 
+CommandGroup::CommandGroup(std::vector<CommandPtr> applied_commands)
+    : commands_(std::move(applied_commands)) {
+    applied_indices_.reserve(commands_.size());
+    for (size_t i = 0; i < commands_.size(); ++i) {
+        if (commands_[i]) applied_indices_.push_back(i);
+    }
+    applied_ = !applied_indices_.empty();
+}
+
+CommandResult CommandGroup::execute() {
+    if (applied_) return CommandResult::Unchanged();
+    std::vector<size_t> applied_now;
+    applied_now.reserve(commands_.size());
+    auto rollback = [&]() {
+        for (auto it = applied_now.rbegin(); it != applied_now.rend(); ++it) {
+            commands_[*it]->undo();
+        }
+        applied_now.clear();
+    };
+    try {
+        for (size_t i = 0; i < commands_.size(); ++i) {
+            if (!commands_[i]) continue;
+            CommandResult res = commands_[i]->execute();
+            if (res.status == CommandStatus::kRejected) {
+                rollback();
+                return res;
+            }
+            if (res.status == CommandStatus::kApplied) {
+                applied_now.push_back(i);
+            }
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    applied_indices_ = std::move(applied_now);
+    applied_ = !applied_indices_.empty();
+    return applied_ ? CommandResult::Applied() : CommandResult::Unchanged();
+}
+
+void CommandGroup::undo() {
+    if (!applied_) return;
+    for (auto it = applied_indices_.rbegin(); it != applied_indices_.rend(); ++it) {
+        if (commands_[*it]) commands_[*it]->undo();
+    }
+    applied_indices_.clear();
+    applied_ = false;
+}
+
 SetJointMimicCommand::SetJointMimicCommand(urdf::JointNodePtr joint,
                                            std::optional<urdf::Mimic> old_mimic,
                                            std::optional<urdf::Mimic> new_mimic,
@@ -508,6 +557,34 @@ void CommandBuffer::breakMerge() {
         seal_merge_after_execute_ = false;
     } else {
         seal_merge_after_execute_ = true;
+    }
+}
+
+void CommandBuffer::collapseTail(size_t start_index) {
+    merge_open_ = false;
+    seal_merge_after_execute_ = false;
+    if (start_index >= current_command_ || current_command_ - start_index < 2 ||
+        current_command_ != executed_commands_.size()) {
+        return;
+    }
+    const size_t old_size = executed_commands_.size();
+    // Allocate the replacement CommandGroup before mutating history so any std::bad_alloc leaves
+    // executed_commands_ and current_command_ completely intact.
+    std::vector<CommandPtr> grouped;
+    grouped.reserve(old_size - start_index);
+    for (size_t i = start_index; i < old_size; ++i) {
+        grouped.push_back(executed_commands_[i]);
+    }
+    CommandPtr group = std::make_shared<CommandGroup>(std::move(grouped));
+    executed_commands_[start_index] = std::move(group);
+    executed_commands_.resize(start_index + 1);
+    current_command_ = executed_commands_.size();
+    if (save_point_) {
+        if (*save_point_ == old_size) {
+            save_point_ = current_command_;
+        } else if (*save_point_ > start_index) {
+            save_point_.reset();
+        }
     }
 }
 

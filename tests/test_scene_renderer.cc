@@ -1077,6 +1077,366 @@ TEST_CASE(
         missing_mesh_robot.reset();
     }
 
+    // Focus joint, spherical angles, eye+auto_fit, custom contact-sheet views, non-overlapping
+    // label bar at 128x128, studio lighting, ground shadow, and fail_on_clipping.
+    {
+        auto jt_robot = buildRobotChecked(R"(
+            <robot name="joint_focus_bot">
+                <link name="base_link">
+                    <visual><geometry><box size="0.4 0.4 0.2"/></geometry></visual>
+                </link>
+                <link name="arm_link">
+                    <visual>
+                        <origin xyz="0 0 0.25" rpy="0 0 0"/>
+                        <geometry><cylinder radius="0.06" length="0.5"/></geometry>
+                    </visual>
+                </link>
+                <joint name="elbow" type="revolute">
+                    <parent link="base_link"/>
+                    <child link="arm_link"/>
+                    <origin xyz="0.5 0.2 0.3" rpy="0 0 0"/>
+                    <axis xyz="0 1 0"/>
+                    <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+                </joint>
+            </robot>
+        )");
+
+        // 1. Focus joint centers camera target at the joint world origin (0.5, 0.2, 0.3).
+        agent::RenderSceneArgs fj_args;
+        fj_args.output = (dir.path / "focus_joint.png").string();
+        fj_args.width = 160;
+        fj_args.height = 120;
+        fj_args.explicit_size = true;
+        fj_args.focus_joint = "elbow";
+        fj_args.azimuth_deg = -35.0F;
+        fj_args.elevation_deg = 22.0F;
+        fj_args.lighting = "studio";
+        fj_args.ground_shadow = true;
+        fj_args.supersample = false;
+        const agent::HookResult hr_fj = session.render(jt_robot, fj_args);
+        REQUIRE(hr_fj.ok);
+        CHECK(hr_fj.written_paths.size() == 1U);
+        const json fj_meta = json::parse(hr_fj.result_json);
+        CHECK(fj_meta["camera"]["target"][0].get<double>() == doctest::Approx(0.5));
+        CHECK(fj_meta["camera"]["target"][1].get<double>() == doctest::Approx(0.2));
+        CHECK(fj_meta["camera"]["target"][2].get<double>() == doctest::Approx(0.3));
+        CHECK(fj_meta["framing"]["clipped"] == false);
+
+        // Pixel-level checks: default lighting vs studio lighting vs ground_shadow, and
+        // default -> studio+shadow -> default restores identical pixels on the same GL context.
+        auto countImageDiff = [](const Image& a, const Image& b) -> int {
+            REQUIRE(a.width == b.width);
+            REQUIRE(a.height == b.height);
+            int diff_pixels = 0;
+            for (int y = 0; y < a.height; ++y) {
+                for (int x = 0; x < a.width; ++x) {
+                    const Color ca = GetImageColor(a, x, y);
+                    const Color cb = GetImageColor(b, x, y);
+                    if (ca.r != cb.r || ca.g != cb.g || ca.b != cb.b || ca.a != cb.a) {
+                        ++diff_pixels;
+                    }
+                }
+            }
+            return diff_pixels;
+        };
+        // Use an identical explicit background for default vs studio lighting so differing pixels
+        // strictly verify 3D lighting changes (not background color changes).
+        agent::RenderSceneArgs lit_args;
+        lit_args.width = 128;
+        lit_args.height = 96;
+        lit_args.explicit_size = true;
+        lit_args.view = "iso";
+        lit_args.background = Color{180, 185, 190, 255};
+        lit_args.supersample = false;
+        lit_args.lighting = "default";
+        lit_args.ground_shadow = false;
+        lit_args.output = (dir.path / "lit_default_1.png").string();
+        REQUIRE(session.render(jt_robot, lit_args).ok);
+        lit_args.lighting = "studio";
+        lit_args.output = (dir.path / "lit_studio.png").string();
+        REQUIRE(session.render(jt_robot, lit_args).ok);
+        lit_args.ground_shadow = true;
+        lit_args.output = (dir.path / "lit_studio_shadow.png").string();
+        REQUIRE(session.render(jt_robot, lit_args).ok);
+        lit_args.lighting = "default";
+        lit_args.ground_shadow = false;
+        lit_args.output = (dir.path / "lit_default_2.png").string();
+        REQUIRE(session.render(jt_robot, lit_args).ok);
+
+        ScopedImage img_def1(LoadImage((dir.path / "lit_default_1.png").string().c_str()));
+        ScopedImage img_studio(LoadImage((dir.path / "lit_studio.png").string().c_str()));
+        ScopedImage img_shadow(LoadImage((dir.path / "lit_studio_shadow.png").string().c_str()));
+        ScopedImage img_def2(LoadImage((dir.path / "lit_default_2.png").string().c_str()));
+        REQUIRE(img_def1.img.data != nullptr);
+        REQUIRE(img_studio.img.data != nullptr);
+        REQUIRE(img_shadow.img.data != nullptr);
+        REQUIRE(img_def2.img.data != nullptr);
+        CHECK(countImageDiff(img_def1.img, img_studio.img) > 50);
+        CHECK(countImageDiff(img_studio.img, img_shadow.img) > 20);
+        CHECK(countImageDiff(img_def1.img, img_def2.img) == 0);
+
+        // 2. eye + auto_fit preserves exact unit direction vector eye->target and produces
+        //    unclipped framing without emitting an ignored-margin warning.
+        agent::RenderSceneArgs af_args;
+        af_args.output = (dir.path / "auto_fit_eye.png").string();
+        af_args.width = 160;
+        af_args.height = 120;
+        af_args.explicit_size = true;
+        af_args.eye = Vector3{1.0F, -1.0F, 0.5F};
+        af_args.auto_fit = true;
+        af_args.margin = 0.15F;
+        af_args.supersample = false;
+        const agent::HookResult hr_af = session.render(jt_robot, af_args);
+        REQUIRE(hr_af.ok);
+        CHECK(hr_af.warnings.empty());
+        const json af_meta = json::parse(hr_af.result_json);
+        CHECK(af_meta["framing"]["clipped"] == false);
+        const Vector3 af_tgt{af_meta["camera"]["target"][0].get<float>(),
+                             af_meta["camera"]["target"][1].get<float>(),
+                             af_meta["camera"]["target"][2].get<float>()};
+        const Vector3 af_eye{af_meta["camera"]["eye"][0].get<float>(),
+                             af_meta["camera"]["eye"][1].get<float>(),
+                             af_meta["camera"]["eye"][2].get<float>()};
+        const Vector3 req_dir = Vector3Normalize(Vector3Subtract(*af_args.eye, af_tgt));
+        const Vector3 got_dir = Vector3Normalize(Vector3Subtract(af_eye, af_tgt));
+        CHECK(Vector3DotProduct(req_dir, got_dir) > 0.9999F);
+
+        // 3. Small 128x128 contact sheet with custom view reserves non-overlapping label bar,
+        //    reports any_clipped + recommended_ortho_height, and honors fail_on_clipping.
+        agent::RenderSceneArgs sheet_args;
+        sheet_args.output = (dir.path / "custom_sheet.png").string();
+        sheet_args.width = 128;
+        sheet_args.height = 128;
+        sheet_args.explicit_size = true;
+        sheet_args.projection = "ortho";
+        sheet_args.views = std::vector<std::string>{"front", "right", "az=-35:el=20"};
+        sheet_args.fail_on_clipping = true;
+        sheet_args.supersample = false;
+        render::PreparedRender prep_sheet;
+        REQUIRE_FALSE(render::prepareRenderRequest(jt_robot, sheet_args, prep_sheet).has_value());
+        CHECK(prep_sheet.label_bar_height > 0);
+        CHECK(prep_sheet.render_tile_height == 128 - prep_sheet.label_bar_height);
+        const agent::HookResult hr_sheet = session.render(jt_robot, sheet_args);
+        REQUIRE(hr_sheet.ok);
+        const json sh_meta = json::parse(hr_sheet.result_json);
+        CHECK(sh_meta["labels"] == true);
+        CHECK(sh_meta["label_bar_height"].get<int>() == prep_sheet.label_bar_height);
+        CHECK(sh_meta["any_clipped"] == false);
+        CHECK(sh_meta["check_passed"] == true);
+        CHECK(sh_meta["recommended_ortho_height"].get<double>() > 0.1);
+        CHECK(sh_meta["views"][2]["view"] == "az-35_el20");
+
+        // Tight ortho height (including tiny 1e-6) triggers clipping -> check_passed == false.
+        sheet_args.output = (dir.path / "clipped_sheet.png").string();
+        sheet_args.ortho_height = 0.05F;
+        sheet_args.show_labels = false;
+        const agent::HookResult hr_clip = session.render(jt_robot, sheet_args);
+        REQUIRE(hr_clip.ok);
+        const json clip_meta = json::parse(hr_clip.result_json);
+        CHECK(clip_meta["labels"] == false);
+        CHECK(clip_meta["label_bar_height"] == 0);
+        CHECK(clip_meta["any_clipped"] == true);
+        CHECK(clip_meta["check_passed"] == false);
+
+        agent::RenderSceneArgs tiny_ortho_args;
+        tiny_ortho_args.output = (dir.path / "tiny_ortho.png").string();
+        tiny_ortho_args.width = 96;
+        tiny_ortho_args.height = 96;
+        tiny_ortho_args.explicit_size = true;
+        tiny_ortho_args.projection = "ortho";
+        tiny_ortho_args.ortho_height = 1.0e-6F;
+        tiny_ortho_args.fail_on_clipping = true;
+        tiny_ortho_args.supersample = false;
+        const agent::HookResult hr_tiny = session.render(jt_robot, tiny_ortho_args);
+        REQUIRE(hr_tiny.ok);
+        const json tiny_meta = json::parse(hr_tiny.result_json);
+        CHECK(tiny_meta["framing"]["clipped"] == true);
+        CHECK(tiny_meta["check_passed"] == false);
+
+        // 4. Custom view name safety: >64 bytes and control chars rejected; 64-char name on a
+        //    64px tile truncates cleanly; close spherical angles disambiguate without collision.
+        {
+            agent::RenderSceneArgs long_name_args;
+            long_name_args.output = (dir.path / "long_name.png").string();
+            agent::RenderViewSpec bad_spec;
+            bad_spec.name = std::string(65, 'a');
+            bad_spec.preset = "front";
+            long_name_args.view_specs = std::vector<agent::RenderViewSpec>{bad_spec};
+            render::PreparedRender prep_bad;
+            CHECK(render::prepareRenderRequest(jt_robot, long_name_args, prep_bad).has_value());
+
+            bad_spec.name = "bad\nname";
+            long_name_args.view_specs = std::vector<agent::RenderViewSpec>{bad_spec};
+            CHECK(render::prepareRenderRequest(jt_robot, long_name_args, prep_bad).has_value());
+
+            // Non-ASCII custom view names are rejected upfront (avoiding empty headers and
+            // cross-platform Unicode filename aliasing).
+            bad_spec.name = "\xC3\x89lan";
+            long_name_args.view_specs = std::vector<agent::RenderViewSpec>{bad_spec};
+            CHECK(render::prepareRenderRequest(jt_robot, long_name_args, prep_bad).has_value());
+
+            // Non-integral font scale (811x456 -> font_size=19) with 64 'A' chars must truncate
+            // strictly inside tile 0 without bleeding pixels into tile 1's header padding.
+            agent::RenderSceneArgs trunc_args;
+            trunc_args.output = (dir.path / "trunc_sheet.png").string();
+            trunc_args.width = 811;
+            trunc_args.height = 456;
+            trunc_args.explicit_size = true;
+            trunc_args.supersample = false;
+            agent::RenderViewSpec long_ok;
+            long_ok.name = std::string(64, 'A');
+            long_ok.preset = "front";
+            agent::RenderViewSpec second_ok;
+            second_ok.name = "right";
+            second_ok.preset = "right";
+            trunc_args.view_specs = std::vector<agent::RenderViewSpec>{long_ok, second_ok};
+            const agent::HookResult hr_trunc = session.render(jt_robot, trunc_args);
+            REQUIRE(hr_trunc.ok);
+            ScopedImage trunc_img(LoadImage(trunc_args.output.c_str()));
+            REQUIRE(trunc_img.img.data != nullptr);
+            CHECK(trunc_img.img.width == 1622);
+            CHECK(trunc_img.img.height == 456);
+            // Right padding margin of tile 0 (x in [803..809]) and left padding of tile 1
+            // (x in [812..818]) must stay pure header background (no white label bleed).
+            const int header_mid_y = 10;
+            for (int px : {805, 807, 813, 815}) {
+                const Color c = GetImageColor(trunc_img.img, px, header_mid_y);
+                CHECK(c.r < 60);
+                CHECK(c.g < 60);
+                CHECK(c.b < 60);
+            }
+
+            // Distinct float angles formatting to identical 6-significant-digit tokens
+            // ("az100_el20") disambiguate with a "_2" suffix.
+            agent::RenderSceneArgs close_ang;
+            close_ang.output = (dir.path / "close_ang.png").string();
+            close_ang.views = std::vector<std::string>{"az=100.0001:el=20", "az=100.0002:el=20"};
+            render::PreparedRender prep_close;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(jt_robot, close_ang, prep_close).has_value());
+            REQUIRE(prep_close.views.size() == 2U);
+            CHECK(prep_close.views[0].name == "az100_el20");
+            CHECK(prep_close.views[1].name == "az100_el20_2");
+
+            // Large azimuth formatting in scientific notation must strip '+' so '{view}' file
+            // output stays valid ("az1e06_el20").
+            agent::RenderSceneArgs sci_ang;
+            sci_ang.output = (dir.path / "sci_{view}.png").string();
+            agent::RenderViewSpec sci_v;
+            sci_v.azimuth_deg = 1.0e6F;
+            sci_v.elevation_deg = 20.0F;
+            agent::RenderViewSpec front_v;
+            front_v.preset = "front";
+            sci_ang.view_specs = std::vector<agent::RenderViewSpec>{sci_v, front_v};
+            render::PreparedRender prep_sci;
+            REQUIRE_FALSE(render::prepareRenderRequest(jt_robot, sci_ang, prep_sci).has_value());
+            CHECK(prep_sci.views[0].name == "az1e06_el20");
+
+            // Pole view (el=90) at large coordinates (X=131072) with tight ortho height keeps a
+            // non-degenerate camera basis and reports clipping accurately.
+            auto far_robot = buildRobotChecked(R"(
+                <robot name="far_pole_bot">
+                    <link name="base_link">
+                        <visual>
+                            <origin xyz="131072 0 0" rpy="0 0 0"/>
+                            <geometry><box size="1 1 1"/></geometry>
+                        </visual>
+                    </link>
+                </robot>
+            )");
+            agent::RenderSceneArgs pole_args;
+            pole_args.output = (dir.path / "far_pole.png").string();
+            pole_args.azimuth_deg = 0.0F;
+            pole_args.elevation_deg = 90.0F;
+            pole_args.projection = "ortho";
+            pole_args.ortho_height = 0.1F;
+            pole_args.fail_on_clipping = true;
+            render::PreparedRender prep_pole;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(far_robot, pole_args, prep_pole).has_value());
+            CHECK(prep_pole.views[0].framing.clipped == true);
+        }
+
+        // 5. Portable case-insensitive {view} output aliasing detection ("Hero" vs "hero")
+        //    applies across all platforms.
+        {
+            agent::RenderSceneArgs alias_args;
+            alias_args.output = (dir.path / "alias_{view}.png").string();
+            alias_args.overwrite = true;
+            agent::RenderViewSpec v1;
+            v1.name = "Hero";
+            v1.preset = "front";
+            agent::RenderViewSpec v2;
+            v2.name = "hero";
+            v2.preset = "right";
+            alias_args.view_specs = std::vector<agent::RenderViewSpec>{v1, v2};
+            render::PreparedRender prep_alias;
+            auto alias_err = render::prepareRenderRequest(jt_robot, alias_args, prep_alias);
+            REQUIRE(alias_err.has_value());
+            CHECK(alias_err->error_code == "invalid_argument");
+        }
+
+        // 6. Empty joint focus with tight ortho_height does not report false clipping on
+        //    the synthetic fallback framing cube.
+        {
+            auto empty_jt_robot = buildRobotChecked(R"(
+                <robot name="empty_jt_bot">
+                    <link name="base_link"/>
+                    <link name="empty_child"/>
+                    <joint name="empty_j" type="fixed">
+                        <parent link="base_link"/>
+                        <child link="empty_child"/>
+                        <origin xyz="0.3 0.1 0.2"/>
+                    </joint>
+                </robot>
+            )");
+            agent::RenderSceneArgs ej_args;
+            ej_args.output = (dir.path / "empty_joint.png").string();
+            ej_args.width = 96;
+            ej_args.height = 96;
+            ej_args.explicit_size = true;
+            ej_args.focus_joint = "empty_j";
+            ej_args.projection = "ortho";
+            ej_args.ortho_height = 0.1F;
+            ej_args.supersample = false;
+            const agent::HookResult hr_ej = session.render(empty_jt_robot, ej_args);
+            REQUIRE(hr_ej.ok);
+            const json ej_meta = json::parse(hr_ej.result_json);
+            CHECK(ej_meta["framing"]["clipped"] == false);
+            empty_jt_robot.reset();
+        }
+
+        // 7. Partial multi-file failure still reports the exact already-written path in
+        //    written_paths.
+        {
+            const std::filesystem::path blocker2 = dir.path / "blocked_v2";
+            {
+                std::ofstream f(blocker2);
+                f << "file";
+            }
+            agent::RenderSceneArgs partial_v2;
+            partial_v2.output = (dir.path / "{view}" / "p2.png").string();
+            agent::RenderViewSpec ok_v;
+            ok_v.name = "ok_dir";
+            ok_v.preset = "front";
+            agent::RenderViewSpec bad_v;
+            bad_v.name = "blocked_v2";
+            bad_v.preset = "right";
+            partial_v2.view_specs = std::vector<agent::RenderViewSpec>{ok_v, bad_v};
+            partial_v2.width = 64;
+            partial_v2.height = 64;
+            partial_v2.explicit_size = true;
+            partial_v2.supersample = false;
+            const agent::HookResult hr_p2 = session.render(jt_robot, partial_v2);
+            CHECK_FALSE(hr_p2.ok);
+            CHECK(hr_p2.wrote_files);
+            REQUIRE(hr_p2.written_paths.size() == 1U);
+            CHECK(hr_p2.written_paths[0] == (dir.path / "ok_dir" / "p2.png").string());
+        }
+
+        jt_robot.reset();
+    }
+
     // Unload robot GPU resources before closing the GL context.
     robot.reset();
     session.shutdown();

@@ -4,8 +4,6 @@
 #include <rlgl.h>
 #include <glad.h>
 #include <GLFW/glfw3.h>
-#define RLIGHTS_IMPLEMENTATION
-#include <rlights.h>
 // clang-format on
 
 #include <agent_ipc.h>
@@ -26,6 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <vector>
 
 namespace render {
@@ -34,7 +33,7 @@ namespace {
 
 using json = nlohmann::json;
 
-// Three-point studio lighting rig parameters used by createLightingShader().
+// Default three-point lighting rig parameters used by createLightingShader().
 constexpr float kAmbientLightIntensity = 2.6F;
 const Vector3 kKeyLightDirection = {1.2F, 0.8F, 1.5F};
 const Vector3 kFillLightDirection = {-1.2F, -1.0F, 0.7F};
@@ -42,6 +41,217 @@ const Vector3 kRimLightDirection = {0.3F, -1.2F, -0.6F};
 constexpr Color kKeyLightColor = {195, 195, 195, 255};
 constexpr Color kFillLightColor = {115, 120, 130, 255};
 constexpr Color kRimLightColor = {65, 68, 72, 255};
+
+// Studio four-point balanced lighting rig parameters for high-clarity agent inspection renders.
+constexpr float kStudioAmbientIntensity = 3.8F;
+const Vector3 kStudioKeyDirection = {1.2F, -1.0F, 1.8F};
+const Vector3 kStudioFillDirection = {-1.4F, 1.2F, 1.0F};
+const Vector3 kStudioRimDirection = {-0.8F, -1.4F, 0.8F};
+const Vector3 kStudioBounceDirection = {0.2F, 1.3F, 1.4F};
+constexpr Color kStudioKeyColor = {215, 212, 206, 255};
+constexpr Color kStudioFillColor = {155, 162, 175, 255};
+constexpr Color kStudioRimColor = {135, 140, 148, 255};
+constexpr Color kStudioBounceColor = {100, 104, 112, 255};
+constexpr Color kStudioDefaultBackground = {232, 236, 240, 255};
+
+// Configures the lighting shader's ambient and 4 directional light uniforms for default or studio
+// lighting.
+void applyLightingRig(Shader shader, bool studio) {
+    if (shader.id == 0 || shader.locs == nullptr) return;
+    const float amb = studio ? kStudioAmbientIntensity : kAmbientLightIntensity;
+    const std::array<float, 4> ambient = {amb, amb, amb, 1.0F};
+    SetShaderValue(shader, shader.locs[SHADER_LOC_COLOR_AMBIENT], ambient.data(),
+                   SHADER_UNIFORM_VEC4);
+
+    auto setLight = [&](int idx, bool enabled, Vector3 pos, Color col) {
+        const std::string base = fmt::format("lights[{}]", idx);
+        const int loc_en = GetShaderLocation(shader, (base + ".enabled").c_str());
+        const int loc_type = GetShaderLocation(shader, (base + ".type").c_str());
+        const int loc_pos = GetShaderLocation(shader, (base + ".position").c_str());
+        const int loc_tgt = GetShaderLocation(shader, (base + ".target").c_str());
+        const int loc_col = GetShaderLocation(shader, (base + ".color").c_str());
+        const int en_val = enabled ? 1 : 0;
+        const int type_val = 0;  // LIGHT_DIRECTIONAL in resources/shaders/lighting.fs.
+        const float p[3] = {pos.x, pos.y, pos.z};
+        const float t[3] = {0.0F, 0.0F, 0.0F};
+        const float c[4] = {static_cast<float>(col.r) / 255.0F, static_cast<float>(col.g) / 255.0F,
+                            static_cast<float>(col.b) / 255.0F, static_cast<float>(col.a) / 255.0F};
+        if (loc_en >= 0) SetShaderValue(shader, loc_en, &en_val, SHADER_UNIFORM_INT);
+        if (loc_type >= 0) SetShaderValue(shader, loc_type, &type_val, SHADER_UNIFORM_INT);
+        if (loc_pos >= 0) SetShaderValue(shader, loc_pos, p, SHADER_UNIFORM_VEC3);
+        if (loc_tgt >= 0) SetShaderValue(shader, loc_tgt, t, SHADER_UNIFORM_VEC3);
+        if (loc_col >= 0) SetShaderValue(shader, loc_col, c, SHADER_UNIFORM_VEC4);
+    };
+
+    if (studio) {
+        setLight(0, true, kStudioKeyDirection, kStudioKeyColor);
+        setLight(1, true, kStudioFillDirection, kStudioFillColor);
+        setLight(2, true, kStudioRimDirection, kStudioRimColor);
+        setLight(3, true, kStudioBounceDirection, kStudioBounceColor);
+    } else {
+        setLight(0, true, kKeyLightDirection, kKeyLightColor);
+        setLight(1, true, kFillLightDirection, kFillLightColor);
+        setLight(2, true, kRimLightDirection, kRimLightColor);
+        setLight(3, false, Vector3Zero(), BLACK);
+    }
+}
+
+// RAII guard saving and restoring GL stencil (front/back + clear value), depth-write, culling,
+// blend state, and temporary material for drawGroundShadow().
+struct ScopedShadowGlState {
+    GLboolean stencil_test = GL_FALSE;
+    GLint stencil_clear_value = 0;
+    GLint stencil_func = GL_ALWAYS;
+    GLint stencil_ref = 0;
+    GLint stencil_value_mask = 0xFF;
+    GLint stencil_fail = GL_KEEP;
+    GLint stencil_zfail = GL_KEEP;
+    GLint stencil_zpass = GL_KEEP;
+    GLint stencil_writemask = 0xFF;
+    GLint stencil_back_func = GL_ALWAYS;
+    GLint stencil_back_ref = 0;
+    GLint stencil_back_value_mask = 0xFF;
+    GLint stencil_back_fail = GL_KEEP;
+    GLint stencil_back_zfail = GL_KEEP;
+    GLint stencil_back_zpass = GL_KEEP;
+    GLint stencil_back_writemask = 0xFF;
+    GLboolean depth_writemask = GL_TRUE;
+    GLboolean cull_face = GL_TRUE;
+    GLboolean blend_enabled = GL_FALSE;
+    GLint blend_src_rgb = GL_SRC_ALPHA;
+    GLint blend_dst_rgb = GL_ONE_MINUS_SRC_ALPHA;
+    GLint blend_src_alpha = GL_SRC_ALPHA;
+    GLint blend_dst_alpha = GL_ONE_MINUS_SRC_ALPHA;
+    GLint blend_eq_rgb = GL_FUNC_ADD;
+    GLint blend_eq_alpha = GL_FUNC_ADD;
+    Material shadow_mat{};
+
+    ScopedShadowGlState() {
+        glGetBooleanv(GL_STENCIL_TEST, &stencil_test);
+        glGetIntegerv(GL_STENCIL_CLEAR_VALUE, &stencil_clear_value);
+        glGetIntegerv(GL_STENCIL_FUNC, &stencil_func);
+        glGetIntegerv(GL_STENCIL_REF, &stencil_ref);
+        glGetIntegerv(GL_STENCIL_VALUE_MASK, &stencil_value_mask);
+        glGetIntegerv(GL_STENCIL_FAIL, &stencil_fail);
+        glGetIntegerv(GL_STENCIL_PASS_DEPTH_FAIL, &stencil_zfail);
+        glGetIntegerv(GL_STENCIL_PASS_DEPTH_PASS, &stencil_zpass);
+        glGetIntegerv(GL_STENCIL_WRITEMASK, &stencil_writemask);
+        glGetIntegerv(GL_STENCIL_BACK_FUNC, &stencil_back_func);
+        glGetIntegerv(GL_STENCIL_BACK_REF, &stencil_back_ref);
+        glGetIntegerv(GL_STENCIL_BACK_VALUE_MASK, &stencil_back_value_mask);
+        glGetIntegerv(GL_STENCIL_BACK_FAIL, &stencil_back_fail);
+        glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_FAIL, &stencil_back_zfail);
+        glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_PASS, &stencil_back_zpass);
+        glGetIntegerv(GL_STENCIL_BACK_WRITEMASK, &stencil_back_writemask);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_writemask);
+        glGetBooleanv(GL_CULL_FACE, &cull_face);
+        glGetBooleanv(GL_BLEND, &blend_enabled);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &blend_src_rgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &blend_dst_rgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend_src_alpha);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &blend_dst_alpha);
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &blend_eq_rgb);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blend_eq_alpha);
+    }
+    ~ScopedShadowGlState() {
+        rlDrawRenderBatchActive();
+        if (blend_enabled) {
+            glEnable(GL_BLEND);
+        } else {
+            glDisable(GL_BLEND);
+        }
+        glBlendFuncSeparate(static_cast<GLenum>(blend_src_rgb), static_cast<GLenum>(blend_dst_rgb),
+                            static_cast<GLenum>(blend_src_alpha),
+                            static_cast<GLenum>(blend_dst_alpha));
+        glBlendEquationSeparate(static_cast<GLenum>(blend_eq_rgb),
+                                static_cast<GLenum>(blend_eq_alpha));
+        glStencilMask(0xFF);
+        glClearStencil(0);
+        glClear(GL_STENCIL_BUFFER_BIT);
+        glClearStencil(stencil_clear_value);
+        glStencilFuncSeparate(GL_FRONT, static_cast<GLenum>(stencil_func), stencil_ref,
+                              static_cast<GLuint>(stencil_value_mask));
+        glStencilFuncSeparate(GL_BACK, static_cast<GLenum>(stencil_back_func), stencil_back_ref,
+                              static_cast<GLuint>(stencil_back_value_mask));
+        glStencilOpSeparate(GL_FRONT, static_cast<GLenum>(stencil_fail),
+                            static_cast<GLenum>(stencil_zfail), static_cast<GLenum>(stencil_zpass));
+        glStencilOpSeparate(GL_BACK, static_cast<GLenum>(stencil_back_fail),
+                            static_cast<GLenum>(stencil_back_zfail),
+                            static_cast<GLenum>(stencil_back_zpass));
+        glStencilMaskSeparate(GL_FRONT, static_cast<GLuint>(stencil_writemask));
+        glStencilMaskSeparate(GL_BACK, static_cast<GLuint>(stencil_back_writemask));
+        if (stencil_test) {
+            glEnable(GL_STENCIL_TEST);
+        } else {
+            glDisable(GL_STENCIL_TEST);
+        }
+        if (cull_face) {
+            rlEnableBackfaceCulling();
+        } else {
+            rlDisableBackfaceCulling();
+        }
+        if (depth_writemask) {
+            rlEnableDepthMask();
+        } else {
+            rlDisableDepthMask();
+        }
+        if (shadow_mat.maps != nullptr) {
+            UnloadMaterial(shadow_mat);
+        }
+    }
+};
+
+// Draws a stencil-masked planar shadow of the robot's geometry projected onto z = z_plane along
+// the active key light direction so each ground pixel is darkened at most once.
+void drawGroundShadow(const urdf::Robot& robot, float z_plane, bool studio_lighting,
+                      bool show_visuals, bool show_collisions) {
+    const Vector3 light_dir =
+        Vector3Normalize(studio_lighting ? kStudioKeyDirection : kKeyLightDirection);
+    if (light_dir.z <= 0.05F) return;
+
+    const float kx = -light_dir.x / light_dir.z;
+    const float ky = -light_dir.y / light_dir.z;
+    const Matrix shadow_proj = {
+        1.0F, 0.0F, kx,   -kx * z_plane,      //
+        0.0F, 1.0F, ky,   -ky * z_plane,      //
+        0.0F, 0.0F, 0.0F, z_plane + 0.0005F,  //
+        0.0F, 0.0F, 0.0F, 1.0F,
+    };
+
+    rlDrawRenderBatchActive();
+    ScopedShadowGlState gl_guard;
+    gl_guard.shadow_mat = LoadMaterialDefault();
+    if (gl_guard.shadow_mat.maps == nullptr) return;
+    gl_guard.shadow_mat.maps[MATERIAL_MAP_DIFFUSE].color =
+        studio_lighting ? Color{24, 28, 36, 56} : Color{20, 24, 30, 68};
+
+    rlDisableDepthMask();
+    rlDisableBackfaceCulling();
+    glStencilMask(0xFF);
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+    // Configure GL blending directly after flushing rlgl so raylib's internal blend-mode cache
+    // is never desynchronized and shadows still blend if GL_BLEND was disabled on entry.
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+
+    const bool use_visuals = show_visuals || !show_collisions;
+    robot.forEveryLink([&](const urdf::LinkNodePtr& link) {
+        const auto& models = use_visuals ? link->visual_models : link->collision_models;
+        for (const OwnedModel& om : models) {
+            const Model& m = om.raw();
+            if (m.meshes == nullptr || m.meshCount <= 0) continue;
+            const Matrix proj_mat = MatrixMultiply(m.transform, shadow_proj);
+            for (int i = 0; i < m.meshCount; ++i) {
+                DrawMesh(m.meshes[i], gl_guard.shadow_mat, proj_mat);
+            }
+        }
+    });
+}
 
 // Default ground grid dimensions (meters), grayscale intensities, and world axes length (meters).
 constexpr int kGridSlices = 10;
@@ -69,10 +279,12 @@ struct ScopedNoDepthTest {
 
 // Builds a successful HookResult wrapping a serialized JSON payload.
 agent::HookResult hookOk(const json& payload, bool wrote_files = false,
-                         std::vector<std::string> warnings = {}) {
+                         std::vector<std::string> warnings = {},
+                         std::vector<std::string> written_paths = {}) {
     agent::HookResult hr;
     hr.ok = true;
     hr.wrote_files = wrote_files;
+    hr.written_paths = std::move(written_paths);
     hr.result_json = payload.dump();
     hr.warnings = std::move(warnings);
     return hr;
@@ -80,10 +292,12 @@ agent::HookResult hookOk(const json& payload, bool wrote_files = false,
 
 // Builds a failed HookResult with structured error code, message, and optional field name.
 agent::HookResult hookErr(const std::string& code, const std::string& msg,
-                          const std::string& field = "", bool wrote_files = false) {
+                          const std::string& field = "", bool wrote_files = false,
+                          std::vector<std::string> written_paths = {}) {
     agent::HookResult hr;
     hr.ok = false;
     hr.wrote_files = wrote_files;
+    hr.written_paths = std::move(written_paths);
     hr.error_code = code;
     hr.error_field = field;
     hr.error_message = msg;
@@ -108,13 +322,6 @@ std::string replaceAll(std::string s, const std::string& needle, const std::stri
     return s;
 }
 
-// Returns a copy of s with ASCII letters converted to uppercase.
-std::string toUpperAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return s;
-}
-
 // Move-disabled RAII wrapper around a raylib CPU Image that unloads pixel memory on destruction.
 struct ScopedImage {
     // Owned raylib image buffer (img.data == nullptr when empty).
@@ -131,13 +338,19 @@ struct ScopedImage {
     }
 };
 
-// RAII guard that restores lighting_shader's viewPos uniform on scope exit when restore_pos is set.
+// RAII guard that restores lighting_shader's viewPos uniform (and default lighting rig if studio
+// lighting was applied) on scope exit.
 struct ScopedViewPosGuard {
-    // Shader whose viewPos uniform is restored.
+    // Shader whose viewPos and lighting uniforms are restored.
     Shader shader{};
     // Non-owning pointer to the camera position to restore (nullable for no-op).
     const Vector3* restore_pos = nullptr;
+    // True when studio lighting was applied and must be reset back to default lighting on exit.
+    bool restore_default_lighting = false;
     ~ScopedViewPosGuard() {
+        if (restore_default_lighting) {
+            applyLightingRig(shader, /*studio=*/false);
+        }
         if (!restore_pos) return;
         float pos[3] = {restore_pos->x, restore_pos->y, restore_pos->z};
         SetShaderValue(shader, shader.locs[SHADER_LOC_VECTOR_VIEW], pos, SHADER_UNIFORM_VEC3);
@@ -434,6 +647,19 @@ Vector3 cameraPresetDirection(CameraPreset preset) {
     return Vector3Normalize({1.0F, -1.0F, 1.0F});
 }
 
+Vector3 sphericalViewDirection(float azimuth_deg, float elevation_deg) {
+    constexpr float kPoleEps = 0.001F;
+    const float az = azimuth_deg * DEG2RAD;
+    const float clamped_el = std::clamp(elevation_deg, -90.0F, 90.0F);
+    const float el = clamped_el * DEG2RAD;
+    float ce = std::cos(el);
+    const float se = std::sin(el);
+    if (std::abs(ce) < kPoleEps) {
+        ce = kPoleEps;
+    }
+    return Vector3Normalize({ce * std::cos(az), ce * std::sin(az), se});
+}
+
 SceneFramebuffer::~SceneFramebuffer() { reset(); }
 
 void SceneFramebuffer::ensureSize(int width, int height) {
@@ -583,18 +809,7 @@ bool createLightingShader(Shader& out_shader, std::string& error_out) {
     shader.locs[SHADER_LOC_COLOR_DIFFUSE] = loc_diffuse;
     shader.locs[SHADER_LOC_COLOR_AMBIENT] = loc_ambient;
 
-    const std::array<float, 4> ambient = {kAmbientLightIntensity, kAmbientLightIntensity,
-                                          kAmbientLightIntensity, 1.0F};
-    SetShaderValue(shader, shader.locs[SHADER_LOC_COLOR_AMBIENT], ambient.data(),
-                   SHADER_UNIFORM_VEC4);
-
-    // Reset rlights' global counter so repeated shader creations (e.g. headless sessions) bind
-    // three-point studio lights consistently (key + fill + rim).
-    lightsCount = 0;
-    (void)CreateLight(LIGHT_DIRECTIONAL, kKeyLightDirection, Vector3Zero(), kKeyLightColor, shader);
-    (void)CreateLight(LIGHT_DIRECTIONAL, kFillLightDirection, Vector3Zero(), kFillLightColor,
-                      shader);
-    (void)CreateLight(LIGHT_DIRECTIONAL, kRimLightDirection, Vector3Zero(), kRimLightColor, shader);
+    applyLightingRig(shader, /*studio=*/false);
     out_shader = shader;
     return true;
 }
@@ -712,6 +927,10 @@ void renderScene(const urdf::RobotPtr& robot, Shader lighting_shader,
     }
 
     if (robot) {
+        if (params.ground_shadow) {
+            drawGroundShadow(*robot, params.ground_shadow_z, params.studio_lighting,
+                             params.show_visuals, params.show_collisions);
+        }
         urdf::Robot::DrawOptions draw_opts;
         draw_opts.show_visuals = params.show_visuals;
         draw_opts.xray_visuals = params.xray_visuals;
@@ -734,17 +953,306 @@ void renderScene(const urdf::RobotPtr& robot, Shader lighting_shader,
     EndMode3D();
 }
 
+namespace {
+
+// Parses a compact angle view token of the form "az=<deg>:el=<deg>" (or "el=<deg>:az=<deg>").
+bool parseCompactAngleView(const std::string& token, float& az_out, float& el_out) {
+    const size_t colon = token.find(':');
+    if (colon == std::string::npos || token.find(':', colon + 1) != std::string::npos) {
+        return false;
+    }
+    auto parsePart = [](const std::string& part, std::string& key_out, float& val_out) -> bool {
+        const size_t eq = part.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= part.size()) return false;
+        key_out = part.substr(0, eq);
+        std::transform(key_out.begin(), key_out.end(), key_out.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::istringstream iss(part.substr(eq + 1));
+        iss.imbue(std::locale::classic());
+        double d = 0.0;
+        char extra = '\0';
+        if (!(iss >> d) || (iss >> extra) || !std::isfinite(d) ||
+            std::abs(d) > static_cast<double>(FLT_MAX)) {
+            return false;
+        }
+        val_out = static_cast<float>(d);
+        return true;
+    };
+    std::string k0;
+    std::string k1;
+    float v0 = 0.0F;
+    float v1 = 0.0F;
+    if (!parsePart(token.substr(0, colon), k0, v0) || !parsePart(token.substr(colon + 1), k1, v1)) {
+        return false;
+    }
+    if (k0 == "az" && k1 == "el") {
+        az_out = v0;
+        el_out = v1;
+    } else if (k0 == "el" && k1 == "az") {
+        el_out = v0;
+        az_out = v1;
+    } else {
+        return false;
+    }
+    return el_out >= -90.0F && el_out <= 90.0F;
+}
+
+// Maximum byte length permitted for a custom view name in render requests.
+constexpr size_t kMaxCustomViewNameBytes = 64;
+
+// Formats a filesystem-safe, readable view token for a spherical (azimuth, elevation) view.
+std::string formatAngleViewName(float az_deg, float el_deg) {
+    auto fmtNum = [](float v) {
+        if (v == 0.0F) v = 0.0F;  // Normalize -0.0f.
+        std::string s = fmt::format("{:.6g}", v);
+        // Strip '+' from scientific exponents (e.g. 1e+06 -> 1e06) so the token always satisfies
+        // isSafeViewFileToken().
+        s.erase(std::remove(s.begin(), s.end(), '+'), s.end());
+        return s;
+    };
+    return fmt::format("az{}_el{}", fmtNum(az_deg), fmtNum(el_deg));
+}
+
+// Returns true when name is 1..64 printable ASCII bytes (preventing empty headers and
+// cross-platform Unicode filename aliasing).
+bool isValidViewDisplayName(const std::string& name) {
+    if (name.empty() || name.size() > kMaxCustomViewNameBytes) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+// Returns true when name is a portable ASCII filename token safe to substitute into '{view}'.
+bool isSafeViewFileToken(const std::string& name) {
+    if (!isValidViewDisplayName(name) || name == "." || name == ".." ||
+        name.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : name) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Returns a copy of s with ASCII uppercase converted to lowercase for portable case-insensitive
+// multi-view output collision checks across all platforms.
+std::string toLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+// Draws an uppercased ASCII contact-sheet header label clipped strictly inside
+// [x, x + max_width_px) x [y, y + max_height_px), truncating with "..." using the exact rendered
+// ImageTextEx pixel width so labels never bleed across tile boundaries.
+void drawContactSheetLabel(Image& sheet, const std::string& raw_name, int x, int y, int font_size,
+                           int max_width_px, int max_height_px, Color color) {
+    if (max_width_px <= 0 || max_height_px <= 0) return;
+    std::string label;
+    label.reserve(std::min(raw_name.size(), kMaxCustomViewNameBytes));
+    for (unsigned char c : raw_name) {
+        if (label.size() >= kMaxCustomViewNameBytes) break;
+        if (c >= 0x20 && c <= 0x7E) {
+            label.push_back(static_cast<char>(std::toupper(c)));
+        }
+    }
+    if (label.empty()) return;
+
+    const Font font = GetFontDefault();
+    const float fsize = static_cast<float>(font_size);
+    ScopedImage text_img;
+    text_img.reset(ImageTextEx(font, label.c_str(), fsize, 1.0F, color));
+    if (text_img.img.data == nullptr) return;
+    if (text_img.img.width > max_width_px) {
+        // Estimate a close starting prefix from the rendered ratio, then refine against the exact
+        // ImageTextEx width so we never iterate through every single character.
+        ScopedImage ellipsis_img;
+        ellipsis_img.reset(ImageTextEx(font, "...", fsize, 1.0F, color));
+        const bool use_ellipsis =
+            (ellipsis_img.img.data != nullptr && ellipsis_img.img.width <= max_width_px);
+        const int target_w =
+            use_ellipsis ? std::max(0, max_width_px - ellipsis_img.img.width) : max_width_px;
+        size_t keep = std::min<size_t>(
+            label.size(), static_cast<size_t>((static_cast<double>(label.size()) * target_w) /
+                                              std::max(1, text_img.img.width)) +
+                              2);
+        while (keep > 0) {
+            const std::string cand =
+                use_ellipsis ? (label.substr(0, keep) + "...") : label.substr(0, keep);
+            text_img.reset(ImageTextEx(font, cand.c_str(), fsize, 1.0F, color));
+            if (text_img.img.data != nullptr && text_img.img.width <= max_width_px) {
+                break;
+            }
+            --keep;
+        }
+        if (keep == 0) {
+            if (!use_ellipsis) return;
+            text_img.reset(ImageTextEx(font, "...", fsize, 1.0F, color));
+        }
+    }
+    if (text_img.img.data == nullptr || text_img.img.width <= 0 || text_img.img.height <= 0) {
+        return;
+    }
+    const int draw_w = std::min(text_img.img.width, max_width_px);
+    const int draw_h = std::min(text_img.img.height, max_height_px);
+    const Rectangle src_rec{0.0F, 0.0F, static_cast<float>(draw_w), static_cast<float>(draw_h)};
+    const Rectangle dst_rec{static_cast<float>(x), static_cast<float>(y),
+                            static_cast<float>(draw_w), static_cast<float>(draw_h)};
+    ImageDraw(&sheet, text_img.img, src_rec, dst_rec, WHITE);
+}
+
+// Resolves args.view_specs or args.views into a normalized vector of RenderViewSpec entries.
+// Returns false on any invalid view spec and populates error_out.
+bool resolveMultiViewSpecs(const agent::RenderSceneArgs& args,
+                           std::vector<agent::RenderViewSpec>& out_specs, std::string& error_out) {
+    out_specs.clear();
+    if (!args.view_specs && !args.views) return true;
+
+    constexpr size_t kMaxViews = 12;
+    std::vector<agent::RenderViewSpec> raw_specs;
+    if (args.view_specs) {
+        raw_specs = *args.view_specs;
+    } else {
+        raw_specs.reserve(args.views->size());
+        for (const std::string& s : *args.views) {
+            agent::RenderViewSpec spec;
+            spec.preset = s;
+            raw_specs.push_back(std::move(spec));
+        }
+    }
+
+    if (raw_specs.empty()) {
+        error_out = "'views' must be a non-empty array of view names or view specs.";
+        return false;
+    }
+    if (raw_specs.size() > kMaxViews) {
+        error_out = fmt::format("'views' supports at most {} views.", kMaxViews);
+        return false;
+    }
+
+    std::set<std::string> seen;
+    out_specs.reserve(raw_specs.size());
+    for (size_t i = 0; i < raw_specs.size(); ++i) {
+        agent::RenderViewSpec spec = std::move(raw_specs[i]);
+        const bool explicit_name = !spec.name.empty();
+        if (explicit_name && !isValidViewDisplayName(spec.name)) {
+            error_out = fmt::format("views[{}].name must be 1..{} printable ASCII bytes.", i,
+                                    kMaxCustomViewNameBytes);
+            return false;
+        }
+        const bool has_preset = !spec.preset.empty();
+        const bool has_angles = spec.azimuth_deg.has_value() || spec.elevation_deg.has_value();
+        const bool has_eye = spec.eye.has_value();
+        const int mode_count = (has_preset ? 1 : 0) + (has_angles ? 1 : 0) + (has_eye ? 1 : 0);
+        if (mode_count != 1) {
+            error_out = fmt::format(
+                "views[{}] must specify exactly one of preset 'view', 'azimuth_deg'/"
+                "'elevation_deg', or 'eye'.",
+                i);
+            return false;
+        }
+        if (spec.target && !has_eye) {
+            error_out = fmt::format("views[{}]: 'target' requires 'eye'.", i);
+            return false;
+        }
+        if (spec.auto_fit && !has_eye) {
+            error_out = fmt::format("views[{}]: 'auto_fit' requires 'eye'.", i);
+            return false;
+        }
+        bool auto_angle_name = false;
+        if (has_preset) {
+            if (!parseCameraPreset(spec.preset).has_value()) {
+                float az = 0.0F;
+                float el = 0.0F;
+                if (!parseCompactAngleView(spec.preset, az, el)) {
+                    error_out = fmt::format(
+                        "Unknown view preset '{}' in 'views'. Use iso, front, back, left, right, "
+                        "top, bottom, or 'az=<deg>:el=<deg>'.",
+                        spec.preset);
+                    return false;
+                }
+                spec.azimuth_deg = az;
+                spec.elevation_deg = el;
+                if (spec.name.empty()) {
+                    spec.name = formatAngleViewName(az, el);
+                    auto_angle_name = true;
+                }
+                spec.preset.clear();
+            } else if (spec.name.empty()) {
+                spec.name = spec.preset;
+            }
+        } else if (has_angles) {
+            const float az = spec.azimuth_deg.value_or(0.0F);
+            const float el = spec.elevation_deg.value_or(0.0F);
+            if (!std::isfinite(az) || !std::isfinite(el) || el < -90.0F || el > 90.0F) {
+                error_out = fmt::format(
+                    "views[{}]: 'azimuth_deg' must be finite and 'elevation_deg' must be in "
+                    "[-90, 90].",
+                    i);
+                return false;
+            }
+            spec.azimuth_deg = az;
+            spec.elevation_deg = el;
+            if (spec.name.empty()) {
+                spec.name = formatAngleViewName(az, el);
+                auto_angle_name = true;
+            }
+        } else if (spec.name.empty()) {
+            spec.name = fmt::format("custom_{}", i);
+        }
+        // Disambiguate auto-generated angle names when distinct angles format identically, while
+        // still rejecting duplicate presets or duplicate caller-supplied names.
+        if (auto_angle_name && seen.count(spec.name) > 0) {
+            bool duplicate_same_angles = false;
+            for (const auto& prev : out_specs) {
+                if (prev.azimuth_deg && prev.elevation_deg &&
+                    *prev.azimuth_deg == *spec.azimuth_deg &&
+                    *prev.elevation_deg == *spec.elevation_deg) {
+                    duplicate_same_angles = true;
+                    break;
+                }
+            }
+            if (!duplicate_same_angles) {
+                const std::string base = spec.name;
+                for (int suffix = 2;; ++suffix) {
+                    const std::string cand = fmt::format("{}_{}", base, suffix);
+                    if (seen.count(cand) == 0) {
+                        spec.name = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!seen.insert(spec.name).second) {
+            error_out = fmt::format("Duplicate view name '{}' in 'views'.", spec.name);
+            return false;
+        }
+        out_specs.push_back(std::move(spec));
+    }
+    return true;
+}
+
+}  // namespace
+
 std::vector<std::string> expandRenderOutputPaths(const agent::RenderSceneArgs& args) {
-    if (!args.views || args.views->empty() || args.output.find("{view}") == std::string::npos) {
+    if ((!args.views && !args.view_specs) || args.output.find("{view}") == std::string::npos) {
         return {args.output};
     }
+    std::vector<agent::RenderViewSpec> specs;
+    std::string err;
+    if (!resolveMultiViewSpecs(args, specs, err) || specs.empty()) {
+        return {};
+    }
     std::vector<std::string> paths;
-    paths.reserve(args.views->size());
-    for (const std::string& v : *args.views) {
-        if (!parseCameraPreset(v).has_value()) {
+    paths.reserve(specs.size());
+    for (const auto& s : specs) {
+        if (!isSafeViewFileToken(s.name)) {
             return {};
         }
-        paths.push_back(replaceAll(args.output, "{view}", v));
+        paths.push_back(replaceAll(args.output, "{view}", s.name));
     }
     return paths;
 }
@@ -868,10 +1376,9 @@ void forEachCylinderPerspectivePoint(const FramingSamples::WorldCylinder& cyl, V
     }
 }
 
-// Collects tight per-geometry framing samples from links matching focus_link and active overlays
-// (including self-collision highlighted links' collision geometry).
-FramingSamples collectFramingSamples(const urdf::Robot& robot,
-                                     const std::optional<std::string>& focus_link,
+// Collects tight per-geometry framing samples from links matching filter_link (or all links when
+// null) and active overlays (including self-collision highlighted links' collision geometry).
+FramingSamples collectFramingSamples(const urdf::Robot& robot, const urdf::LinkNode* filter_link,
                                      bool show_visuals, bool show_collisions,
                                      const std::set<const urdf::LinkNode*>* colliding_links) {
     FramingSamples out;
@@ -953,7 +1460,7 @@ FramingSamples collectFramingSamples(const urdf::Robot& robot,
     };
 
     robot.forEveryLink([&](const urdf::LinkNodePtr& link) {
-        if (focus_link && link->link.name != *focus_link) return;
+        if (filter_link != nullptr && link.get() != filter_link) return;
         if (use_vis) {
             for (size_t i = 0; i < link->link.visual.size(); ++i) {
                 addGeom(link->link.visual[i].geometry, link->link.visual[i].origin,
@@ -1039,16 +1546,32 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
     FramingReport rep;
     if (samples.empty()) return rep;
 
-    const Vector3 forward = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-    const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, cam.up));
+    const Vector3 forward_raw = Vector3Subtract(cam.target, cam.position);
+    const float forward_len = Vector3Length(forward_raw);
+    if (!std::isfinite(forward_len) || forward_len <= 1e-6F) {
+        rep.clipped_edges.emplace_back("unprojectable");
+        rep.clipped = true;
+        return rep;
+    }
+    const Vector3 forward = Vector3Scale(forward_raw, 1.0F / forward_len);
+    const Vector3 right_raw = Vector3CrossProduct(forward, cam.up);
+    const float right_len = Vector3Length(right_raw);
+    if (!std::isfinite(right_len) || right_len <= 1e-6F) {
+        rep.clipped_edges.emplace_back("unprojectable");
+        rep.clipped = true;
+        return rep;
+    }
+    const Vector3 right = Vector3Scale(right_raw, 1.0F / right_len);
     const Vector3 cam_up = Vector3CrossProduct(right, forward);
 
     bool any_projected = false;
     bool clipped_near = false;
     bool clipped_far = false;
-    const float tan_half_fov = std::tan((cam.fovy * DEG2RAD) * 0.5F);
-    const float ortho_half_h = cam.fovy * 0.5F;
-    const float ortho_half_w = ortho_half_h * aspect;
+    const double aspect_d = static_cast<double>(aspect);
+    const double tan_half_fov = std::tan((static_cast<double>(cam.fovy) * DEG2RAD) * 0.5);
+    const double ortho_half_h = static_cast<double>(cam.fovy) * 0.5;
+    const double ortho_half_w = ortho_half_h * aspect_d;
+    constexpr double kMinHalfExtent = 1e-12;
 
     auto expandUv = [&](float u0, float u1, float v0, float v1) {
         if (!any_projected) {
@@ -1067,23 +1590,24 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
 
     auto projectPoint = [&](const Vector3& pt) {
         const Vector3 rel = Vector3Subtract(pt, cam.position);
-        const float x_cam = Vector3DotProduct(rel, right);
-        const float y_cam = Vector3DotProduct(rel, cam_up);
-        const float z_cam = Vector3DotProduct(rel, forward);
-        if (static_cast<double>(z_cam) <= near_clip) {
+        const double x_cam = static_cast<double>(Vector3DotProduct(rel, right));
+        const double y_cam = static_cast<double>(Vector3DotProduct(rel, cam_up));
+        const double z_cam = static_cast<double>(Vector3DotProduct(rel, forward));
+        if (z_cam <= near_clip) {
             clipped_near = true;
             return;
         }
-        if (static_cast<double>(z_cam) >= far_clip) {
+        if (z_cam >= far_clip) {
             clipped_far = true;
         }
-        const float half_h =
+        const double half_h =
             (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_h : (z_cam * tan_half_fov);
-        const float half_w =
-            (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_w : (half_h * aspect);
-        if (half_h <= 1e-6F || half_w <= 1e-6F) return;
-        const float su = 0.5F + 0.5F * (x_cam / half_w);
-        const float sv = 0.5F - 0.5F * (y_cam / half_h);
+        const double half_w =
+            (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_w : (half_h * aspect_d);
+        if (half_h <= kMinHalfExtent || half_w <= kMinHalfExtent) return;
+        const float su = static_cast<float>(0.5 + 0.5 * (x_cam / half_w));
+        const float sv = static_cast<float>(0.5 - 0.5 * (y_cam / half_h));
+        if (!std::isfinite(su) || !std::isfinite(sv)) return;
         expandUv(su, su, sv, sv);
     };
 
@@ -1107,11 +1631,15 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
             if (zc + rz >= far_clip) {
                 clipped_far = true;
             }
-            if (ortho_half_h <= 1e-6F || ortho_half_w <= 1e-6F) continue;
+            if (ortho_half_h <= kMinHalfExtent || ortho_half_w <= kMinHalfExtent) continue;
             const float u0 = static_cast<float>(0.5 + 0.5 * ((xc - rx) / ortho_half_w));
             const float u1 = static_cast<float>(0.5 + 0.5 * ((xc + rx) / ortho_half_w));
             const float v0 = static_cast<float>(0.5 - 0.5 * ((yc + ry) / ortho_half_h));
             const float v1 = static_cast<float>(0.5 - 0.5 * ((yc - ry) / ortho_half_h));
+            if (!std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(v0) ||
+                !std::isfinite(v1)) {
+                continue;
+            }
             expandUv(u0, u1, v0, v1);
         } else {
             forEachCylinderPerspectivePoint(cyl, right, cam_up, projectPoint);
@@ -1132,16 +1660,20 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
             clipped_far = true;
         }
         if (cam.projection == CAMERA_ORTHOGRAPHIC) {
-            if (ortho_half_h <= 1e-6F || ortho_half_w <= 1e-6F) continue;
+            if (ortho_half_h <= kMinHalfExtent || ortho_half_w <= kMinHalfExtent) continue;
             const float u0 = static_cast<float>(0.5 + 0.5 * ((xc - r) / ortho_half_w));
             const float u1 = static_cast<float>(0.5 + 0.5 * ((xc + r) / ortho_half_w));
             const float v0 = static_cast<float>(0.5 - 0.5 * ((yc + r) / ortho_half_h));
             const float v1 = static_cast<float>(0.5 - 0.5 * ((yc - r) / ortho_half_h));
+            if (!std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(v0) ||
+                !std::isfinite(v1)) {
+                continue;
+            }
             expandUv(u0, u1, v0, v1);
         } else {
-            const double th_y = static_cast<double>(tan_half_fov);
-            const double th_x = th_y * static_cast<double>(aspect);
-            if (th_y <= 1e-6 || th_x <= 1e-6) continue;
+            const double th_y = tan_half_fov;
+            const double th_x = th_y * aspect_d;
+            if (th_y <= kMinHalfExtent || th_x <= kMinHalfExtent) continue;
             // Computes the exact tangent slopes x/z (or y/z) of the two lines from the origin
             // tangent to a 2D circle at (c, z) with radius rad; requires the sphere to lie
             // strictly in front of the camera plane (z > rad) and outside the camera origin.
@@ -1165,7 +1697,10 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
                 const float u1 = static_cast<float>(0.5 + 0.5 * (tx1 / th_x));
                 const float v0 = static_cast<float>(0.5 - 0.5 * (ty1 / th_y));
                 const float v1 = static_cast<float>(0.5 - 0.5 * (ty0 / th_y));
-                expandUv(u0, u1, v0, v1);
+                if (std::isfinite(u0) && std::isfinite(u1) && std::isfinite(v0) &&
+                    std::isfinite(v1)) {
+                    expandUv(u0, u1, v0, v1);
+                }
             }
         }
     }
@@ -1181,28 +1716,43 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
     }
     if (clipped_near) rep.clipped_edges.emplace_back("near");
     if (clipped_far) rep.clipped_edges.emplace_back("far");
+    if (!rep.valid) {
+        // Non-empty scene could not be projected (e.g. degenerate extreme scale): never certify it
+        // as unclipped.
+        rep.clipped_edges.emplace_back("unprojectable");
+    }
     rep.clipped = !rep.clipped_edges.empty();
     return rep;
 }
 
-// Validates that all output paths end with .png, do not alias each other, are not directories,
-// and obey the overwrite flag.
+// Validates that all output paths end with .png, do not alias each other (including case-folded
+// collisions on case-insensitive platforms), are not directories, and obey the overwrite flag.
 std::optional<agent::HookResult> validateRenderOutputPaths(
     const std::vector<std::string>& output_paths, bool overwrite) {
+    auto normalizedForCollision = [](const std::string& p) -> std::string {
+        std::error_code ec;
+        std::filesystem::path fp = std::filesystem::absolute(std::filesystem::path(p), ec);
+        std::string norm = (ec ? std::filesystem::path(p) : fp).lexically_normal().string();
+        return toLowerAscii(std::move(norm));
+    };
+    std::vector<std::string> norm_paths;
+    norm_paths.reserve(output_paths.size());
     for (size_t i = 0; i < output_paths.size(); ++i) {
         const std::string& p = output_paths[i];
         if (!hasPngExtension(p)) {
             return hookErr("invalid_argument", "Render 'output' must have a .png extension.",
                            "output");
         }
+        const std::string norm_p = normalizedForCollision(p);
         for (size_t j = 0; j < i; ++j) {
-            if (editor::pathsReferToSameFile(output_paths[j], p)) {
+            if (editor::pathsReferToSameFile(output_paths[j], p) || norm_paths[j] == norm_p) {
                 return hookErr(
                     "invalid_argument",
                     fmt::format("Multiple views resolve to the same output path '{}'.", p),
                     "output");
             }
         }
+        norm_paths.push_back(norm_p);
         std::error_code ec;
         const bool out_exists = std::filesystem::exists(p, ec);
         if (ec) {
@@ -1235,8 +1785,12 @@ std::optional<agent::HookResult> configureRenderOverlays(const urdf::Robot& robo
                                                          PreparedRender& out) {
     out.opts = SceneRenderParams{};
     out.opts.show_collisions = false;
+    out.opts.studio_lighting = (args.lighting == "studio");
+    out.opts.ground_shadow = args.ground_shadow;
     if (args.background) {
         out.opts.background = *args.background;
+    } else if (out.opts.studio_lighting) {
+        out.opts.background = kStudioDefaultBackground;
     }
     out.highlight_self_collisions = false;
     out.colliding_links.clear();
@@ -1305,8 +1859,40 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
     if (args.fov_deg && args.projection != "persp") {
         return hookErr("invalid_argument", "'fov_deg' requires perspective projection.", "fov_deg");
     }
+    if (args.lighting != "default" && args.lighting != "studio") {
+        return hookErr("invalid_argument", "'lighting' must be 'default' or 'studio'.", "lighting");
+    }
+    if (args.focus_link && args.focus_joint) {
+        return hookErr("invalid_argument", "'focus' and 'focus_joint' cannot both be specified.",
+                       "focus_joint");
+    }
+    const bool has_angles = args.azimuth_deg.has_value() || args.elevation_deg.has_value();
+    if (has_angles) {
+        const float az = args.azimuth_deg.value_or(0.0F);
+        const float el = args.elevation_deg.value_or(0.0F);
+        if (!std::isfinite(az)) {
+            return hookErr("invalid_argument", "'azimuth_deg' must be a finite number.",
+                           "azimuth_deg");
+        }
+        if (!std::isfinite(el) || el < -90.0F || el > 90.0F) {
+            return hookErr("invalid_argument", "'elevation_deg' must be in [-90, 90] degrees.",
+                           "elevation_deg");
+        }
+        if (args.eye) {
+            return hookErr("invalid_argument",
+                           "'azimuth_deg'/'elevation_deg' cannot be combined with 'eye'.",
+                           "azimuth_deg");
+        }
+        if (args.explicit_view) {
+            return hookErr("invalid_argument",
+                           "'azimuth_deg'/'elevation_deg' cannot be combined with 'view'.", "view");
+        }
+    }
     if (args.target && !args.eye) {
         return hookErr("invalid_argument", "'target' requires 'eye'.", "target");
+    }
+    if (args.auto_fit && !args.eye) {
+        return hookErr("invalid_argument", "'auto_fit' requires 'eye'.", "auto_fit");
     }
     if (args.explicit_view && args.eye) {
         return hookErr("invalid_argument", "'view' cannot be combined with 'eye'.", "view");
@@ -1318,40 +1904,40 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
     out.grid_rows = 1;
     out.tile_width = args.width;
     out.tile_height = args.height;
+    out.label_bar_height = 0;
+    out.render_tile_height = args.height;
     out.mode = RenderMode::kSingle;
 
-    std::vector<std::pair<std::string, CameraPreset>> requested_presets;
-    if (args.views) {
-        if (args.views->empty()) {
-            return hookErr("invalid_argument", "'views' must be a non-empty array of view names.",
-                           "views");
-        }
+    std::vector<agent::RenderViewSpec> requested_views;
+    const bool is_multi_view = args.views.has_value() || args.view_specs.has_value();
+    if (is_multi_view) {
         if (args.eye) {
             return hookErr("invalid_argument", "'views' cannot be combined with 'eye'.", "views");
+        }
+        if (has_angles) {
+            return hookErr(
+                "invalid_argument",
+                "'views' cannot be combined with top-level 'azimuth_deg'/'elevation_deg'.",
+                "views");
         }
         if (args.explicit_view) {
             return hookErr("invalid_argument", "'views' cannot be combined with 'view'.", "views");
         }
-        std::set<std::string> seen;
-        requested_presets.reserve(args.views->size());
-        for (const std::string& name : *args.views) {
-            const auto preset = parseCameraPreset(name);
-            if (!preset) {
-                return hookErr("invalid_argument",
-                               fmt::format("Unknown view preset '{}' in 'views'. Use iso, front, "
-                                           "back, left, right, top, or bottom.",
-                                           name),
-                               "views");
-            }
-            if (!seen.insert(name).second) {
-                return hookErr("invalid_argument",
-                               fmt::format("Duplicate view preset '{}' in 'views'.", name),
-                               "views");
-            }
-            requested_presets.emplace_back(name, *preset);
+        std::string view_err;
+        if (!resolveMultiViewSpecs(args, requested_views, view_err)) {
+            return hookErr("invalid_argument", view_err, "views");
         }
 
         if (args.output.find("{view}") != std::string::npos) {
+            for (const auto& spec : requested_views) {
+                if (!isSafeViewFileToken(spec.name)) {
+                    return hookErr("invalid_argument",
+                                   fmt::format("View name '{}' is not a valid filename token for "
+                                               "'{{view}}' output.",
+                                               spec.name),
+                                   "views");
+                }
+            }
             out.mode = RenderMode::kFiles;
         } else {
             out.mode = RenderMode::kContactSheet;
@@ -1359,7 +1945,7 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                 out.tile_width = 640;
                 out.tile_height = 480;
             }
-            const int n = static_cast<int>(requested_presets.size());
+            const int n = static_cast<int>(requested_views.size());
             out.grid_cols = (n <= 3) ? n : (n <= 4 ? 2 : (n <= 6 ? 3 : 4));
             out.grid_rows = (n + out.grid_cols - 1) / out.grid_cols;
             const int sheet_w = out.grid_cols * out.tile_width;
@@ -1373,11 +1959,17 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                                 sheet_w, sheet_h, agent::kMaxRenderDim, agent::kMaxRenderDim),
                     "width");
             }
+            if (args.show_labels) {
+                const int font_size = std::clamp(out.tile_height / 24, 10, 22);
+                const int pad_y = std::max(2, font_size / 5);
+                out.label_bar_height = font_size + 2 * pad_y;
+            }
+            out.render_tile_height = out.tile_height - out.label_bar_height;
         }
     }
 
-    const bool can_ssaa =
-        (out.tile_width * 2 <= agent::kMaxRenderDim && out.tile_height * 2 <= agent::kMaxRenderDim);
+    const bool can_ssaa = (out.tile_width * 2 <= agent::kMaxRenderDim &&
+                           out.render_tile_height * 2 <= agent::kMaxRenderDim);
     if (args.supersample.has_value()) {
         if (*args.supersample && !can_ssaa) {
             return hookErr(
@@ -1401,18 +1993,63 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return err;
     }
 
+    const urdf::LinkNode* filter_link = nullptr;
+    std::optional<Vector3> joint_focus_origin;
     if (args.focus_link) {
         auto focus_res = ops::findLinkStrict(*robot, *args.focus_link);
         if (!focus_res.ok || !focus_res.value) {
             return hookErr(focus_res.error.code, focus_res.error.message, "focus");
         }
+        filter_link = focus_res.value->get();
+    } else if (args.focus_joint) {
+        auto j_res = ops::findJointStrict(*robot, *args.focus_joint);
+        if (!j_res.ok || !j_res.value) {
+            return hookErr(j_res.error.code, j_res.error.message, "focus_joint");
+        }
+        auto j_tf = ops::getJointTransform(*robot, *args.focus_joint);
+        if (!j_tf.ok || !j_tf.value) {
+            return hookErr(j_tf.error.code, j_tf.error.message, "focus_joint");
+        }
+        joint_focus_origin = j_tf.value->xyz;
+        filter_link = (*j_res.value)->child.get();
     }
-    const FramingSamples samples = collectFramingSamples(
-        *robot, args.focus_link, out.opts.show_visuals, out.opts.show_collisions,
-        out.highlight_self_collisions ? &out.colliding_links : nullptr);
-    const ops::BoundsInfo bounds = framingSamplesBounds(samples);
+    FramingSamples samples =
+        collectFramingSamples(*robot, filter_link, out.opts.show_visuals, out.opts.show_collisions,
+                              out.highlight_self_collisions ? &out.colliding_links : nullptr);
+    // Keep synthetic joint-focus fallback framing bounds separate from `samples` so clipping
+    // diagnostics only evaluate real geometry (plus the joint pivot point itself).
+    const bool joint_needs_fallback_box = joint_focus_origin.has_value() && samples.empty();
+    if (joint_focus_origin) {
+        samples.points.push_back(*joint_focus_origin);
+    }
+    FramingSamples fit_samples = samples;
+    if (joint_needs_fallback_box) {
+        constexpr float kJointFallbackHalf = 0.15F;
+        const float signs[2] = {-kJointFallbackHalf, kJointFallbackHalf};
+        for (float dx : signs) {
+            for (float dy : signs) {
+                for (float dz : signs) {
+                    fit_samples.points.push_back({joint_focus_origin->x + dx,
+                                                  joint_focus_origin->y + dy,
+                                                  joint_focus_origin->z + dz});
+                }
+            }
+        }
+    }
+    const ops::BoundsInfo bounds = framingSamplesBounds(fit_samples);
     if (samples.overflowed || (!samples.empty() && !bounds.valid)) {
         return hookErr("invalid_argument", "Framed scene bounds overflow finite float range.");
+    }
+    if (out.opts.ground_shadow) {
+        if (filter_link == nullptr) {
+            out.opts.ground_shadow_z = bounds.valid ? std::min(0.0F, bounds.min_pt.z) : 0.0F;
+        } else {
+            const auto full_bounds = ops::computeBounds(*robot);
+            out.opts.ground_shadow_z =
+                (full_bounds.ok && full_bounds.value && full_bounds.value->valid)
+                    ? std::min(0.0F, full_bounds.value->min_pt.z)
+                    : 0.0F;
+        }
     }
     out.skipped_bounds_geometries = samples.skipped_geometries;
     if (out.skipped_bounds_geometries > 0) {
@@ -1433,43 +2070,45 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         if (args.ortho_height) {
             out.warnings.push_back(
                 "'margin' is ignored when explicit 'ortho_height' is specified.");
-        } else if (args.eye && proj_mode == CAMERA_PERSPECTIVE) {
+        } else if (args.eye && !args.auto_fit && proj_mode == CAMERA_PERSPECTIVE) {
             out.warnings.push_back(
-                "'margin' is ignored when explicit 'eye' is specified in perspective projection.");
+                "'margin' is ignored when explicit 'eye' is specified in perspective projection "
+                "(pass auto_fit=true to fit distance from margin).");
         }
     }
-    const Vector3 center = bounds.valid ? bounds.center : Vector3Zero();
-    const float aspect =
-        static_cast<float>(out.tile_width) / static_cast<float>(std::max(out.tile_height, 1));
+    const Vector3 center =
+        joint_focus_origin ? *joint_focus_origin : (bounds.valid ? bounds.center : Vector3Zero());
+    const float aspect = static_cast<float>(out.tile_width) /
+                         static_cast<float>(std::max(out.render_tile_height, 1));
     const float fill = std::clamp(1.0F - 2.0F * args.margin, 0.1F, 1.0F);
     const float persp_fov = args.fov_deg.value_or(45.0F);
     const Vector3 world_up{0.0F, 0.0F, 1.0F};
 
-    auto projectedExtents = [&](const Vector3& view_dir, float& half_w, float& half_h,
-                                float& half_d) {
+    auto projectedExtents = [&](const Vector3& view_dir, const Vector3& ref_center, float& half_w,
+                                float& half_h, float& half_d) {
         const Vector3 right = Vector3Normalize(Vector3CrossProduct(view_dir, world_up));
         const Vector3 cam_up = Vector3CrossProduct(right, view_dir);
         half_w = 0.0F;
         half_h = 0.0F;
         half_d = 0.0F;
-        if (samples.empty()) {
+        if (fit_samples.empty()) {
             half_w = half_h = half_d = 0.5F;
             return;
         }
-        for (const Vector3& pt : samples.points) {
-            const Vector3 d = Vector3Subtract(pt, center);
+        for (const Vector3& pt : fit_samples.points) {
+            const Vector3 d = Vector3Subtract(pt, ref_center);
             half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)));
             half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)));
             half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)));
         }
-        for (const auto& sph : samples.spheres) {
-            const Vector3 d = Vector3Subtract(sph.center, center);
+        for (const auto& sph : fit_samples.spheres) {
+            const Vector3 d = Vector3Subtract(sph.center, ref_center);
             half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)) + sph.radius);
             half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)) + sph.radius);
             half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)) + sph.radius);
         }
-        for (const auto& cyl : samples.cylinders) {
-            const Vector3 d = Vector3Subtract(cyl.center, center);
+        for (const auto& cyl : fit_samples.cylinders) {
+            const Vector3 d = Vector3Subtract(cyl.center, ref_center);
             half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)) +
                                           static_cast<float>(cylinderSupport(cyl, right)));
             half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)) +
@@ -1479,28 +2118,37 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         }
     };
 
-    auto buildPresetView = [&](const std::string& preset_name, CameraPreset preset,
-                               const std::string& out_path) -> PreparedView {
-        PreparedView pv;
-        pv.name = preset_name;
-        pv.output = out_path;
-        pv.dir = cameraPresetDirection(preset);
-        const Vector3 view_dir = Vector3Negate(pv.dir);
+    auto recommendedOrthoHeightFor = [&](const Vector3& view_dir, const Vector3& ref_center,
+                                         float& out_hd) -> float {
         float hw = 0.0F;
         float hh = 0.0F;
         float hd = 0.0F;
-        projectedExtents(view_dir, hw, hh, hd);
+        projectedExtents(view_dir, ref_center, hw, hh, hd);
+        out_hd = hd;
+        return std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
+    };
+
+    auto buildDirectedView = [&](const std::string& view_name, const Vector3& unit_dir,
+                                 const Vector3& target_center,
+                                 const std::string& out_path) -> PreparedView {
+        PreparedView pv;
+        pv.name = view_name;
+        pv.output = out_path;
+        pv.dir = unit_dir;
+        const Vector3 view_dir = Vector3Negate(pv.dir);
+        float hd = 0.0F;
+        const float auto_h = recommendedOrthoHeightFor(view_dir, target_center, hd);
         pv.half_d = hd;
         pv.cam.up = world_up;
         pv.cam.fovy = persp_fov;
         pv.cam.projection = proj_mode;
-        pv.cam.target = center;
+        pv.cam.target = target_center;
 
         if (proj_mode == CAMERA_ORTHOGRAPHIC) {
-            const float auto_h = std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
             pv.cam.fovy = args.ortho_height.value_or(auto_h);
             pv.cam.position =
-                Vector3Add(center, Vector3Scale(pv.dir, orthoStandoff(pv.cam.fovy, hd)));
+                Vector3Add(target_center, Vector3Scale(pv.dir, orthoStandoff(pv.cam.fovy, hd)));
+            pv.framing.recommended_ortho_height = auto_h;
         } else {
             const Vector3 right = Vector3Normalize(Vector3CrossProduct(view_dir, world_up));
             const Vector3 cam_up = Vector3CrossProduct(right, view_dir);
@@ -1508,40 +2156,129 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             const float tan_x = tan_y * aspect;
             const float sin_y = tan_y / std::sqrt(1.0F + tan_y * tan_y);
             const float sin_x = tan_x / std::sqrt(1.0F + tan_x * tan_x);
-            float dist = !samples.empty() ? 0.25F : 1.5F;
+            float dist = !fit_samples.empty() ? 0.25F : 1.5F;
             auto fitPoint = [&](const Vector3& pt) {
-                const Vector3 d = Vector3Subtract(pt, center);
+                const Vector3 d = Vector3Subtract(pt, target_center);
                 const float u = std::abs(Vector3DotProduct(d, right));
                 const float v = std::abs(Vector3DotProduct(d, cam_up));
                 const float w = Vector3DotProduct(d, view_dir);
                 dist = std::max({dist, u / tan_x - w, v / tan_y - w, 0.05F - w});
             };
-            for (const Vector3& pt : samples.points) {
+            for (const Vector3& pt : fit_samples.points) {
                 fitPoint(pt);
             }
-            for (const auto& cyl : samples.cylinders) {
+            for (const auto& cyl : fit_samples.cylinders) {
                 forEachCylinderPerspectivePoint(cyl, right, cam_up, fitPoint);
             }
-            for (const auto& sph : samples.spheres) {
-                const Vector3 d = Vector3Subtract(sph.center, center);
+            for (const auto& sph : fit_samples.spheres) {
+                const Vector3 d = Vector3Subtract(sph.center, target_center);
                 const float u = std::abs(Vector3DotProduct(d, right));
                 const float v = std::abs(Vector3DotProduct(d, cam_up));
                 const float w = Vector3DotProduct(d, view_dir);
                 dist = std::max({dist, u / tan_x + sph.radius / sin_x - w,
                                  v / tan_y + sph.radius / sin_y - w, sph.radius + 0.05F - w});
             }
-            pv.cam.position = Vector3Add(center, Vector3Scale(pv.dir, dist));
+            pv.cam.position = Vector3Add(target_center, Vector3Scale(pv.dir, dist));
         }
         return pv;
     };
 
-    if (args.views) {
-        out.views.reserve(requested_presets.size());
-        for (size_t i = 0; i < requested_presets.size(); ++i) {
+    auto buildExplicitEyeView =
+        [&](const std::string& view_name, const Vector3& eye,
+            const std::optional<Vector3>& opt_target, bool auto_fit, const std::string& out_path,
+            PreparedView& pv_out,
+            const std::string& err_field) -> std::optional<agent::HookResult> {
+        const Vector3 target = opt_target.value_or(center);
+        const Vector3 diff = Vector3Subtract(target, eye);
+        const float dist = Vector3Length(diff);
+        if (!std::isfinite(dist) || dist < 1e-4F) {
+            return hookErr("invalid_argument", "'eye' and 'target' cannot be coincident.",
+                           err_field);
+        }
+        const Vector3 view_dir = Vector3Scale(diff, 1.0F / dist);
+        if (std::abs(Vector3DotProduct(view_dir, world_up)) > 0.9999F) {
+            return hookErr("invalid_argument",
+                           "Camera view direction cannot be parallel to the Z-up axis.", err_field);
+        }
+        if (auto_fit) {
+            pv_out = buildDirectedView(view_name, Vector3Negate(view_dir), target, out_path);
+            return std::nullopt;
+        }
+        PreparedView pv;
+        pv.name = view_name;
+        pv.output = out_path;
+        pv.dir = Vector3Negate(view_dir);
+        pv.cam.up = world_up;
+        pv.cam.fovy = persp_fov;
+        pv.cam.projection = proj_mode;
+        pv.cam.position = eye;
+        pv.cam.target = target;
+        if (proj_mode == CAMERA_ORTHOGRAPHIC) {
+            float hd = 0.0F;
+            const float auto_h = recommendedOrthoHeightFor(view_dir, target, hd);
+            pv.half_d = hd;
+            pv.cam.fovy = args.ortho_height.value_or(auto_h);
+            pv.framing.recommended_ortho_height = auto_h;
+        }
+        pv_out = std::move(pv);
+        return std::nullopt;
+    };
+
+    auto finalizeFraming = [&](PreparedView& pv, bool auto_clips) {
+        // Guard against float32 rounding collapsing a tiny pole offset at extreme target
+        // coordinates (e.g. X=131072, el=90): pick an orthogonal horizontal up vector when
+        // (target - position) becomes parallel to world_up so MatrixLookAt stays well-conditioned.
+        const Vector3 fwd_raw = Vector3Subtract(pv.cam.target, pv.cam.position);
+        const float fwd_len = Vector3Length(fwd_raw);
+        if (std::isfinite(fwd_len) && fwd_len > 1e-6F) {
+            const Vector3 fwd = Vector3Scale(fwd_raw, 1.0F / fwd_len);
+            if (Vector3Length(Vector3CrossProduct(fwd, pv.cam.up)) < 1e-4F) {
+                const float horiz_len = std::hypot(pv.dir.x, pv.dir.y);
+                const float sign = (fwd.z < 0.0F) ? 1.0F : -1.0F;
+                if (horiz_len > 1e-9F) {
+                    pv.cam.up = Vector3{-sign * (pv.dir.x / horiz_len),
+                                        -sign * (pv.dir.y / horiz_len), 0.0F};
+                } else {
+                    pv.cam.up = Vector3{0.0F, 1.0F, 0.0F};
+                }
+            }
+        }
+        if (auto_clips) {
+            computeAutoClipPlanes(pv, bounds);
+        }
+        const std::optional<float> saved_rec_h = pv.framing.recommended_ortho_height;
+        pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
+        pv.framing.recommended_ortho_height = saved_rec_h;
+    };
+
+    if (is_multi_view) {
+        out.views.reserve(requested_views.size());
+        std::vector<bool> auto_positioned;
+        auto_positioned.reserve(requested_views.size());
+        for (size_t i = 0; i < requested_views.size(); ++i) {
+            const auto& spec = requested_views[i];
             const std::string& out_path =
                 (out.mode == RenderMode::kFiles) ? output_paths[i] : args.output;
-            out.views.push_back(
-                buildPresetView(requested_presets[i].first, requested_presets[i].second, out_path));
+            if (!spec.preset.empty()) {
+                const auto preset = parseCameraPreset(spec.preset);
+                out.views.push_back(
+                    buildDirectedView(spec.name, cameraPresetDirection(*preset), center, out_path));
+                auto_positioned.push_back(true);
+            } else if (spec.azimuth_deg.has_value() || spec.elevation_deg.has_value()) {
+                const Vector3 dir = sphericalViewDirection(spec.azimuth_deg.value_or(0.0F),
+                                                           spec.elevation_deg.value_or(0.0F));
+                out.views.push_back(buildDirectedView(spec.name, dir, center, out_path));
+                auto_positioned.push_back(true);
+            } else {
+                PreparedView pv;
+                if (auto err =
+                        buildExplicitEyeView(spec.name, *spec.eye, spec.target, spec.auto_fit,
+                                             out_path, pv, fmt::format("views[{}].eye", i))) {
+                    return err;
+                }
+                out.views.push_back(std::move(pv));
+                auto_positioned.push_back(spec.auto_fit);
+            }
         }
         // Keep one consistent orthographic scale (meters per pixel) across all views.
         if (proj_mode == CAMERA_ORTHOGRAPHIC && !args.ortho_height) {
@@ -1549,49 +2286,32 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             for (const auto& pv : out.views) {
                 shared_h = std::max(shared_h, pv.cam.fovy);
             }
-            for (auto& pv : out.views) {
+            for (size_t i = 0; i < out.views.size(); ++i) {
+                auto& pv = out.views[i];
                 pv.cam.fovy = shared_h;
-                pv.cam.position =
-                    Vector3Add(center, Vector3Scale(pv.dir, orthoStandoff(shared_h, pv.half_d)));
+                if (auto_positioned[i]) {
+                    pv.cam.position = Vector3Add(
+                        pv.cam.target, Vector3Scale(pv.dir, orthoStandoff(shared_h, pv.half_d)));
+                }
             }
         }
-        for (auto& pv : out.views) {
-            computeAutoClipPlanes(pv, bounds);
-            pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
+        for (size_t i = 0; i < out.views.size(); ++i) {
+            finalizeFraming(out.views[i], auto_positioned[i]);
         }
     } else if (args.eye) {
-        const Vector3 eye = *args.eye;
-        const Vector3 target = args.target.value_or(center);
-        const Vector3 diff = Vector3Subtract(target, eye);
-        const float dist = Vector3Length(diff);
-        if (!std::isfinite(dist) || dist < 1e-4F) {
-            return hookErr("invalid_argument", "'eye' and 'target' cannot be coincident.");
-        }
-        const Vector3 view_dir = Vector3Scale(diff, 1.0F / dist);
-        if (std::abs(Vector3DotProduct(view_dir, world_up)) > 0.9999F) {
-            return hookErr("invalid_argument",
-                           "Camera view direction cannot be parallel to the Z-up axis.", "eye");
-        }
         PreparedView pv;
-        pv.name = "custom";
-        pv.output = args.output;
-        pv.cam.up = world_up;
-        pv.cam.fovy = persp_fov;
-        pv.cam.projection = proj_mode;
-        pv.cam.position = eye;
-        pv.cam.target = target;
-        if (proj_mode == CAMERA_ORTHOGRAPHIC) {
-            if (args.ortho_height) {
-                pv.cam.fovy = *args.ortho_height;
-            } else {
-                float hw = 0.0F;
-                float hh = 0.0F;
-                float hd = 0.0F;
-                projectedExtents(view_dir, hw, hh, hd);
-                pv.cam.fovy = std::max(0.05F, std::max(2.0F * hh, (2.0F * hw) / aspect) / fill);
-            }
+        if (auto err = buildExplicitEyeView("custom", *args.eye, args.target, args.auto_fit,
+                                            args.output, pv, "eye")) {
+            return err;
         }
-        pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
+        finalizeFraming(pv, args.auto_fit);
+        out.views.push_back(std::move(pv));
+    } else if (has_angles) {
+        const float az = args.azimuth_deg.value_or(0.0F);
+        const float el = args.elevation_deg.value_or(0.0F);
+        PreparedView pv = buildDirectedView(formatAngleViewName(az, el),
+                                            sphericalViewDirection(az, el), center, args.output);
+        finalizeFraming(pv, /*auto_clips=*/true);
         out.views.push_back(std::move(pv));
     } else {
         const auto preset = parseCameraPreset(args.view);
@@ -1600,9 +2320,9 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                 "invalid_argument",
                 "Unknown view preset. Use iso, front, back, left, right, top, or bottom.", "view");
         }
-        PreparedView pv = buildPresetView(args.view, *preset, args.output);
-        computeAutoClipPlanes(pv, bounds);
-        pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
+        PreparedView pv =
+            buildDirectedView(args.view, cameraPresetDirection(*preset), center, args.output);
+        finalizeFraming(pv, /*auto_clips=*/true);
         out.views.push_back(std::move(pv));
     }
 
@@ -1654,6 +2374,9 @@ json framingToJson(const FramingReport& framing) {
         framing_json["screen_min"] = json::array({framing.u_min, framing.v_min});
         framing_json["screen_max"] = json::array({framing.u_max, framing.v_max});
     }
+    if (framing.recommended_ortho_height) {
+        framing_json["recommended_ortho_height"] = *framing.recommended_ortho_height;
+    }
     return framing_json;
 }
 
@@ -1662,13 +2385,30 @@ json framingToJson(const FramingReport& framing) {
 agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::RobotPtr& robot,
                                     Shader lighting_shader, const agent::RenderSceneArgs& args,
                                     const PreparedRender& prep, const Vector3* restore_camera_pos) {
-    const ScopedViewPosGuard view_pos_guard{lighting_shader, restore_camera_pos};
+    const ScopedViewPosGuard view_pos_guard{lighting_shader, restore_camera_pos,
+                                            prep.opts.studio_lighting};
+    if (prep.opts.studio_lighting) {
+        applyLightingRig(lighting_shader, /*studio=*/true);
+    }
     SceneRenderParams render_opts = prep.opts;
     render_opts.colliding_links = prep.highlight_self_collisions ? &prep.colliding_links : nullptr;
-    auto writeErr = [](bool already_exists, const std::string& msg, bool wrote_any = false) {
+    auto writeErr = [](bool already_exists, const std::string& msg, bool wrote_any = false,
+                       std::vector<std::string> partial_paths = {}) {
         return hookErr(already_exists ? "file_exists" : "render_failed", msg,
-                       already_exists ? "output" : "", wrote_any);
+                       already_exists ? "output" : "", wrote_any, std::move(partial_paths));
     };
+
+    bool any_clipped = false;
+    std::optional<float> max_recommended_ortho_h;
+    for (const PreparedView& pv : prep.views) {
+        if (pv.framing.clipped) any_clipped = true;
+        if (pv.framing.recommended_ortho_height) {
+            max_recommended_ortho_h =
+                max_recommended_ortho_h
+                    ? std::max(*max_recommended_ortho_h, *pv.framing.recommended_ortho_height)
+                    : *pv.framing.recommended_ortho_height;
+        }
+    }
 
     ScopedImage captured;
     std::string io_err;
@@ -1680,8 +2420,8 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
         staged_pngs.reserve(prep.views.size());
         for (const PreparedView& pv : prep.views) {
             if (!captureOffscreenImage(capture_fb, robot, lighting_shader, pv, prep.tile_width,
-                                       prep.tile_height, prep.supersample_factor, render_opts,
-                                       captured, io_err)) {
+                                       prep.render_tile_height, prep.supersample_factor,
+                                       render_opts, captured, io_err)) {
                 return hookErr("render_failed", io_err);
             }
             std::string png_bytes;
@@ -1705,24 +2445,27 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                     }
                     io_err += fmt::format(" (already written: {})", joined);
                 }
-                return writeErr(already_exists, io_err, !written_paths.empty());
+                const bool wrote_any = !written_paths.empty();
+                return writeErr(already_exists, io_err, wrote_any, std::move(written_paths));
             }
             written_paths.push_back(pv.output);
         }
 
         if (prep.mode == RenderMode::kSingle) {
             const PreparedView& pv = prep.views[0];
-            return hookOk(
-                {
-                    {"output", pv.output},
-                    {"width", prep.tile_width},
-                    {"height", prep.tile_height},
-                    {"supersample", prep.supersample_factor},
-                    {"camera", cameraToJson(pv.cam)},
-                    {"framing", framingToJson(pv.framing)},
-                    {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
-                },
-                /*wrote_files=*/true, prep.warnings);
+            json payload = {
+                {"output", pv.output},
+                {"width", prep.tile_width},
+                {"height", prep.tile_height},
+                {"supersample", prep.supersample_factor},
+                {"camera", cameraToJson(pv.cam)},
+                {"framing", framingToJson(pv.framing)},
+                {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
+            };
+            if (args.fail_on_clipping) {
+                payload["check_passed"] = !any_clipped;
+            }
+            return hookOk(payload, /*wrote_files=*/true, prep.warnings, std::move(written_paths));
         }
 
         json views_json = json::array();
@@ -1736,16 +2479,22 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                 {"framing", framingToJson(pv.framing)},
             });
         }
-        return hookOk(
-            {
-                {"mode", "files"},
-                {"width", prep.tile_width},
-                {"height", prep.tile_height},
-                {"supersample", prep.supersample_factor},
-                {"views", std::move(views_json)},
-                {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
-            },
-            /*wrote_files=*/true, prep.warnings);
+        json payload = {
+            {"mode", "files"},
+            {"width", prep.tile_width},
+            {"height", prep.tile_height},
+            {"supersample", prep.supersample_factor},
+            {"any_clipped", any_clipped},
+            {"views", std::move(views_json)},
+            {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
+        };
+        if (max_recommended_ortho_h) {
+            payload["recommended_ortho_height"] = *max_recommended_ortho_h;
+        }
+        if (args.fail_on_clipping) {
+            payload["check_passed"] = !any_clipped;
+        }
+        return hookOk(payload, /*wrote_files=*/true, prep.warnings, std::move(written_paths));
     }
 
     const int sheet_w = prep.grid_cols * prep.tile_width;
@@ -1759,34 +2508,35 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
     }
 
     json views_json = json::array();
-    const int font_size = std::clamp(prep.tile_height / 24, 10, 24);
+    const int font_size = std::clamp(prep.tile_height / 24, 10, 22);
     const int pad_x = std::max(6, font_size / 2);
-    const int pad_y = std::max(4, font_size / 4);
+    const int pad_y = std::max(2, font_size / 5);
 
     for (size_t i = 0; i < prep.views.size(); ++i) {
         const PreparedView& pv = prep.views[i];
         if (!captureOffscreenImage(capture_fb, robot, lighting_shader, pv, prep.tile_width,
-                                   prep.tile_height, prep.supersample_factor, render_opts, captured,
-                                   io_err)) {
+                                   prep.render_tile_height, prep.supersample_factor, render_opts,
+                                   captured, io_err)) {
             return hookErr("render_failed", io_err);
         }
 
         const int tx = (static_cast<int>(i) % prep.grid_cols) * prep.tile_width;
         const int ty = (static_cast<int>(i) / prep.grid_cols) * prep.tile_height;
-        if (!copyRgbaTileVerbatim(sheet.img, captured.img, tx, ty)) {
+        if (prep.label_bar_height > 0) {
+            ImageDrawRectangle(&sheet.img, tx, ty, prep.tile_width, prep.label_bar_height,
+                               Color{24, 28, 34, 235});
+            drawContactSheetLabel(sheet.img, pv.name, tx + pad_x, ty + pad_y, font_size,
+                                  std::max(0, prep.tile_width - 2 * pad_x),
+                                  std::max(0, prep.label_bar_height - pad_y),
+                                  Color{245, 247, 250, 255});
+        }
+        if (!copyRgbaTileVerbatim(sheet.img, captured.img, tx, ty + prep.label_bar_height)) {
             return hookErr("render_failed", "Failed to composite tile onto contact sheet.");
         }
         const Rectangle dst_rec{static_cast<float>(tx), static_cast<float>(ty),
                                 static_cast<float>(prep.tile_width),
                                 static_cast<float>(prep.tile_height)};
         ImageDrawRectangleLines(&sheet.img, dst_rec, 1, Color{80, 86, 96, 255});
-
-        const std::string label = toUpperAscii(pv.name);
-        const int text_w = MeasureText(label.c_str(), font_size);
-        ImageDrawRectangle(&sheet.img, tx + 8, ty + 8, text_w + 2 * pad_x, font_size + 2 * pad_y,
-                           Color{24, 28, 34, 210});
-        ImageDrawText(&sheet.img, label.c_str(), tx + 8 + pad_x, ty + 8 + pad_y, font_size,
-                      Color{245, 247, 250, 255});
 
         views_json.push_back({
             {"view", pv.name},
@@ -1805,20 +2555,28 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
         return writeErr(already_exists, io_err);
     }
 
-    return hookOk(
-        {
-            {"mode", "contact_sheet"},
-            {"output", args.output},
-            {"width", sheet_w},
-            {"height", sheet_h},
-            {"tile_width", prep.tile_width},
-            {"tile_height", prep.tile_height},
-            {"supersample", prep.supersample_factor},
-            {"grid", json::array({prep.grid_cols, prep.grid_rows})},
-            {"views", std::move(views_json)},
-            {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
-        },
-        /*wrote_files=*/true, prep.warnings);
+    json payload = {
+        {"mode", "contact_sheet"},
+        {"output", args.output},
+        {"width", sheet_w},
+        {"height", sheet_h},
+        {"tile_width", prep.tile_width},
+        {"tile_height", prep.tile_height},
+        {"labels", args.show_labels},
+        {"label_bar_height", prep.label_bar_height},
+        {"supersample", prep.supersample_factor},
+        {"grid", json::array({prep.grid_cols, prep.grid_rows})},
+        {"any_clipped", any_clipped},
+        {"views", std::move(views_json)},
+        {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
+    };
+    if (max_recommended_ortho_h) {
+        payload["recommended_ortho_height"] = *max_recommended_ortho_h;
+    }
+    if (args.fail_on_clipping) {
+        payload["check_passed"] = !any_clipped;
+    }
+    return hookOk(payload, /*wrote_files=*/true, prep.warnings, {args.output});
 }
 
 }  // namespace

@@ -125,6 +125,24 @@ class CompoundCommand : public Command {
     std::function<void()> post_action_;
 };
 
+// Wraps an ordered list of already-applied commands into a single undo/redo history entry
+// (used by CommandBuffer::collapseTail for grouped batch undo).
+class CommandGroup : public Command {
+   public:
+    // Takes ownership of commands that have already been applied in forward order.
+    explicit CommandGroup(std::vector<CommandPtr> applied_commands);
+    CommandResult execute() override;
+    void undo() override;
+
+   private:
+    // Sub-commands in forward execution order.
+    std::vector<CommandPtr> commands_;
+    // Indices in commands_ that are currently applied and must be undone in reverse order.
+    std::vector<size_t> applied_indices_;
+    // True while this group is currently applied.
+    bool applied_ = true;
+};
+
 // Updates a joint's <mimic> setting while preserving and restoring its independent position q on
 // undo (since forwardKinematics overwrites q with the mimic-driven effective position).
 class SetJointMimicCommand : public Command {
@@ -297,6 +315,10 @@ class CommandBuffer {
     // Seals the current coalescing window so future edits start a separate undo entry.
     // If commands are already queued, they still coalesce on the next execute() before sealing.
     void breakMerge();
+    // Collapses applied commands in [start_index, current_command_) into a single CommandGroup
+    // undo entry (no-op when fewer than two entries are in that range). Preserves save_point_
+    // consistency and seals the merge window.
+    void collapseTail(size_t start_index);
     // Returns a monotonic revision counter incremented whenever history mutates state.
     uint64_t revision() const;
 

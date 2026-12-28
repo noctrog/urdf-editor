@@ -204,6 +204,10 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
                     new_joint.axis = Axis(mirrored_default);
                 }
             }
+            if (new_joint.isArticulated() || new_joint.type == Joint::kPlanar) {
+                result.mirrored_joint_axes[jname] =
+                    new_joint.axis ? new_joint.axis->xyz : Vector3{1.0F, 0.0F, 0.0F};
+            }
         } else {
             new_joint.axis = src_joint->joint.axis;
         }

@@ -71,6 +71,24 @@ struct SelectNodeArgs {
     bool focus = false;
 };
 
+// Specification of one camera view inside a multi-view render request.
+struct RenderViewSpec {
+    // View label (preset name, caller-supplied name, or auto-generated token for '{view}').
+    std::string name;
+    // Standard preset name ("iso", "front", etc.) when using a preset; empty for custom cameras.
+    std::string preset;
+    // Optional Z-up spherical azimuth angle in degrees (0 = +X front, +90 = +Y left).
+    std::optional<float> azimuth_deg;
+    // Optional Z-up spherical elevation angle in degrees (0 = horizon, +90 = +Z top).
+    std::optional<float> elevation_deg;
+    // Optional explicit camera eye position in world coordinates (meters).
+    std::optional<Vector3> eye;
+    // Optional explicit camera look-at target in world coordinates (meters).
+    std::optional<Vector3> target;
+    // When true with explicit eye, auto-fits camera distance/ortho height along eye->target.
+    bool auto_fit = false;
+};
+
 // Pre-validated arguments for the "render" command, capturing offscreen PNG image(s).
 struct RenderSceneArgs {
     // Output PNG path (include "{view}" with views for per-view files, else contact sheet).
@@ -85,16 +103,26 @@ struct RenderSceneArgs {
     std::string view = "iso";
     // True if the caller explicitly specified "view".
     bool explicit_view = false;
-    // Optional list of 1..7 camera presets rendered as a contact sheet or per-view PNGs.
+    // Optional list of 1..12 view names (presets or "az=<deg>:el=<deg>") rendered as a sheet/files.
     std::optional<std::vector<std::string>> views;
+    // Optional structured multi-view specs (overrides `views` when populated from JSON objects).
+    std::optional<std::vector<RenderViewSpec>> view_specs;
     // Camera projection mode: "persp" (perspective) or "ortho" (orthographic).
     std::string projection = "persp";
     // Optional link name whose bounds frame the camera instead of the full robot.
     std::optional<std::string> focus_link;
+    // Optional joint name whose world origin and child link frame the camera.
+    std::optional<std::string> focus_joint;
+    // Optional Z-up spherical azimuth angle in degrees (0 = +X front, +90 = +Y left).
+    std::optional<float> azimuth_deg;
+    // Optional Z-up spherical elevation angle in degrees (0 = horizon, +90 = +Z top).
+    std::optional<float> elevation_deg;
     // Optional explicit camera eye position in world coordinates (meters).
     std::optional<Vector3> eye;
     // Optional explicit camera look-at target in world coordinates (meters).
     std::optional<Vector3> target;
+    // When true with explicit eye, auto-fits distance/ortho height along eye->target using margin.
+    bool auto_fit = false;
     // Optional overlay names (e.g. "visuals", "collisions", "frames", "grid", "xray").
     std::optional<std::vector<std::string>> overlays;
     // Fractional viewport padding around the auto-framed subject, in [0, 0.45).
@@ -103,10 +131,18 @@ struct RenderSceneArgs {
     std::optional<float> ortho_height;
     // Explicit vertical field of view in degrees (valid only when projection == "persp").
     std::optional<float> fov_deg;
-    // Optional RGBA background color override; unset uses the renderer default.
+    // Optional RGBA background color override; unset uses the renderer/lighting preset default.
     std::optional<Color> background;
     // Optional 2x SSAA override; unset enables SSAA automatically when 2*tile <= 4096.
     std::optional<bool> supersample;
+    // When true, draws non-overlapping label header bars on contact-sheet tiles.
+    bool show_labels = true;
+    // When true, marks the render semantic check failed (check_passed=false) if any view clips.
+    bool fail_on_clipping = false;
+    // When true, draws a planar projected ground shadow onto z = min(0, bounds.min.z).
+    bool ground_shadow = false;
+    // Lighting preset: "default" or "studio" (bright balanced fill for side/rear clarity).
+    std::string lighting = "default";
     // When true, allows overwriting an existing output PNG file on disk.
     bool overwrite = false;
 };
@@ -127,6 +163,8 @@ struct HookResult {
     std::string error_message;
     // Non-fatal warnings surfaced in the response envelope's "warnings" array.
     std::vector<std::string> warnings;
+    // Filesystem paths published to disk by this hook (e.g. rendered PNG paths).
+    std::vector<std::string> written_paths;
 };
 
 // Optional callbacks connecting the protocol dispatcher to a live GUI App instance.

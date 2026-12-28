@@ -25,6 +25,10 @@ std::optional<CameraPreset> parseCameraPreset(const std::string& name);
 // Returns the unit viewing direction from target toward camera for preset.
 Vector3 cameraPresetDirection(CameraPreset preset);
 
+// Returns the unit viewing direction from target toward camera for Z-up spherical angles
+// (azimuth_deg = 0 -> +X front, +90 -> +Y left; elevation_deg = 0 -> horizon, +90 -> +Z top).
+Vector3 sphericalViewDirection(float azimuth_deg, float elevation_deg);
+
 // Non-copyable RAII wrapper for an off-screen RGBA + depth-stencil framebuffer.
 // Call reset() while the OpenGL context is still active.
 class SceneFramebuffer {
@@ -88,6 +92,12 @@ struct SceneRenderParams {
     const std::set<const urdf::LinkNode*>* colliding_links = nullptr;
     // Clear color for the framebuffer (alpha < 255 enables transparent PNG export).
     Color background = LIGHTGRAY;
+    // Draw a planar projected shadow of the robot onto the ground plane z = ground_shadow_z.
+    bool ground_shadow = false;
+    // World Z coordinate of the ground shadow receiver plane in meters.
+    float ground_shadow_z = 0.0F;
+    // Use balanced bright studio 4-point lighting instead of the default 3-point rig.
+    bool studio_lighting = false;
 };
 
 // Initializes a hidden OpenGL 3.3 window after pre-probing GLFW so displayless hosts fail
@@ -155,6 +165,8 @@ struct FramingReport {
     bool clipped = false;
     // Names of clipped boundaries ("left", "right", "top", "bottom", "near", "far").
     std::vector<std::string> clipped_edges;
+    // Auto-fit orthographic height in meters for this view (populated when projection == "ortho").
+    std::optional<float> recommended_ortho_height;
 };
 
 // Output layout mode for a render command.
@@ -186,6 +198,10 @@ struct PreparedRender {
     // Dimensions of each rendered view tile in pixels.
     int tile_width = 0;
     int tile_height = 0;
+    // Height in pixels reserved for the non-overlapping top label bar on contact-sheet tiles.
+    int label_bar_height = 0;
+    // 3D viewport height in pixels inside each tile (tile_height - label_bar_height).
+    int render_tile_height = 0;
     // Offscreen supersampling factor (1 = native resolution, 2 = 2x SSAA).
     int supersample_factor = 1;
     // Contact-sheet grid dimensions (1x1 for single-image and multi-file modes).

@@ -267,17 +267,37 @@ void App::update() {
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             if (!hit) {
                 selectNode(nullptr);
-            } else if (hit->type == urdf::HitResult::kVisual) {
-                selectNode(hit->link);
-                pending_tab_ = hit->index;
-                selected_origin_ref_ = {urdf::OriginRef::Kind::kVisual,
-                                        static_cast<size_t>(hit->index)};
+                last_viewport_click_link_.reset();
+                last_viewport_click_time_ = -1.0;
             } else {
+                const double now = GetTime();
+                constexpr double kDoubleClickSec = 0.35;
+                constexpr float kDoubleClickDistPx = 6.0F;
+                const bool is_double_click =
+                    (last_viewport_click_time_ >= 0.0) &&
+                    (now - last_viewport_click_time_ <= kDoubleClickSec) &&
+                    (Vector2Distance(mouse, last_viewport_click_pos_) <= kDoubleClickDistPx) &&
+                    (last_viewport_click_link_.lock() == hit->link);
                 selectNode(hit->link);
-                int num_visuals = static_cast<int>(hit->link->link.visual.size());
-                pending_tab_ = num_visuals + hit->index;
-                selected_origin_ref_ = {urdf::OriginRef::Kind::kCollision,
-                                        static_cast<size_t>(hit->index)};
+                if (hit->type == urdf::HitResult::kVisual) {
+                    pending_tab_ = hit->index;
+                    selected_origin_ref_ = {urdf::OriginRef::Kind::kVisual,
+                                            static_cast<size_t>(hit->index)};
+                } else {
+                    int num_visuals = static_cast<int>(hit->link->link.visual.size());
+                    pending_tab_ = num_visuals + hit->index;
+                    selected_origin_ref_ = {urdf::OriginRef::Kind::kCollision,
+                                            static_cast<size_t>(hit->index)};
+                }
+                if (is_double_click) {
+                    focusNode(hit->link);
+                    last_viewport_click_link_.reset();
+                    last_viewport_click_time_ = -1.0;
+                } else {
+                    last_viewport_click_time_ = now;
+                    last_viewport_click_pos_ = mouse;
+                    last_viewport_click_link_ = hit->link;
+                }
             }
         }
     }
@@ -448,6 +468,9 @@ void App::clearSelection() {
     pending_rename_.clear();
     assignSelectedNode(nullptr);
     hovered_node_.reset();
+    focused_node_.reset();
+    last_viewport_click_link_.reset();
+    last_viewport_click_time_ = -1.0;
     dismissMirrorModal();
     material_rename_error_.clear();
 }
@@ -462,6 +485,9 @@ void App::reconcileSelection() {
     }
     if (hovered_node_ && !editor::robotContainsNode(*robot_, hovered_node_)) {
         hovered_node_.reset();
+    }
+    if (focused_node_ && !editor::robotContainsNode(*robot_, focused_node_)) {
+        focused_node_.reset();
     }
     if (const auto* mirror = std::get_if<MirrorModal>(&active_modal_)) {
         if (!mirror->source_link || !editor::robotContainsNode(*robot_, mirror->source_link)) {
@@ -627,20 +653,42 @@ bool App::reloadCurrentFile(bool silent_errors) {
     const std::string path = doc_.activeDiskPath();
     if (path.empty()) return false;
 
-    // Snapshot joint poses and current selection by name so reloading keeps inspection context.
+    // Snapshot joint poses and current selection/focus by name so reloading keeps context.
+    struct NodeIdentity {
+        std::string name;
+        bool is_link = false;
+        bool is_joint = false;
+    };
+    auto captureNode = [](const urdf::TreeNodePtr& node) -> NodeIdentity {
+        if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(node)) {
+            return {link->link.name, true, false};
+        }
+        if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(node)) {
+            return {joint->joint.name, false, true};
+        }
+        return {};
+    };
+    auto findNode = [&](const NodeIdentity& id) -> urdf::TreeNodePtr {
+        urdf::TreeNodePtr found;
+        if (id.is_link) {
+            robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
+                if (!found && l->link.name == id.name) found = l;
+            });
+        } else if (id.is_joint) {
+            robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
+                if (!found && j->joint.name == id.name) found = j;
+            });
+        }
+        return found;
+    };
+
     std::map<std::string, float> saved_q;
-    std::string selected_name;
-    bool selected_is_link = false;
-    bool selected_is_joint = false;
+    NodeIdentity saved_selected;
+    NodeIdentity saved_focused;
     if (robot_) {
         saved_q = editor::captureJointPositions(*robot_);
-        if (auto link = std::dynamic_pointer_cast<urdf::LinkNode>(selected_node_)) {
-            selected_name = link->link.name;
-            selected_is_link = true;
-        } else if (auto joint = std::dynamic_pointer_cast<urdf::JointNode>(selected_node_)) {
-            selected_name = joint->joint.name;
-            selected_is_joint = true;
-        }
+        saved_selected = captureNode(selected_node_);
+        saved_focused = captureNode(focused_node_);
     }
 
     const bool is_xacro = doc_.isExpandedXacro();
@@ -650,15 +698,8 @@ bool App::reloadCurrentFile(bool silent_errors) {
 
     if (loaded && robot_) {
         editor::applyJointPositions(*robot_, saved_q, true);
-        if (selected_is_link) {
-            robot_->forEveryLink([&](const urdf::LinkNodePtr& l) {
-                if (!selected_node_ && l->link.name == selected_name) selectNode(l);
-            });
-        } else if (selected_is_joint) {
-            robot_->forEveryJoint([&](const urdf::JointNodePtr& j) {
-                if (!selected_node_ && j->joint.name == selected_name) selectNode(j);
-            });
-        }
+        if (auto sel = findNode(saved_selected)) selectNode(sel);
+        if (auto foc = findNode(saved_focused)) focused_node_ = foc;
         doc_.setReloadSuccess(GetTime());
     }
     return loaded;
@@ -873,7 +914,11 @@ void App::handleShortcuts() {
         deleteSelectedJoint();
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F, false) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
-        focusSelected();
+        if (io.KeyShift) {
+            focusRoot();
+        } else {
+            focusSelected();
+        }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Home, false) && !io.KeyAlt && !io.KeyShift) {
         resetCamera();
@@ -1089,6 +1134,9 @@ void App::drawToolbar() {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Focus Selected", "F", false, selected_node_ != nullptr)) {
                     focusSelected();
+                }
+                if (ImGui::MenuItem("Focus Root", "Shift+F", false, robot_ != nullptr)) {
+                    focusRoot();
                 }
                 if (ImGui::MenuItem("Reset Camera", "Home")) {
                     resetCamera();

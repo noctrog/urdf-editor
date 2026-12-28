@@ -86,29 +86,59 @@ bool isMutatingSubcommand(const std::string& cmd) {
 int commandOptionArity(const std::string& cmd, const std::string& flag) {
     if (flag == "--focus") return (cmd == "render") ? 1 : 0;
     static const std::set<std::string> kValueFlags = {
-        "--args",       "--args-file",
-        "--link",       "--joint",
-        "--parent",     "--name",
-        "--child-link", "--type",
-        "--old-name",   "--new-name",
-        "--axis",       "--xyz",
-        "--rpy",        "--find",
-        "--replace",    "--mirror-mesh-scale",
-        "--patch",      "--patch-file",
-        "--from",       "--index",
-        "--indices",    "--mass-fractions",
-        "--visual",     "--replace-index",
-        "--mass",       "--shape",
-        "--material",   "--name-prefix",
-        "--rgba",       "--texture",
-        "--set",        "--yaml",
-        "--steps",      "--file",
-        "--view",       "--views",
-        "--eye",        "--target",
-        "--overlays",   "--size",
-        "--margin",     "--ortho-height",
-        "--fov",        "--bg",
-        "--xacro-arg",  "--min-tested-pairs",
+        "--args",
+        "--args-file",
+        "--link",
+        "--joint",
+        "--links",
+        "--joints",
+        "--parent",
+        "--name",
+        "--child-link",
+        "--type",
+        "--old-name",
+        "--new-name",
+        "--axis",
+        "--xyz",
+        "--rpy",
+        "--find",
+        "--replace",
+        "--mirror-mesh-scale",
+        "--patch",
+        "--patch-file",
+        "--from",
+        "--index",
+        "--indices",
+        "--mass-fractions",
+        "--visual",
+        "--replace-index",
+        "--mass",
+        "--shape",
+        "--material",
+        "--name-prefix",
+        "--rgba",
+        "--texture",
+        "--set",
+        "--yaml",
+        "--steps",
+        "--file",
+        "--view",
+        "--views",
+        "--eye",
+        "--target",
+        "--azimuth",
+        "--elevation",
+        "--focus-link",
+        "--focus-joint",
+        "--lighting",
+        "--overlays",
+        "--size",
+        "--margin",
+        "--ortho-height",
+        "--fov",
+        "--bg",
+        "--xacro-arg",
+        "--min-tested-pairs",
     };
     return kValueFlags.count(flag) > 0 ? 1 : 0;
 }
@@ -331,7 +361,14 @@ bool responsePassesSemanticChecks(const json& resp) {
             const bool meets_min = !r.contains("meets_min_tested_pairs") ||
                                    (r["meets_min_tested_pairs"].is_boolean() &&
                                     r["meets_min_tested_pairs"].get<bool>());
-            return col_free && meets_min;
+            const bool meets_full =
+                !r.contains("meets_full_coverage") ||
+                (r["meets_full_coverage"].is_boolean() && r["meets_full_coverage"].get<bool>());
+            return col_free && meets_min && meets_full;
+        }
+        if (c == "render") {
+            return !r.contains("check_passed") ||
+                   (r["check_passed"].is_boolean() && r["check_passed"].get<bool>());
         }
         return true;
     };
@@ -427,7 +464,15 @@ bool parsePoseTextStrict(const std::string& raw_text, const std::string& source_
             return false;
         }
         const json* mapping = &parsed;
-        if (parsed.size() == 1 && parsed.contains("joints") && parsed["joints"].is_object()) {
+        if (parsed.contains("joints") && parsed["joints"].is_object()) {
+            if (parsed.size() > 1) {
+                error_out = fmt::format(
+                    "pose file '{}': cannot mix top-level 'joints' object with sibling joint "
+                    "keys; use either {{\"joints\": {{...}}}} or a flat {{\"joint\": value}} "
+                    "object.",
+                    source_label);
+                return false;
+            }
             mapping = &parsed["joints"];
         }
         if (mapping->empty()) {
@@ -572,11 +617,15 @@ void printLiveUsage(std::ostream& out) {
         << "  live select (--link L | --joint J | --none) [--focus]\n"
         << "  live render -o <out.png> [--overwrite] [--view "
            "iso|front|back|left|right|top|bottom]\n"
-        << "              [--views iso,front,right,back] (contact sheet, or '{view}' in -o for "
-           "separate files)\n"
-        << "              [--eye x,y,z --target x,y,z] [--ortho|--persp] [--ortho-height M]\n"
-        << "              [--fov DEG] [--margin F] [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus L]\n"
-        << "              [--aa|--no-aa] [--overlays "
+        << "              [--views iso,front,az=-35:el=20,back] (contact sheet, or '{view}' in -o "
+           "for separate files)\n"
+        << "              [--azimuth DEG --elevation DEG] [--eye x,y,z [--target x,y,z] "
+           "[--auto-fit]]\n"
+        << "              [--ortho|--persp] [--ortho-height M] [--fov DEG] [--margin F]\n"
+        << "              [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus|--focus-link L | --focus-joint J]\n"
+        << "              [--lighting default|studio] [--ground-shadow] [--labels|--no-labels]\n"
+        << "              [--fail-on-clipping] [--aa|--no-aa]\n"
+        << "              [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
         << "              (default overlays: visuals,grid; pass --overlays visuals for "
            "clean "
@@ -588,8 +637,8 @@ void printLiveUsage(std::ostream& out) {
         << "  urdf-editor live status --pid <pid>                    # target explicitly\n"
         << "  kill -TERM <pid>                                       # clean shutdown\n\n"
         << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
-        << "Use `--args <json>`, `--args-file <path|->`, `--file <path>`, `--stdin`, or "
-           "`--summary` (for batch).\n";
+        << "Use `--args <json>`, `--args-file <path|->`, `--file <path>`, `--stdin`, `--summary`, "
+           "or `--group-undo` (for batch).\n";
 }
 
 // Parses typed flags for a subcommand into `args_json`. Returns 0 on success, 2 on usage error.
@@ -622,6 +671,9 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--replace", "replace"},
         {"--from", "from"},
         {"--view", "view"},
+        {"--focus-link", "focus"},
+        {"--focus-joint", "focus_joint"},
+        {"--lighting", "lighting"},
         {"--material", "material"},
         {"--name-prefix", "name_prefix"},
     };
@@ -634,6 +686,12 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--supersample", {"supersample", true}},
         {"--no-aa", {"supersample", false}},
         {"--no-supersample", {"supersample", false}},
+        {"--auto-fit", {"auto_fit", true}},
+        {"--labels", {"labels", true}},
+        {"--no-labels", {"labels", false}},
+        {"--fail-on-clipping", {"fail_on_clipping", true}},
+        {"--ground-shadow", {"ground_shadow", true}},
+        {"--require-full-coverage", {"require_full_coverage", true}},
         {"--reset", {"reset", true}},
         {"--no-clamp", {"clamp", false}},
         {"--discard-unsaved", {"discard_unsaved", true}},
@@ -641,6 +699,7 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--overwrite", {"overwrite", true}},
         {"--none", {"none", true}},
         {"--summary", {"summary", true}},
+        {"--group-undo", {"group_undo", true}},
     };
     static const std::map<std::string, const char*> kUintFlags = {
         {"--index", "index"},
@@ -943,7 +1002,8 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
             }
         } else if (tok == "--ortho" || tok == "--persp") {
             args_json["projection"] = (tok == "--ortho") ? "ortho" : "persp";
-        } else if (tok == "--overlays" || tok == "--views") {
+        } else if (tok == "--overlays" || tok == "--views" || tok == "--links" ||
+                   tok == "--joints") {
             auto v = needVal(tok.c_str());
             if (!v) return 2;
             json list = json::array();
@@ -953,8 +1013,13 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 item = editor::trimWhitespace(item);
                 if (!item.empty()) list.push_back(item);
             }
-            args_json[tok == "--overlays" ? "overlays" : "views"] = std::move(list);
-        } else if (tok == "--margin" || tok == "--ortho-height" || tok == "--fov") {
+            const char* key = (tok == "--overlays") ? "overlays"
+                              : (tok == "--views")  ? "views"
+                              : (tok == "--links")  ? "links"
+                                                    : "joints";
+            args_json[key] = std::move(list);
+        } else if (tok == "--margin" || tok == "--ortho-height" || tok == "--fov" ||
+                   tok == "--azimuth" || tok == "--elevation") {
             auto v = needVal(tok.c_str());
             if (!v) return 2;
             double val = 0.0;
@@ -964,7 +1029,9 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
             }
             const char* key = (tok == "--margin")         ? "margin"
                               : (tok == "--ortho-height") ? "ortho_height"
-                                                          : "fov_deg";
+                              : (tok == "--fov")          ? "fov_deg"
+                              : (tok == "--azimuth")      ? "azimuth_deg"
+                                                          : "elevation_deg";
             args_json[key] = val;
         } else if (tok == "--bg") {
             auto v = needVal("--bg");
@@ -1671,6 +1738,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
             json env = json::parse(raw, nullptr, /*allow_exceptions=*/false);
             if (!env.is_discarded() && env.is_object()) {
                 env["output_written"] = false;
+                env["written_paths"] = json::array();
                 out << env.dump(2) << '\n';
             } else {
                 out << raw << '\n';
@@ -1696,6 +1764,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     ops::EditContext ctx{robot, &history, Shader{}};
     agent::ExecutionHooks hooks;
     bool any_render_written = false;
+    std::vector<std::string> written_paths;
     hooks.on_render = [&](const agent::RenderSceneArgs& render_args) -> agent::HookResult {
         auto rejectRender = [](const std::string& code, const std::string& msg,
                                const std::string& field = "output") {
@@ -1734,6 +1803,9 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         }
         agent::HookResult hr = render_session.render(robot, render_args, &ctx.shader);
         if (hr.wrote_files) any_render_written = true;
+        for (const std::string& wp : hr.written_paths) {
+            written_paths.push_back(wp);
+        }
         return hr;
     };
     const agent::DispatchResult dr =
@@ -1744,6 +1816,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         json env = json::parse(raw_json, nullptr, /*allow_exceptions=*/false);
         if (!env.is_discarded() && env.is_object()) {
             env["output_written"] = output_written;
+            env["written_paths"] = written_paths;
             if (check_passed.has_value()) {
                 env["check_passed"] = *check_passed;
             }
@@ -1763,8 +1836,11 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
     };
 
     const json parsed_resp = json::parse(dr.json, nullptr, /*allow_exceptions=*/false);
+    const bool is_render_check =
+        (effective_cmd == "render" && !parsed_resp.is_discarded() && parsed_resp.is_object() &&
+         parsed_resp.contains("check_passed") && parsed_resp["check_passed"].is_boolean());
     const bool is_check_cmd = (effective_cmd == "validate" || effective_cmd == "self-collision" ||
-                               effective_cmd == "batch");
+                               effective_cmd == "batch" || is_render_check);
 
     if (!dr.ok) {
         std::optional<bool> failed_check;
@@ -1772,7 +1848,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
             parsed_resp.contains("error") && parsed_resp["error"].is_object() &&
             parsed_resp["error"].contains("code") && parsed_resp["error"]["code"].is_string()) {
             const std::string ec = parsed_resp["error"]["code"].get<std::string>();
-            if (ec == "validation_failed" || ec == "collision_failed") {
+            if (ec == "validation_failed" || ec == "collision_failed" || ec == "framing_clipped") {
                 failed_check = false;
             }
         }
@@ -1831,6 +1907,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
             return 1;
         }
         output_written = true;
+        written_paths.push_back(write_dest);
         if (effective_cmd == "export-urdf") {
             json exported_resp = {
                 {"protocol", agent::kProtocolVersion},
@@ -1838,6 +1915,7 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
                 {"cmd", "export-urdf"},
                 {"changed", false},
                 {"output_written", true},
+                {"written_paths", written_paths},
                 {"result", {{"exported", write_dest}}},
             };
             out << exported_resp.dump(2) << '\n';
@@ -1900,8 +1978,9 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  -v [level]                Set log verbosity (e.g. INFO, WARNING, 1)\n\n"
         << "Commands (all emit structured JSON):\n"
         << "  Inspect:   tree, get-robot, get-link, get-joint, get-materials, get-pose,\n"
-        << "             get-transform, bounds, validate [--strict], stats,\n"
-        << "             self-collision [--min-tested-pairs N], export-urdf\n"
+        << "             get-transform [--link L|--joint J|--links L1,L2|--joints J1,J2], bounds,\n"
+        << "             validate [--strict], stats, self-collision [--min-tested-pairs N]\n"
+        << "             [--require-full-coverage], export-urdf\n"
         << "  Structure: rename-robot, add-joint, delete-link, delete-joint, reparent-joint,\n"
         << "             rename-link, rename-joint, clone-subtree [--find S --replace R\n"
         << "             --xyz x,y,z --rpy r,p,y], mirror-subtree\n"
@@ -1911,29 +1990,37 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "             material-add, material-update, material-rename, material-delete\n"
         << "  Pose/View: set-pose [--strict], render, select (live)\n"
         << "  Session:   live list [--pid P], live status, live new, live open, live reload,\n"
-        << "             live save, live undo, live redo, batch, request\n\n"
+        << "             live save, live undo, live redo, batch [--summary] [--group-undo], "
+           "request\n\n"
         << "Headless & input options:\n"
         << "  --new [name]              Start from a new empty robot (default root: base_link)\n"
-        << "  --pose <file.json|yaml>   Apply joint positions from strict JSON or flat YAML\n"
+        << "  --pose <file.json|yaml>   Apply >=1 joint positions from strict JSON or flat YAML\n"
         << "  --xacro-arg <name=value>  Pass a <xacro:arg> override for .xacro inputs\n"
         << "  --args <json>             Pass structured JSON args for any subcommand\n"
         << "  --args-file <path|->      Read structured JSON args from file or stdin\n"
         << "  --file <path> | --stdin   Batch/request JSON input source\n"
         << "  --summary                 Omit per-step mutation payloads in batch output\n"
+        << "  --group-undo              Collapse batch document edits into one undo step "
+           "(excludes set-pose)\n"
         << "  -o, --output <out|->      Write URDF (or PNG for 'render'); '-' writes raw XML\n"
         << "  --in-place                Overwrite the input .urdf/.xml file atomically\n"
         << "  --overwrite               Allow -o to replace an existing file\n"
         << "  --dry-run                 Validate & return result JSON without writing\n\n"
         << "Render options (headless 'render' and 'live render'):\n"
         << "  --view iso|front|back|left|right|top|bottom   Preset camera view\n"
-        << "  --views iso,front,right,back                  Multi-view contact sheet (or '{view}' "
-           "in -o)\n"
-        << "  --eye x,y,z --target x,y,z                    Explicit camera placement\n"
+        << "  --views iso,front,az=-35:el=20,back           Multi-view sheet (or '{view}' in -o)\n"
+        << "  --azimuth DEG --elevation DEG                 Auto-framed custom spherical view\n"
+        << "  --eye x,y,z [--target x,y,z] [--auto-fit]     Explicit camera (auto-fit keeps dir)\n"
         << "  --ortho|--persp [--ortho-height M|--fov DEG]  Projection & scale/FOV\n"
         << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08)\n"
-        << "  --bg #RRGGBB[AA]|r,g,b[,a]  Background color (default LIGHTGRAY)\n"
+        << "  --bg #RRGGBB[AA]|r,g,b[,a]  Background color (default LIGHTGRAY, or #E8ECF0 studio)\n"
+        << "  --lighting default|studio Lighting rig preset (default: default)\n"
+        << "  --ground-shadow           Draw planar projected ground contact shadow\n"
+        << "  --labels | --no-labels    Toggle non-overlapping contact-sheet label bars\n"
+        << "  --fail-on-clipping        Exit 1 with check_passed=false if any view clips\n"
         << "  --aa | --no-aa            Force or disable 2x supersampling (default: auto <=2048)\n"
-        << "  --focus <link>            Frame a specific link instead of the whole robot\n"
+        << "  --focus|--focus-link <L>  Frame a specific link instead of the whole robot\n"
+        << "  --focus-joint <J>         Center on a joint origin and frame its child link\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
         << "                            (default: visuals,grid; use --overlays visuals for "
            "clean renders)\n"
