@@ -1538,7 +1538,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         auto failBatchStep = [&](size_t i, const std::string& sub_cmd, const std::string& code,
                                  const std::string& field, const std::string& msg,
                                  json failed_step_result = nullptr,
-                                 std::vector<std::string> failed_step_warnings = {}) {
+                                 const std::vector<std::string>& failed_step_warnings = {}) {
             if (ctx.history && ctx.history->revision() != rev_before) {
                 any_changed = true;
             }
@@ -1551,7 +1551,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 failed_entry["result"] = std::move(failed_step_result);
             }
             if (!failed_step_warnings.empty()) {
-                failed_entry["warnings"] = std::move(failed_step_warnings);
+                failed_entry["warnings"] = failed_step_warnings;
             }
             steps_out.push_back(std::move(failed_entry));
             out.ok = false;

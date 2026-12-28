@@ -106,7 +106,8 @@ The top-right viewport HUD also provides one-click **Persp/Ortho**, **Iso**, **F
 | Pinch (macOS trackpad)                         | Zoom                               |
 | Two-finger twist (macOS trackpad)              | Rotate camera yaw                  |
 | Two-finger double-tap (macOS trackpad)         | Focus selected / Reset camera      |
-| F                                              | Focus selected                     |
+| Double-click link / joint (viewport or tree)   | Focus camera on link or joint      |
+| F / Shift + F                                  | Focus selected / Focus root        |
 | Home                                           | Reset camera                       |
 | Numpad 0                                       | Isometric view                     |
 | Numpad 1 / Ctrl/Cmd + Numpad 1                 | Front (+X) / Back (-X) view        |
@@ -154,8 +155,9 @@ Inspect, edit, validate, or batch-build URDF/Xacro files headlessly with JSON ou
 ./build/urdf-editor batch --new my_bot --file build_robot.json -o my_bot.urdf --summary
 ./build/urdf-editor render resources/r2d2.urdf -o /tmp/sheet.png --views iso,front,right,back --ortho --overlays visuals,grid
 
-# Live Agent Bridge (opt-in via flag, --headless for hidden background session, or Tools -> Enable Agent Bridge)
-./build/urdf-editor --agent-bridge [--headless] resources/r2d2.urdf
+# Live Agent Bridge (hidden background session via --headless, or visible GUI via --agent-bridge / Tools -> Enable Agent Bridge)
+./build/urdf-editor --headless resources/r2d2.urdf &
+./build/urdf-editor --agent-bridge resources/r2d2.urdf
 ./build/urdf-editor live list
 ./build/urdf-editor live status
 ./build/urdf-editor live render -o /tmp/check.png --view iso --overlays visuals,frames,grid
