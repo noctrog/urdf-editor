@@ -29,8 +29,8 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`) preserving mesh-embedded `.dae`/`.obj` colors & textures when no URDF `<material>` overrides them
-- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `add-compound`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `render`, `batch`, `export-urdf`) for scripts, CI, and agents
-- Opt-in Live Agent Bridge (`--agent-bridge` or `Tools -> Enable Agent Bridge`) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs of a running GUI session, plus a bundled `SKILL.md` (`urdf-editor skill install`)
+- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `add-compound` for `capsule`/`rounded_box`/`tapered_cylinder`/`label`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `render` with studio lighting, ground shadows, and multi-view contact sheets, `batch`, `export-urdf`) for scripts, CI, and agents
+- Opt-in Live Agent Bridge (`--headless` for hidden background sessions, or `--agent-bridge` / `Tools -> Enable Agent Bridge` for a visible GUI) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs, plus a bundled `SKILL.md` (`urdf-editor skill install`)
 - Full undo/redo for all operations
 - Save to URDF with built-in validation
 
@@ -96,7 +96,7 @@ cmake --build build --config Release --parallel
 
 ## Camera & Gizmo Controls
 
-The top-right viewport HUD also provides one-click **Persp/Ortho**, **Iso**, **Front**, **Right**, and **Top** buttons.
+The top-right viewport HUD also provides one-click **Persp/Ortho**, **Iso**, **Front**, **Right**, and **Top** buttons, plus a **Focus Root** button whenever the camera is focused on a non-root link or joint.
 
 | Input                                          | Action                             |
 |------------------------------------------------|------------------------------------|
@@ -142,10 +142,10 @@ Right-click any link or joint in the tree to access quick actions (**Create Join
 Inspect, edit, validate, or batch-build URDF/Xacro files headlessly with JSON output, or connect an agent to a live GUI window over local IPC:
 
 ```bash
-# Headless inspection, validation, and self-collision check (with optional YAML pose)
+# Headless inspection, validation, and self-collision check (with optional JSON/YAML pose)
 ./build/urdf-editor validate --strict resources/r2d2.urdf
 ./build/urdf-editor stats resources/r2d2.urdf
-./build/urdf-editor self-collision --pose pose.yaml robot.urdf
+./build/urdf-editor self-collision --require-full-coverage --pose pose.json robot.urdf
 
 # Expand a .xacro file with overrides and export standalone URDF
 ./build/urdf-editor export-urdf --xacro-arg prefix=left_ robot.urdf.xacro -o out.urdf
@@ -153,7 +153,7 @@ Inspect, edit, validate, or batch-build URDF/Xacro files headlessly with JSON ou
 # Headless editing, batching, and windowless PNG rendering (single view or multi-view contact sheet)
 ./build/urdf-editor add-joint robot.urdf --parent base_link --name cam_joint --child-link cam_link -o out.urdf
 ./build/urdf-editor batch --new my_bot --file build_robot.json -o my_bot.urdf --summary
-./build/urdf-editor render resources/r2d2.urdf -o /tmp/sheet.png --views iso,front,right,back --ortho --overlays visuals,grid
+./build/urdf-editor render resources/r2d2.urdf -o /tmp/sheet.png --views iso,front,right,back --ortho --lighting studio --ground-shadow --overlays visuals
 
 # Live Agent Bridge (hidden background session via --headless, or visible GUI via --agent-bridge / Tools -> Enable Agent Bridge)
 ./build/urdf-editor --headless resources/r2d2.urdf &
