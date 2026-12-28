@@ -1604,7 +1604,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             if (!sr.ok) {
                 if (sr.changed) any_changed = true;
                 return failBatchStep(i, sub_cmd, sr.error.code, sr.error.field, sr.error.message,
-                                     nullptr, std::move(sr.warnings));
+                                     nullptr, sr.warnings);
             }
             if (sr.changed) any_changed = true;
             if (stop_on_check_failure) {
@@ -1612,7 +1612,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                     sr.result["valid"].is_boolean() && !sr.result["valid"].get<bool>()) {
                     return failBatchStep(i, sub_cmd, "validation_failed", "",
                                          "Validation check failed.", std::move(sr.result),
-                                         std::move(sr.warnings));
+                                         sr.warnings);
                 }
                 if (sub_cmd == "self-collision" && !singleCheckResultPassed(sub_cmd, sr.result)) {
                     const bool meets_min = !sr.result.contains("meets_min_tested_pairs") ||
@@ -1625,14 +1625,14 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                                          (!meets_min || !meets_full)
                                              ? "Self-collision coverage check failed."
                                              : "Self-collision check failed.",
-                                         std::move(sr.result), std::move(sr.warnings));
+                                         std::move(sr.result), sr.warnings);
                 }
                 if (sub_cmd == "render" && sr.result.contains("check_passed") &&
                     sr.result["check_passed"].is_boolean() &&
                     !sr.result["check_passed"].get<bool>()) {
                     return failBatchStep(i, sub_cmd, "framing_clipped", "",
                                          "Render framing check failed.", std::move(sr.result),
-                                         std::move(sr.warnings));
+                                         sr.warnings);
                 }
             }
             json step_entry{
