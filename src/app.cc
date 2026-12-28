@@ -58,6 +58,7 @@ App::App(int argc, char* argv[]) : bShowGrid_(true), document_id_(ipc::generateR
         }
         if (arg == "--headless") {
             headless_ = true;
+            start_agent_bridge_ = true;
             continue;
         }
         if (!arg.empty() && arg[0] != '-' && initial_file_path_.empty()) {
@@ -120,6 +121,9 @@ void App::setup() {
                                       /*record_recent=*/false, &load_err)) {
                 LOG_F(ERROR, "Failed to load initial file '%s': %s", initial_file_path_.c_str(),
                       load_err.c_str());
+                exit_code_ = 1;
+                bWindowShouldClose_ = true;
+                return;
             }
         }
         if (start_agent_bridge_) {

@@ -1717,7 +1717,10 @@ SelfCollisionReport detectSelfCollisionsDetailed(const Robot& robot) {
 
     robot.forEveryLink([&](const LinkNodePtr& link) {
         ++report.total_links;
-        if (link->link.collision.empty()) return;
+        if (link->link.collision.empty()) {
+            report.links_without_collision_names.push_back(link->link.name);
+            return;
+        }
         ++report.links_with_collision;
         LinkCollisionData entry;
         entry.link = link;

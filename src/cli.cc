@@ -622,8 +622,10 @@ void printLiveUsage(std::ostream& out) {
         << "              [--azimuth DEG --elevation DEG] [--eye x,y,z [--target x,y,z] "
            "[--auto-fit]]\n"
         << "              [--ortho|--persp] [--ortho-height M] [--fov DEG] [--margin F]\n"
-        << "              [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus|--focus-link L | --focus-joint J]\n"
-        << "              [--lighting default|studio] [--ground-shadow] [--labels|--no-labels]\n"
+        << "              [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus|--focus-link L | --focus-joint J] "
+           "[--focus-subtree]\n"
+        << "              [--lighting default|studio] [--ground-shadow [--frame-shadow]] "
+           "[--labels|--no-labels]\n"
         << "              [--fail-on-clipping] [--aa|--no-aa]\n"
         << "              [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
@@ -632,13 +634,15 @@ void printLiveUsage(std::ostream& out) {
            "renders)\n"
         << "              [--size WxH]\n\n"
         << "Hidden bridge lifecycle:\n"
-        << "  urdf-editor --agent-bridge --headless [robot.urdf] &   # start background session\n"
+        << "  urdf-editor --headless [robot.urdf] &                  # start hidden bridge\n"
+        << "  urdf-editor --agent-bridge --headless [robot.urdf] &   # explicit equivalent\n"
         << "  urdf-editor live list                                  # discover PID\n"
         << "  urdf-editor live status --pid <pid>                    # target explicitly\n"
         << "  kill -TERM <pid>                                       # clean shutdown\n\n"
         << "All inspect/structure/edit/batch commands work identically under `live <cmd>`.\n"
         << "Use `--args <json>`, `--args-file <path|->`, `--file <path>`, `--stdin`, `--summary`, "
-           "or `--group-undo` (for batch).\n";
+           "or `--group-undo` (collapses batch edits into 1 undo step; on mid-batch failure "
+           "applied steps remain as 1 undoable entry).\n";
 }
 
 // Parses typed flags for a subcommand into `args_json`. Returns 0 on success, 2 on usage error.
@@ -691,6 +695,8 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
         {"--no-labels", {"labels", false}},
         {"--fail-on-clipping", {"fail_on_clipping", true}},
         {"--ground-shadow", {"ground_shadow", true}},
+        {"--frame-shadow", {"frame_shadow", true}},
+        {"--focus-subtree", {"focus_subtree", true}},
         {"--require-full-coverage", {"require_full_coverage", true}},
         {"--reset", {"reset", true}},
         {"--no-clamp", {"clamp", false}},
@@ -1931,8 +1937,6 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
 
 bool shouldRunHeadless(int argc, char* argv[]) {
     bool saw_positional = false;
-    bool saw_agent_bridge = false;
-    bool saw_headless = false;
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         const std::string arg(argv[i]);
@@ -1942,12 +1946,7 @@ bool shouldRunHeadless(int argc, char* argv[]) {
             }
             continue;
         }
-        if (arg == "--agent-bridge") {
-            saw_agent_bridge = true;
-            continue;
-        }
-        if (arg == "--headless") {
-            saw_headless = true;
+        if (arg == "--agent-bridge" || arg == "--headless") {
             continue;
         }
         if (!arg.empty() && arg[0] == '-') {
@@ -1960,13 +1959,13 @@ bool shouldRunHeadless(int argc, char* argv[]) {
             }
         }
     }
-    return saw_headless && !saw_agent_bridge;
+    return false;
 }
 
 void printUsage(std::ostream& out, const std::string& prog_name) {
     out << "Usage:\n"
         << "  " << prog_name
-        << " [--agent-bridge [--headless]] [robot.urdf|robot.xacro]   Launch GUI / hidden bridge\n"
+        << " [--agent-bridge] [--headless] [robot.urdf|robot.xacro]   Launch GUI / hidden bridge\n"
         << "  " << prog_name
         << " <command> <file|--new [name]> [options]                  Headless JSON CLI\n"
         << "  " << prog_name
@@ -2012,15 +2011,22 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  --azimuth DEG --elevation DEG                 Auto-framed custom spherical view\n"
         << "  --eye x,y,z [--target x,y,z] [--auto-fit]     Explicit camera (auto-fit keeps dir)\n"
         << "  --ortho|--persp [--ortho-height M|--fov DEG]  Projection & scale/FOV\n"
-        << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08)\n"
+        << "  --margin F                Viewport framing margin in [0, 0.45) (default 0.08; "
+           "ignored "
+           "with explicit --ortho-height or perspective --eye without --auto-fit)\n"
         << "  --bg #RRGGBB[AA]|r,g,b[,a]  Background color (default LIGHTGRAY, or #E8ECF0 studio)\n"
         << "  --lighting default|studio Lighting rig preset (default: default)\n"
-        << "  --ground-shadow           Draw planar projected ground contact shadow\n"
+        << "  --ground-shadow           Draw planar projected ground shadow & report shadow "
+           "bounds\n"
+        << "  --frame-shadow            With --ground-shadow: include shadow in auto-fit & clip "
+           "checks\n"
         << "  --labels | --no-labels    Toggle non-overlapping contact-sheet label bars\n"
-        << "  --fail-on-clipping        Exit 1 with check_passed=false if any view clips\n"
+        << "  --fail-on-clipping        Exit 1 with check_passed=false if any view clips or is "
+           "empty (still writes PNG)\n"
         << "  --aa | --no-aa            Force or disable 2x supersampling (default: auto <=2048)\n"
         << "  --focus|--focus-link <L>  Frame a specific link instead of the whole robot\n"
         << "  --focus-joint <J>         Center on a joint origin and frame its child link\n"
+        << "  --focus-subtree           With --focus/--focus-joint: include all descendant links\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
         << "                            (default: visuals,grid; use --overlays visuals for "
            "clean renders)\n"
@@ -2060,8 +2066,8 @@ int runHeadless(const std::vector<std::string>& args, std::ostream& out, std::os
     }
 
     if (first == "--headless") {
-        err << "Error: --headless requires --agent-bridge (or run a headless subcommand directly, "
-               "e.g. 'urdf-editor render <file> -o out.png').\n";
+        err << "Error: '--headless' launches the hidden IPC bridge only when passed directly to "
+               "'urdf-editor --headless [robot.urdf]' (not as a headless CLI subcommand).\n";
         return 2;
     }
 

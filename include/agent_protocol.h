@@ -113,6 +113,8 @@ struct RenderSceneArgs {
     std::optional<std::string> focus_link;
     // Optional joint name whose world origin and child link frame the camera.
     std::optional<std::string> focus_joint;
+    // When true with focus_link or focus_joint, frames the target link plus all descendant links.
+    bool focus_subtree = false;
     // Optional Z-up spherical azimuth angle in degrees (0 = +X front, +90 = +Y left).
     std::optional<float> azimuth_deg;
     // Optional Z-up spherical elevation angle in degrees (0 = horizon, +90 = +Z top).
@@ -137,10 +139,13 @@ struct RenderSceneArgs {
     std::optional<bool> supersample;
     // When true, draws non-overlapping label header bars on contact-sheet tiles.
     bool show_labels = true;
-    // When true, marks the render semantic check failed (check_passed=false) if any view clips.
+    // When true, marks the render semantic check failed (check_passed=false) if any view clips or
+    // has no renderable geometry in framing scope.
     bool fail_on_clipping = false;
     // When true, draws a planar projected ground shadow onto z = min(0, bounds.min.z).
     bool ground_shadow = false;
+    // When true with ground_shadow, includes the projected shadow in auto-fit and clipping checks.
+    bool frame_shadow = false;
     // Lighting preset: "default" or "studio" (bright balanced fill for side/rear clarity).
     std::string lighting = "default";
     // When true, allows overwriting an existing output PNG file on disk.

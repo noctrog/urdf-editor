@@ -1169,14 +1169,19 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         return finishHook(hooks.on_select(parsed), /*sync_robot_after=*/false);
     }
     if (cmd == "render") {
-        if (auto unk = rejectUnknownKeys(args, {"output",        "width",       "height",
-                                                "view",          "views",       "projection",
-                                                "focus",         "focus_joint", "azimuth_deg",
-                                                "elevation_deg", "eye",         "target",
-                                                "auto_fit",      "overlays",    "margin",
-                                                "ortho_height",  "fov_deg",     "background",
-                                                "supersample",   "labels",      "fail_on_clipping",
-                                                "ground_shadow", "lighting",    "overwrite"},
+        if (auto unk = rejectUnknownKeys(args, {"output",        "width",
+                                                "height",        "view",
+                                                "views",         "projection",
+                                                "focus",         "focus_joint",
+                                                "focus_subtree", "azimuth_deg",
+                                                "elevation_deg", "eye",
+                                                "target",        "auto_fit",
+                                                "overlays",      "margin",
+                                                "ortho_height",  "fov_deg",
+                                                "background",    "supersample",
+                                                "labels",        "fail_on_clipping",
+                                                "ground_shadow", "frame_shadow",
+                                                "lighting",      "overwrite"},
                                          "args")) {
             return failOp(*unk);
         }
@@ -1198,13 +1203,23 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             !readOptString(args, "view", parsed.view, err) ||
             !readOptString(args, "projection", parsed.projection, err) ||
             !readOptFloat(args, "margin", parsed.margin, "", err) ||
+            !readOptBool(args, "focus_subtree", parsed.focus_subtree, err) ||
             !readOptBool(args, "auto_fit", parsed.auto_fit, err) ||
             !readOptBool(args, "labels", parsed.show_labels, err) ||
             !readOptBool(args, "fail_on_clipping", parsed.fail_on_clipping, err) ||
             !readOptBool(args, "ground_shadow", parsed.ground_shadow, err) ||
+            !readOptBool(args, "frame_shadow", parsed.frame_shadow, err) ||
             !readOptString(args, "lighting", parsed.lighting, err) ||
             !readOptBool(args, "overwrite", parsed.overwrite, err)) {
             return failOp(err);
+        }
+        if (args.contains("auto_fit") && !args.contains("eye")) {
+            return fail("invalid_argument", "'auto_fit' requires 'eye'.", "auto_fit");
+        }
+        if (args.contains("frame_shadow") && !parsed.ground_shadow &&
+            (parsed.frame_shadow || !args.contains("ground_shadow"))) {
+            return fail("invalid_argument", "'frame_shadow' requires 'ground_shadow' to be true.",
+                        "frame_shadow");
         }
         if (args.contains("views")) {
             if (!args["views"].is_array() || args["views"].empty()) {
@@ -1395,15 +1410,28 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             return fail("invalid_argument", "'lighting' must be 'default' or 'studio'.",
                         "lighting");
         }
-        if (args.contains("focus") && !args["focus"].is_null()) {
+        if (args.contains("focus")) {
             std::string f;
-            if (!readStrictString(args["focus"], f, "focus", err)) return failOp(err);
-            if (!f.empty()) parsed.focus_link = std::move(f);
+            if (!readStrictString(args["focus"], f, "focus", err) || f.empty()) {
+                return err.code.empty() ? fail("invalid_argument",
+                                               "'focus' must be a non-empty string.", "focus")
+                                        : failOp(err);
+            }
+            parsed.focus_link = std::move(f);
         }
-        if (args.contains("focus_joint") && !args["focus_joint"].is_null()) {
+        if (args.contains("focus_joint")) {
             std::string fj;
-            if (!readStrictString(args["focus_joint"], fj, "focus_joint", err)) return failOp(err);
-            if (!fj.empty()) parsed.focus_joint = std::move(fj);
+            if (!readStrictString(args["focus_joint"], fj, "focus_joint", err) || fj.empty()) {
+                return err.code.empty()
+                           ? fail("invalid_argument", "'focus_joint' must be a non-empty string.",
+                                  "focus_joint")
+                           : failOp(err);
+            }
+            parsed.focus_joint = std::move(fj);
+        }
+        if (args.contains("focus_subtree") && !parsed.focus_link && !parsed.focus_joint) {
+            return fail("invalid_argument", "'focus_subtree' requires 'focus' or 'focus_joint'.",
+                        "focus_subtree");
         }
         if (args.contains("eye")) {
             Vector3 eye{};
@@ -1509,7 +1537,8 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
         }
         auto failBatchStep = [&](size_t i, const std::string& sub_cmd, const std::string& code,
                                  const std::string& field, const std::string& msg,
-                                 json failed_step_result = nullptr) {
+                                 json failed_step_result = nullptr,
+                                 std::vector<std::string> failed_step_warnings = {}) {
             if (ctx.history && ctx.history->revision() != rev_before) {
                 any_changed = true;
             }
@@ -1520,6 +1549,9 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                                  {"error", {{"code", code}, {"field", field}, {"message", msg}}}};
             if (!failed_step_result.is_null()) {
                 failed_entry["result"] = std::move(failed_step_result);
+            }
+            if (!failed_step_warnings.empty()) {
+                failed_entry["warnings"] = std::move(failed_step_warnings);
             }
             steps_out.push_back(std::move(failed_entry));
             out.ok = false;
@@ -1571,14 +1603,16 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             }
             if (!sr.ok) {
                 if (sr.changed) any_changed = true;
-                return failBatchStep(i, sub_cmd, sr.error.code, sr.error.field, sr.error.message);
+                return failBatchStep(i, sub_cmd, sr.error.code, sr.error.field, sr.error.message,
+                                     nullptr, std::move(sr.warnings));
             }
             if (sr.changed) any_changed = true;
             if (stop_on_check_failure) {
                 if (sub_cmd == "validate" && sr.result.contains("valid") &&
                     sr.result["valid"].is_boolean() && !sr.result["valid"].get<bool>()) {
                     return failBatchStep(i, sub_cmd, "validation_failed", "",
-                                         "Validation check failed.", std::move(sr.result));
+                                         "Validation check failed.", std::move(sr.result),
+                                         std::move(sr.warnings));
                 }
                 if (sub_cmd == "self-collision" && !singleCheckResultPassed(sub_cmd, sr.result)) {
                     const bool meets_min = !sr.result.contains("meets_min_tested_pairs") ||
@@ -1591,14 +1625,14 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                                          (!meets_min || !meets_full)
                                              ? "Self-collision coverage check failed."
                                              : "Self-collision check failed.",
-                                         std::move(sr.result));
+                                         std::move(sr.result), std::move(sr.warnings));
                 }
                 if (sub_cmd == "render" && sr.result.contains("check_passed") &&
                     sr.result["check_passed"].is_boolean() &&
                     !sr.result["check_passed"].get<bool>()) {
                     return failBatchStep(i, sub_cmd, "framing_clipped", "",
-                                         "Render framing check failed (geometry clipped).",
-                                         std::move(sr.result));
+                                         "Render framing check failed.", std::move(sr.result),
+                                         std::move(sr.warnings));
                 }
             }
             json step_entry{
@@ -1611,7 +1645,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
                 "status",        "capabilities",   "tree",           "get-robot",     "get-link",
                 "get-joint",     "get-materials",  "get-pose",       "get-transform", "bounds",
                 "validate",      "stats",          "self-collision", "export-urdf",   "render",
-                "clone-subtree", "mirror-subtree",
+                "clone-subtree", "mirror-subtree", "add-compound",
             };
             const bool is_preview =
                 !sr.changed && (sub_cmd == "compute-inertia" || sub_cmd == "fit-collision");
@@ -1902,14 +1936,18 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             return failOp(err);
         }
         const urdf::SelfCollisionReport rep = urdf::detectSelfCollisionsDetailed(*ctx.robot);
-        const bool full_coverage =
-            (rep.tested_pairs == rep.eligible_pairs) && rep.skipped_geometries.empty();
-        const bool meets_min_tested_pairs =
-            !min_tested_pairs || rep.tested_pairs >= *min_tested_pairs;
-        const bool meets_full_coverage = !require_full_coverage || full_coverage;
         const size_t links_without_collision = (rep.total_links >= rep.links_with_collision)
                                                    ? (rep.total_links - rep.links_with_collision)
                                                    : 0;
+        const bool full_coverage = (links_without_collision == 0) &&
+                                   (rep.tested_pairs == rep.eligible_pairs) &&
+                                   rep.skipped_geometries.empty();
+        const bool meets_min_tested_pairs =
+            !min_tested_pairs || rep.tested_pairs >= *min_tested_pairs;
+        const bool meets_full_coverage = !require_full_coverage || full_coverage;
+        if (rep.eligible_pairs == 0) {
+            out.warnings.push_back("No non-adjacent link pairs exist to test for self-collision.");
+        }
         json pairs = json::array();
         json contacts = json::array();
         for (const auto& p : rep.pairs) {
@@ -1941,6 +1979,7 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
              {{"total_links", rep.total_links},
               {"links_with_collision", rep.links_with_collision},
               {"links_without_collision", links_without_collision},
+              {"links_without_collision_names", rep.links_without_collision_names},
               {"collision_geometries", rep.collision_geometries},
               {"candidate_pairs", rep.candidate_pairs},
               {"eligible_pairs", rep.eligible_pairs},
@@ -2796,6 +2835,9 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
 
     if (cmd == "set-pose") {
         if (auto unk = rejectUnknownKeys(args, {"joints", "reset", "clamp", "strict"}, "args")) {
+            unk->message +=
+                " (wrap joint targets in {\"joints\": {...}}, or use --yaml / --set for flat "
+                "mappings)";
             return failOp(*unk);
         }
         bool reset = false;
@@ -2938,7 +2980,8 @@ std::string buildCapabilitiesJson(bool pretty) {
         {"self-collision",
          {{"min_tested_pairs", "uint?(fail check if tested_pairs < N)"},
           {"require_full_coverage",
-           "bool?(fail check unless tested_pairs == eligible_pairs and no skipped geometries)"}}},
+           "bool?(fail check unless links_without_collision == 0, tested_pairs == eligible_pairs, "
+           "and no skipped geometries)"}}},
         {"export-urdf", {{"target_dir", "string?"}}},
         {"rename-robot", {{"name", "string"}}},
         {"add-joint",
@@ -3033,6 +3076,8 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"projection", "persp|ortho?(default persp)"},
           {"focus", "string?(link name; mutually exclusive with focus_joint)"},
           {"focus_joint", "string?(joint name; centers on joint origin and frames child link)"},
+          {"focus_subtree",
+           "bool?(with focus or focus_joint: frame target link plus all descendant links)"},
           {"azimuth_deg", "float?(Z-up degrees, 0=+X front, +90=+Y left; auto-framed)"},
           {"elevation_deg", "float[-90..90]?(degrees above XY horizon; auto-framed)"},
           {"eye", "vec3?"},
@@ -3047,8 +3092,14 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"background", "render_background?(default LIGHTGRAY, or #E8ECF0 with studio lighting)"},
           {"supersample", "bool?(default auto 2x when 2*tile<=4096, else 1x; false disables SSAA)"},
           {"labels", "bool?(contact sheet non-overlapping top label bar; default true)"},
-          {"fail_on_clipping", "bool?(default false; sets check_passed=false if any view clips)"},
-          {"ground_shadow", "bool?(default false; draws planar ground shadow)"},
+          {"fail_on_clipping",
+           "bool?(default false; sets check_passed=false if any view clips or has no renderable "
+           "geometry; still writes the diagnostic PNG)"},
+          {"ground_shadow",
+           "bool?(default false; draws planar ground shadow and reports shadow "
+           "clipping in framing)"},
+          {"frame_shadow",
+           "bool?(with ground_shadow: include projected shadow in auto-fit and fail_on_clipping)"},
           {"lighting", "default|studio?(default 'default'; 'studio' adds balanced fill/rim light)"},
           {"overwrite", "bool?(default false)"}}},
         {"batch",
@@ -3056,11 +3107,12 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"stop_on_check_failure", "bool?(default true)"},
           {"summary",
            "bool?(default false; omits bulky per-step mutation results, preserves read-only, "
-           "preview, and clone/mirror name maps)"},
+           "preview, add-compound indices, and clone/mirror name maps)"},
           {"group_undo",
            "bool?(default false; collapses all undoable document edits in the batch into one "
-           "undo step; pose changes via set-pose remain outside undo history; forbids "
-           "new/open/reload/undo/redo inside the batch)"}}},
+           "undo step; on mid-batch failure earlier edits remain as 1 undoable step; pose changes "
+           "via set-pose remain outside undo history; forbids new/open/reload/undo/redo inside "
+           "the batch)"}}},
     };
     json types = {
         {"vec3", "[x, y, z] finite numbers"},
@@ -3336,10 +3388,19 @@ std::string buildCapabilitiesJson(bool pretty) {
                 "required": ["output"],
                 "dependentRequired": {
                     "auto_fit": ["eye"],
-                    "target": ["eye"]
+                    "target": ["eye"],
+                    "frame_shadow": ["ground_shadow"]
                 },
                 "allOf": [
                     {"not": {"required": ["focus", "focus_joint"]}},
+                    {
+                        "if": {"required": ["focus_subtree"]},
+                        "then": {"anyOf": [{"required": ["focus"]}, {"required": ["focus_joint"]}]}
+                    },
+                    {
+                        "if": {"properties": {"frame_shadow": {"const": true}}, "required": ["frame_shadow"]},
+                        "then": {"properties": {"ground_shadow": {"const": true}}, "required": ["ground_shadow"]}
+                    },
                     {"not": {"required": ["view", "views"]}},
                     {"not": {"required": ["view", "eye"]}},
                     {"not": {"required": ["view", "azimuth_deg"]}},
@@ -3365,8 +3426,9 @@ std::string buildCapabilitiesJson(bool pretty) {
                     "view": {"enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
                     "views": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/render_view_spec"}},
                     "projection": {"enum": ["persp", "ortho"]},
-                    "focus": {"type": "string"},
-                    "focus_joint": {"type": "string"},
+                    "focus": {"type": "string", "minLength": 1},
+                    "focus_joint": {"type": "string", "minLength": 1},
+                    "focus_subtree": {"type": "boolean"},
                     "azimuth_deg": {"type": "number"},
                     "elevation_deg": {"type": "number", "minimum": -90, "maximum": 90},
                     "eye": {"$ref": "#/$defs/vec3"},
@@ -3381,6 +3443,7 @@ std::string buildCapabilitiesJson(bool pretty) {
                     "labels": {"type": "boolean"},
                     "fail_on_clipping": {"type": "boolean"},
                     "ground_shadow": {"type": "boolean"},
+                    "frame_shadow": {"type": "boolean"},
                     "lighting": {"enum": ["default", "studio"]},
                     "overwrite": {"type": "boolean"}
                 }
@@ -3522,6 +3585,8 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
     const int indent = pretty ? 2 : -1;
     std::string id;
     std::string cmd;
+    bool response_changed = false;
+    const uint64_t start_rev = ctx.history ? ctx.history->revision() : 0;
     try {
         if (hooks.get_active_robot) {
             ctx.robot = hooks.get_active_robot();
@@ -3619,19 +3684,68 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
             }
         }
 
-        SingleResult sr = dispatchSingle(cmd, args, ctx, hooks, /*in_batch=*/false);
+        ExecutionHooks tracked_hooks = hooks;
+        if (hooks.on_mutated) {
+            tracked_hooks.on_mutated = [&]() {
+                response_changed = true;
+                hooks.on_mutated();
+            };
+        }
+        if (hooks.on_pose_changed) {
+            tracked_hooks.on_pose_changed = [&]() {
+                response_changed = true;
+                hooks.on_pose_changed();
+            };
+        }
+        auto trackHookResult = [&](HookResult hr) -> HookResult {
+            if (hr.ok && hr.changed) response_changed = true;
+            return hr;
+        };
+        if (hooks.on_new) {
+            tracked_hooks.on_new = [&](const NewDocArgs& a) {
+                return trackHookResult(hooks.on_new(a));
+            };
+        }
+        if (hooks.on_open) {
+            tracked_hooks.on_open = [&](const OpenDocArgs& a) {
+                return trackHookResult(hooks.on_open(a));
+            };
+        }
+        if (hooks.on_reload) {
+            tracked_hooks.on_reload = [&](const ReloadDocArgs& a) {
+                return trackHookResult(hooks.on_reload(a));
+            };
+        }
+        if (hooks.on_save) {
+            tracked_hooks.on_save = [&](const SaveDocArgs& a) {
+                return trackHookResult(hooks.on_save(a));
+            };
+        }
+        if (hooks.on_select) {
+            tracked_hooks.on_select = [&](const SelectNodeArgs& a) {
+                return trackHookResult(hooks.on_select(a));
+            };
+        }
+        if (hooks.on_render) {
+            tracked_hooks.on_render = [&](const RenderSceneArgs& a) {
+                return trackHookResult(hooks.on_render(a));
+            };
+        }
+
+        SingleResult sr = dispatchSingle(cmd, args, ctx, tracked_hooks, /*in_batch=*/false);
+        if (sr.changed) response_changed = true;
         const std::optional<bool> check_passed = computeCheckPassed(cmd, sr);
         if (!sr.ok) {
             const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
             json env = makeErrEnvelope(id, cmd, sr.error.code, sr.error.message, sr.error.field,
-                                       em.doc_id, em.doc_rev, em.pose_rev, sr.changed);
+                                       em.doc_id, em.doc_rev, em.pose_rev, response_changed);
             if (check_passed.has_value()) {
                 env["check_passed"] = *check_passed;
             }
             if (!sr.result.is_null()) {
                 env["result"] = std::move(sr.result);
             }
-            return {false, sr.changed, dumpSafeJson(env, indent)};
+            return {false, response_changed, dumpSafeJson(env, indent)};
         }
 
         json env =
@@ -3641,16 +3755,22 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         }
         return {true, sr.changed, dumpSafeJson(env, indent)};
     } catch (const std::exception& e) {
+        if (ctx.history && ctx.history->revision() != start_rev) {
+            response_changed = true;
+        }
         const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
         json env = makeErrEnvelope(id, cmd, "internal_error", e.what(), "", em.doc_id, em.doc_rev,
-                                   em.pose_rev);
-        return {false, false, dumpSafeJson(env, indent)};
+                                   em.pose_rev, response_changed);
+        return {false, response_changed, dumpSafeJson(env, indent)};
     } catch (...) {
+        if (ctx.history && ctx.history->revision() != start_rev) {
+            response_changed = true;
+        }
         const SafeErrorMetadata em = readSafeErrorMetadata(ctx, hooks);
         json env =
             makeErrEnvelope(id, cmd, "internal_error", "Unexpected error while executing request.",
-                            "", em.doc_id, em.doc_rev, em.pose_rev);
-        return {false, false, dumpSafeJson(env, indent)};
+                            "", em.doc_id, em.doc_rev, em.pose_rev, response_changed);
+        return {false, response_changed, dumpSafeJson(env, indent)};
     }
 }
 

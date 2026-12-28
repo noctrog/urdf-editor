@@ -955,6 +955,8 @@ struct SelfCollisionReport {
     size_t total_links = 0;
     // Count of links declaring at least one collision element.
     size_t links_with_collision = 0;
+    // Names of links declaring no collision elements (in tree traversal order).
+    std::vector<std::string> links_without_collision_names;
     // Total collision elements encountered across all links.
     size_t collision_geometries = 0;
     // Total unordered pairs of collidable links considered.

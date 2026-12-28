@@ -1333,56 +1333,28 @@ double cylinderSupport(const FramingSamples::WorldCylinder& cyl, Vector3 dir) {
            static_cast<double>(cyl.radius) * std::hypot(dx, dy);
 }
 
-// Evaluates a point on the cylinder cap ring at direction (cos_a, sin_a) and cap sign z_sign
-// (-1/+1).
-Vector3 cylinderCapPoint(const FramingSamples::WorldCylinder& cyl, float cos_a, float sin_a,
-                         float z_sign) {
-    const float rx = cyl.radius * cos_a;
-    const float ry = cyl.radius * sin_a;
-    const float hz = z_sign * cyl.half_length;
-    return {
-        cyl.center.x + rx * cyl.axis_x.x + ry * cyl.axis_y.x + hz * cyl.axis_z.x,
-        cyl.center.y + rx * cyl.axis_x.y + ry * cyl.axis_y.y + hz * cyl.axis_z.y,
-        cyl.center.z + rx * cyl.axis_x.z + ry * cyl.axis_y.z + hz * cyl.axis_z.z,
-    };
-}
-
-// Invokes fn for the 32 rendered cap vertices on both ends of cyl plus camera-aligned radial
-// cap extremes along right and cam_up for perspective framing and clipping checks.
-template <typename Fn>
-void forEachCylinderPerspectivePoint(const FramingSamples::WorldCylinder& cyl, Vector3 right,
-                                     Vector3 cam_up, Fn&& fn) {
-    constexpr int kCylinderSlices = 32;
-    for (int k = 0; k < kCylinderSlices; ++k) {
-        const float ang = (2.0F * PI * static_cast<float>(k)) / static_cast<float>(kCylinderSlices);
-        const float ca = std::cos(ang);
-        const float sa = std::sin(ang);
-        fn(cylinderCapPoint(cyl, ca, sa, -1.0F));
-        fn(cylinderCapPoint(cyl, ca, sa, 1.0F));
-    }
-    const Vector3 dirs[2] = {right, cam_up};
-    for (const Vector3& d : dirs) {
-        const double dx = static_cast<double>(Vector3DotProduct(cyl.axis_x, d));
-        const double dy = static_cast<double>(Vector3DotProduct(cyl.axis_y, d));
-        const double norm = std::hypot(dx, dy);
-        if (norm > 1e-8) {
-            const float ca = static_cast<float>(dx / norm);
-            const float sa = static_cast<float>(dy / norm);
-            fn(cylinderCapPoint(cyl, ca, sa, -1.0F));
-            fn(cylinderCapPoint(cyl, ca, sa, 1.0F));
-            fn(cylinderCapPoint(cyl, -ca, -sa, -1.0F));
-            fn(cylinderCapPoint(cyl, -ca, -sa, 1.0F));
+// Collects a link and all of its descendants in the kinematic tree into out.
+void collectSubtreeLinks(const urdf::LinkNode* root, std::set<const urdf::LinkNode*>& out) {
+    if (!root || !out.insert(root).second) return;
+    for (const auto& j : root->children) {
+        if (j && j->child) {
+            collectSubtreeLinks(j->child.get(), out);
         }
     }
 }
 
-// Collects tight per-geometry framing samples from links matching filter_link (or all links when
+// Collects tight per-geometry framing samples from links matching filter_links (or all links when
 // null) and active overlays (including self-collision highlighted links' collision geometry).
-FramingSamples collectFramingSamples(const urdf::Robot& robot, const urdf::LinkNode* filter_link,
+// When fallback_when_hidden is false, disabling both visuals and collisions produces an empty set
+// (reflecting what is actually drawn); when true, falls back to collecting both for camera aim.
+FramingSamples collectFramingSamples(const urdf::Robot& robot,
+                                     const std::set<const urdf::LinkNode*>* filter_links,
                                      bool show_visuals, bool show_collisions,
-                                     const std::set<const urdf::LinkNode*>* colliding_links) {
+                                     const std::set<const urdf::LinkNode*>* colliding_links,
+                                     bool fallback_when_hidden = false) {
     FramingSamples out;
-    const bool neither_overlay = !show_visuals && !show_collisions && (colliding_links == nullptr);
+    const bool neither_overlay =
+        fallback_when_hidden && !show_visuals && !show_collisions && (colliding_links == nullptr);
     const bool use_vis = show_visuals || neither_overlay;
     const bool use_col = show_collisions || neither_overlay;
 
@@ -1460,7 +1432,7 @@ FramingSamples collectFramingSamples(const urdf::Robot& robot, const urdf::LinkN
     };
 
     robot.forEveryLink([&](const urdf::LinkNodePtr& link) {
-        if (filter_link != nullptr && link.get() != filter_link) return;
+        if (filter_links != nullptr && filter_links->count(link.get()) == 0) return;
         if (use_vis) {
             for (size_t i = 0; i < link->link.visual.size(); ++i) {
                 addGeom(link->link.visual[i].geometry, link->link.visual[i].origin,
@@ -1476,6 +1448,69 @@ FramingSamples collectFramingSamples(const urdf::Robot& robot, const urdf::LinkN
             }
         }
     });
+    return out;
+}
+
+// Projects framed geometry samples onto the planar ground shadow plane z = z_plane along the
+// active key light direction (matching drawGroundShadow) using exact linear projection of boxes,
+// meshes, spheres, and cylinders onto WorldCylinder ellipses/cylinders so analytical support
+// extents never underestimate the rendered silhouette at any rotation angle.
+FramingSamples projectShadowSamples(const FramingSamples& src, float z_plane,
+                                    bool studio_lighting) {
+    FramingSamples out;
+    const Vector3 light_dir =
+        Vector3Normalize(studio_lighting ? kStudioKeyDirection : kKeyLightDirection);
+    if (light_dir.z <= 0.05F) return out;
+    const float kx = -light_dir.x / light_dir.z;
+    const float ky = -light_dir.y / light_dir.z;
+    const float z_out = z_plane + 0.0005F;
+    auto finiteV = [](Vector3 v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    auto projPoint = [&](Vector3 p) -> Vector3 {
+        const float dz = p.z - z_plane;
+        return {p.x + kx * dz, p.y + ky * dz, z_out};
+    };
+    auto projVec = [&](Vector3 v) -> Vector3 { return {v.x + kx * v.z, v.y + ky * v.z, 0.0F}; };
+
+    out.points.reserve(src.points.size());
+    for (const Vector3& p : src.points) {
+        const Vector3 q = projPoint(p);
+        if (finiteV(q)) {
+            out.points.push_back(q);
+        } else {
+            out.overflowed = true;
+        }
+    }
+
+    // Orthonormal basis perpendicular to light_dir spans each sphere's exact silhouette circle;
+    // projecting that circle onto z = z_plane gives an exact flat ellipse (WorldCylinder with
+    // half_len = 0).
+    const Vector3 ref =
+        (std::abs(light_dir.z) < 0.9F) ? Vector3{0.0F, 0.0F, 1.0F} : Vector3{1.0F, 0.0F, 0.0F};
+    const Vector3 lu = Vector3Normalize(Vector3CrossProduct(light_dir, ref));
+    const Vector3 lu_p = projVec(lu);
+    const Vector3 lv_p = projVec(Vector3CrossProduct(light_dir, lu));
+    out.cylinders.reserve(src.spheres.size() + src.cylinders.size());
+    for (const auto& sph : src.spheres) {
+        const Vector3 cp = projPoint(sph.center);
+        if (finiteV(cp) && finiteV(lu_p) && finiteV(lv_p)) {
+            out.cylinders.push_back({cp, lu_p, lv_p, {0.0F, 0.0F, 0.0F}, sph.radius, 0.0F});
+        } else {
+            out.overflowed = true;
+        }
+    }
+    for (const auto& cyl : src.cylinders) {
+        const Vector3 cp = projPoint(cyl.center);
+        const Vector3 axp = projVec(cyl.axis_x);
+        const Vector3 ayp = projVec(cyl.axis_y);
+        const Vector3 azp = projVec(cyl.axis_z);
+        if (finiteV(cp) && finiteV(axp) && finiteV(ayp) && finiteV(azp)) {
+            out.cylinders.push_back({cp, axp, ayp, azp, cyl.radius, cyl.half_length});
+        } else {
+            out.overflowed = true;
+        }
+    }
     return out;
 }
 
@@ -1642,7 +1677,117 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
             }
             expandUv(u0, u1, v0, v1);
         } else {
-            forEachCylinderPerspectivePoint(cyl, right, cam_up, projectPoint);
+            // Exact analytical perspective bounds for a WorldCylinder (both 3D cylinders and
+            // flat projected shadow ellipses): linear-fractional extrema x/z and y/z on each
+            // cap ellipse P(t) = c + u*cos(t) + v*sin(t) satisfy A*cos(t) + B*sin(t) + D = 0.
+            const Vector3 rel_c = Vector3Subtract(cyl.center, cam.position);
+            const double zc = static_cast<double>(Vector3DotProduct(rel_c, forward));
+            const double rz = cylinderSupport(cyl, forward);
+            if (zc - rz <= near_clip) {
+                clipped_near = true;
+                if (zc + rz <= near_clip) continue;
+            }
+            if (zc + rz >= far_clip) {
+                clipped_far = true;
+            }
+            const double th_y = tan_half_fov;
+            const double th_x = th_y * aspect_d;
+            if (th_y <= kMinHalfExtent || th_x <= kMinHalfExtent) continue;
+
+            const double r_d = static_cast<double>(cyl.radius);
+            const double hl_d = static_cast<double>(cyl.half_length);
+            const double ux = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_x, right));
+            const double uy = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_x, cam_up));
+            const double uz = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_x, forward));
+            const double vx = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_y, right));
+            const double vy = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_y, cam_up));
+            const double vz = r_d * static_cast<double>(Vector3DotProduct(cyl.axis_y, forward));
+            const double zx = hl_d * static_cast<double>(Vector3DotProduct(cyl.axis_z, right));
+            const double zy = hl_d * static_cast<double>(Vector3DotProduct(cyl.axis_z, cam_up));
+            const double zz = hl_d * static_cast<double>(Vector3DotProduct(cyl.axis_z, forward));
+            const double base_x = static_cast<double>(Vector3DotProduct(rel_c, right));
+            const double base_y = static_cast<double>(Vector3DotProduct(rel_c, cam_up));
+            const double z_rad = std::hypot(uz, vz);
+
+            auto projectCamCoord = [&](double x_c, double y_c, double z_c) {
+                if (z_c < near_clip - 1e-9) return;
+                const double z_eff = std::max(z_c, near_clip);
+                const float su = static_cast<float>(0.5 + 0.5 * (x_c / (z_eff * th_x)));
+                const float sv = static_cast<float>(0.5 - 0.5 * (y_c / (z_eff * th_y)));
+                if (std::isfinite(su) && std::isfinite(sv)) {
+                    expandUv(su, su, sv, sv);
+                }
+            };
+
+            const int cap_count = (cyl.half_length > 0.0F) ? 2 : 1;
+            for (int ci = 0; ci < cap_count; ++ci) {
+                const double s = (cap_count == 1) ? 0.0 : ((ci == 0) ? -1.0 : 1.0);
+                const double cx = base_x + s * zx;
+                const double cy = base_y + s * zy;
+                const double cz = zc + s * zz;
+                if (cz + z_rad < near_clip - 1e-9) continue;
+
+                auto evalAngle = [&](double theta) {
+                    const double ct = std::cos(theta);
+                    const double st = std::sin(theta);
+                    projectCamCoord(cx + ux * ct + vx * st, cy + uy * ct + vy * st,
+                                    cz + uz * ct + vz * st);
+                };
+                auto evalAxisExtrema = [&](double ca, double ua, double va) {
+                    const double a_coef = va * cz - ca * vz;
+                    const double b_coef = ca * uz - ua * cz;
+                    const double d_coef = va * uz - ua * vz;
+                    const double r_coef = std::hypot(a_coef, b_coef);
+                    if (r_coef > 1e-12 && std::abs(d_coef) <= r_coef + 1e-12) {
+                        const double phi = std::atan2(b_coef, a_coef);
+                        const double alpha = std::acos(std::clamp(-d_coef / r_coef, -1.0, 1.0));
+                        evalAngle(phi + alpha);
+                        evalAngle(phi - alpha);
+                    }
+                };
+                evalAngle(0.0);
+                evalAxisExtrema(cx, ux, vx);
+                evalAxisExtrema(cy, uy, vy);
+                if (cz - z_rad < near_clip && z_rad > 1e-12) {
+                    const double phi_z = std::atan2(vz, uz);
+                    const double alpha_z =
+                        std::acos(std::clamp((near_clip - cz) / z_rad, -1.0, 1.0));
+                    evalAngle(phi_z + alpha_z);
+                    evalAngle(phi_z - alpha_z);
+                }
+            }
+            // When a 3D cylinder straddles the near plane, evaluate the exact analytical X and Y
+            // extrema of the barrel cross-section at z = near_clip (constrained to |s(theta)| <=
+            // 1; the boundary endpoints s(theta) = +/-1 are already evaluated by the cap loop).
+            if (cyl.half_length > 0.0F && zc - rz <= near_clip && zc + rz > near_clip &&
+                std::abs(zz) > 1e-12) {
+                auto evalBarrelAngle = [&](double theta) {
+                    const double ct = std::cos(theta);
+                    const double st = std::sin(theta);
+                    const double z_mid = zc + uz * ct + vz * st;
+                    const double s = (near_clip - z_mid) / zz;
+                    if (s >= -1.0 - 1e-9 && s <= 1.0 + 1e-9) {
+                        const double sc = std::clamp(s, -1.0, 1.0);
+                        projectCamCoord(base_x + ux * ct + vx * st + sc * zx,
+                                        base_y + uy * ct + vy * st + sc * zy, near_clip);
+                    }
+                };
+                const double ax = ux - (uz / zz) * zx;
+                const double bx = vx - (vz / zz) * zx;
+                const double ay = uy - (uz / zz) * zy;
+                const double by = vy - (vz / zz) * zy;
+                evalBarrelAngle(0.0);
+                if (std::hypot(ax, bx) > 1e-12) {
+                    const double tx = std::atan2(bx, ax);
+                    evalBarrelAngle(tx);
+                    evalBarrelAngle(tx + PI);
+                }
+                if (std::hypot(ay, by) > 1e-12) {
+                    const double ty = std::atan2(by, ay);
+                    evalBarrelAngle(ty);
+                    evalBarrelAngle(ty + PI);
+                }
+            }
         }
     }
 
@@ -1866,6 +2011,14 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return hookErr("invalid_argument", "'focus' and 'focus_joint' cannot both be specified.",
                        "focus_joint");
     }
+    if (args.focus_subtree && !args.focus_link && !args.focus_joint) {
+        return hookErr("invalid_argument", "'focus_subtree' requires 'focus' or 'focus_joint'.",
+                       "focus_subtree");
+    }
+    if (args.frame_shadow && !args.ground_shadow) {
+        return hookErr("invalid_argument", "'frame_shadow' requires 'ground_shadow' to be true.",
+                       "frame_shadow");
+    }
     const bool has_angles = args.azimuth_deg.has_value() || args.elevation_deg.has_value();
     if (has_angles) {
         const float az = args.azimuth_deg.value_or(0.0F);
@@ -1993,14 +2146,27 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return err;
     }
 
-    const urdf::LinkNode* filter_link = nullptr;
+    std::set<const urdf::LinkNode*> filter_links;
+    const std::set<const urdf::LinkNode*>* filter_ptr = nullptr;
     std::optional<Vector3> joint_focus_origin;
+    out.framing_scope = "robot";
+    out.focus_link.reset();
+    out.focus_joint.reset();
     if (args.focus_link) {
         auto focus_res = ops::findLinkStrict(*robot, *args.focus_link);
         if (!focus_res.ok || !focus_res.value) {
             return hookErr(focus_res.error.code, focus_res.error.message, "focus");
         }
-        filter_link = focus_res.value->get();
+        const urdf::LinkNode* target_link = focus_res.value->get();
+        if (args.focus_subtree) {
+            collectSubtreeLinks(target_link, filter_links);
+            out.framing_scope = "link_subtree";
+        } else {
+            filter_links.insert(target_link);
+            out.framing_scope = "link";
+        }
+        filter_ptr = &filter_links;
+        out.focus_link = target_link->link.name;
     } else if (args.focus_joint) {
         auto j_res = ops::findJointStrict(*robot, *args.focus_joint);
         if (!j_res.ok || !j_res.value) {
@@ -2011,58 +2177,135 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             return hookErr(j_tf.error.code, j_tf.error.message, "focus_joint");
         }
         joint_focus_origin = j_tf.value->xyz;
-        filter_link = (*j_res.value)->child.get();
+        const urdf::LinkNode* child_link = (*j_res.value)->child.get();
+        if (child_link) {
+            if (args.focus_subtree) {
+                collectSubtreeLinks(child_link, filter_links);
+                out.framing_scope = "joint_subtree";
+            } else {
+                filter_links.insert(child_link);
+                out.framing_scope = "joint_child";
+            }
+            out.focus_link = child_link->link.name;
+        } else {
+            out.framing_scope = args.focus_subtree ? "joint_subtree" : "joint_child";
+        }
+        filter_ptr = &filter_links;
+        out.focus_joint = (*j_res.value)->joint.name;
     }
-    FramingSamples samples =
-        collectFramingSamples(*robot, filter_link, out.opts.show_visuals, out.opts.show_collisions,
-                              out.highlight_self_collisions ? &out.colliding_links : nullptr);
-    // Keep synthetic joint-focus fallback framing bounds separate from `samples` so clipping
-    // diagnostics only evaluate real geometry (plus the joint pivot point itself).
-    const bool joint_needs_fallback_box = joint_focus_origin.has_value() && samples.empty();
-    if (joint_focus_origin) {
-        samples.points.push_back(*joint_focus_origin);
-    }
+    // Visible geometry actually drawn in the framed scope (used for clipping & validity gates).
+    FramingSamples geom_samples =
+        collectFramingSamples(*robot, filter_ptr, out.opts.show_visuals, out.opts.show_collisions,
+                              out.highlight_self_collisions ? &out.colliding_links : nullptr,
+                              /*fallback_when_hidden=*/false);
+    FramingSamples samples = geom_samples;
+
+    // Camera-placement samples may fall back to hidden geometry (e.g. overlays=["frames"]) or a
+    // synthetic box around an empty joint pivot without falsely certifying visible geometry.
     FramingSamples fit_samples = samples;
-    if (joint_needs_fallback_box) {
-        constexpr float kJointFallbackHalf = 0.15F;
-        const float signs[2] = {-kJointFallbackHalf, kJointFallbackHalf};
-        for (float dx : signs) {
-            for (float dy : signs) {
-                for (float dz : signs) {
-                    fit_samples.points.push_back({joint_focus_origin->x + dx,
-                                                  joint_focus_origin->y + dy,
-                                                  joint_focus_origin->z + dz});
+    if (fit_samples.empty() && !out.opts.show_visuals && !out.opts.show_collisions &&
+        !out.highlight_self_collisions) {
+        fit_samples = collectFramingSamples(*robot, filter_ptr, /*show_visuals=*/true,
+                                            /*show_collisions=*/true, nullptr,
+                                            /*fallback_when_hidden=*/false);
+    }
+    if (joint_focus_origin) {
+        const bool joint_needs_fallback_box = fit_samples.empty();
+        fit_samples.points.push_back(*joint_focus_origin);
+        if (joint_needs_fallback_box) {
+            constexpr float kJointFallbackHalf = 0.15F;
+            const float signs[2] = {-kJointFallbackHalf, kJointFallbackHalf};
+            for (float dx : signs) {
+                for (float dy : signs) {
+                    for (float dz : signs) {
+                        fit_samples.points.push_back({joint_focus_origin->x + dx,
+                                                      joint_focus_origin->y + dy,
+                                                      joint_focus_origin->z + dz});
+                    }
                 }
             }
         }
     }
-    const ops::BoundsInfo bounds = framingSamplesBounds(fit_samples);
-    if (samples.overflowed || (!samples.empty() && !bounds.valid)) {
+    const ops::BoundsInfo robot_scope_bounds = framingSamplesBounds(fit_samples);
+    if (samples.overflowed || fit_samples.overflowed ||
+        (!fit_samples.empty() && !robot_scope_bounds.valid)) {
         return hookErr("invalid_argument", "Framed scene bounds overflow finite float range.");
     }
+    FramingSamples shadow_samples;
     if (out.opts.ground_shadow) {
-        if (filter_link == nullptr) {
-            out.opts.ground_shadow_z = bounds.valid ? std::min(0.0F, bounds.min_pt.z) : 0.0F;
-        } else {
-            const auto full_bounds = ops::computeBounds(*robot);
-            out.opts.ground_shadow_z =
-                (full_bounds.ok && full_bounds.value && full_bounds.value->valid)
-                    ? std::min(0.0F, full_bounds.value->min_pt.z)
-                    : 0.0F;
+        // Compute ground plane consistently from the full-scene geometry that drawGroundShadow()
+        // actually projects (never mixing in hidden collision boxes during focused renders).
+        const bool shadow_use_vis = out.opts.show_visuals || !out.opts.show_collisions;
+        const bool geom_matches_full_shadow =
+            (filter_ptr == nullptr && shadow_use_vis == out.opts.show_visuals &&
+             !out.opts.show_collisions && !out.highlight_self_collisions);
+        const FramingSamples full_shadow_src =
+            geom_matches_full_shadow
+                ? geom_samples
+                : collectFramingSamples(*robot, /*filter_links=*/nullptr, shadow_use_vis,
+                                        !shadow_use_vis, nullptr, /*fallback_when_hidden=*/false);
+        const ops::BoundsInfo full_shadow_bounds = framingSamplesBounds(full_shadow_src);
+        if (full_shadow_src.overflowed || (!full_shadow_src.empty() && !full_shadow_bounds.valid)) {
+            return hookErr("invalid_argument", "Ground shadow bounds overflow finite float range.");
         }
+        out.opts.ground_shadow_z =
+            full_shadow_bounds.valid ? std::min(0.0F, full_shadow_bounds.min_pt.z) : 0.0F;
+
+        const FramingSamples shadow_src =
+            (filter_ptr == nullptr)
+                ? full_shadow_src
+                : collectFramingSamples(*robot, filter_ptr, shadow_use_vis, !shadow_use_vis,
+                                        nullptr, /*fallback_when_hidden=*/false);
+        shadow_samples =
+            projectShadowSamples(shadow_src, out.opts.ground_shadow_z, out.opts.studio_lighting);
+        if (shadow_samples.overflowed) {
+            return hookErr("invalid_argument",
+                           "Projected ground shadow bounds overflow finite float range.");
+        }
+        if (args.frame_shadow && !shadow_samples.empty()) {
+            fit_samples.points.insert(fit_samples.points.end(), shadow_samples.points.begin(),
+                                      shadow_samples.points.end());
+            fit_samples.cylinders.insert(fit_samples.cylinders.end(),
+                                         shadow_samples.cylinders.begin(),
+                                         shadow_samples.cylinders.end());
+        }
+    }
+    const ops::BoundsInfo bounds = (args.frame_shadow && !shadow_samples.empty())
+                                       ? framingSamplesBounds(fit_samples)
+                                       : robot_scope_bounds;
+    if (args.frame_shadow && !shadow_samples.empty() && !bounds.valid) {
+        return hookErr("invalid_argument",
+                       "Projected ground shadow bounds overflow finite float range.");
     }
     out.skipped_bounds_geometries = samples.skipped_geometries;
     if (out.skipped_bounds_geometries > 0) {
         if (!bounds.valid || samples.empty()) {
-            out.warnings.push_back(fmt::format(
-                "All {} requested geometry element(s) failed to load or had invalid bounds; output "
-                "contains only background/overlays.",
-                out.skipped_bounds_geometries));
+            if (out.framing_scope == "robot") {
+                out.warnings.push_back(
+                    fmt::format("All {} requested geometry element(s) failed to load or had "
+                                "invalid bounds; output contains only background/overlays.",
+                                out.skipped_bounds_geometries));
+            } else {
+                out.warnings.push_back(
+                    fmt::format("All {} geometry element(s) in framing scope '{}' failed to load "
+                                "or had invalid bounds.",
+                                out.skipped_bounds_geometries, out.framing_scope));
+            }
         } else {
             out.warnings.push_back(fmt::format(
                 "Skipped {} geometry element(s) with missing or unreadable meshes during bounds "
                 "calculation.",
                 out.skipped_bounds_geometries));
+        }
+    } else if (samples.empty()) {
+        if (out.framing_scope == "robot") {
+            out.warnings.push_back(
+                "No renderable geometry in framing scope; rendered image contains only "
+                "background/overlays.");
+        } else {
+            out.warnings.push_back(
+                fmt::format("No renderable geometry found in requested framing scope '{}'.",
+                            out.framing_scope));
         }
     }
     const int proj_mode = (args.projection == "ortho") ? CAMERA_ORTHOGRAPHIC : CAMERA_PERSPECTIVE;
@@ -2167,8 +2410,29 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             for (const Vector3& pt : fit_samples.points) {
                 fitPoint(pt);
             }
+            const Vector3 inv_tx = Vector3Scale(right, 1.0F / tan_x);
+            const Vector3 inv_ty = Vector3Scale(cam_up, 1.0F / tan_y);
+            const Vector3 neg_vd = Vector3Negate(view_dir);
+            const Vector3 frustum_normals[4] = {
+                Vector3Add(inv_tx, neg_vd),
+                Vector3Add(Vector3Negate(inv_tx), neg_vd),
+                Vector3Add(inv_ty, neg_vd),
+                Vector3Add(Vector3Negate(inv_ty), neg_vd),
+            };
             for (const auto& cyl : fit_samples.cylinders) {
-                forEachCylinderPerspectivePoint(cyl, right, cam_up, fitPoint);
+                const Vector3 rel = Vector3Subtract(cyl.center, target_center);
+                for (const Vector3& n : frustum_normals) {
+                    const double req =
+                        static_cast<double>(Vector3DotProduct(rel, n)) + cylinderSupport(cyl, n);
+                    if (std::isfinite(req)) {
+                        dist = std::max(dist, static_cast<float>(req));
+                    }
+                }
+                const double req_near = 0.05 + static_cast<double>(Vector3DotProduct(rel, neg_vd)) +
+                                        cylinderSupport(cyl, neg_vd);
+                if (std::isfinite(req_near)) {
+                    dist = std::max(dist, static_cast<float>(req_near));
+                }
             }
             for (const auto& sph : fit_samples.spheres) {
                 const Vector3 d = Vector3Subtract(sph.center, target_center);
@@ -2249,6 +2513,17 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         const std::optional<float> saved_rec_h = pv.framing.recommended_ortho_height;
         pv.framing = computeFramingReport(pv.cam, aspect, samples, pv.near_clip, pv.far_clip);
         pv.framing.recommended_ortho_height = saved_rec_h;
+        if (out.opts.ground_shadow && !shadow_samples.empty()) {
+            const FramingReport sh_rep =
+                computeFramingReport(pv.cam, aspect, shadow_samples, pv.near_clip, pv.far_clip);
+            pv.framing.has_shadow_bounds = sh_rep.has_screen_bounds;
+            pv.framing.shadow_u_min = sh_rep.u_min;
+            pv.framing.shadow_v_min = sh_rep.v_min;
+            pv.framing.shadow_u_max = sh_rep.u_max;
+            pv.framing.shadow_v_max = sh_rep.v_max;
+            pv.framing.shadow_clipped = sh_rep.clipped;
+            pv.framing.shadow_clipped_edges = sh_rep.clipped_edges;
+        }
     };
 
     if (is_multi_view) {
@@ -2377,6 +2652,16 @@ json framingToJson(const FramingReport& framing) {
     if (framing.recommended_ortho_height) {
         framing_json["recommended_ortho_height"] = *framing.recommended_ortho_height;
     }
+    if (framing.has_shadow_bounds || framing.shadow_clipped) {
+        framing_json["shadow_clipped"] = framing.shadow_clipped;
+        framing_json["shadow_clipped_edges"] = framing.shadow_clipped_edges;
+        if (framing.has_shadow_bounds) {
+            framing_json["shadow_screen_min"] =
+                json::array({framing.shadow_u_min, framing.shadow_v_min});
+            framing_json["shadow_screen_max"] =
+                json::array({framing.shadow_u_max, framing.shadow_v_max});
+        }
+    }
     return framing_json;
 }
 
@@ -2399,9 +2684,13 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
     };
 
     bool any_clipped = false;
+    bool any_shadow_clipped = false;
+    bool any_invalid_framing = false;
     std::optional<float> max_recommended_ortho_h;
     for (const PreparedView& pv : prep.views) {
         if (pv.framing.clipped) any_clipped = true;
+        if (pv.framing.shadow_clipped) any_shadow_clipped = true;
+        if (!pv.framing.valid) any_invalid_framing = true;
         if (pv.framing.recommended_ortho_height) {
             max_recommended_ortho_h =
                 max_recommended_ortho_h
@@ -2409,6 +2698,15 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                     : *pv.framing.recommended_ortho_height;
         }
     }
+    const bool framing_check_passed =
+        !any_clipped && !any_invalid_framing && (!args.frame_shadow || !any_shadow_clipped);
+    auto attachScopeFields = [&](json& payload) {
+        payload["framing_scope"] = prep.framing_scope;
+        if (prep.focus_link) payload["focus_link"] = *prep.focus_link;
+        if (prep.focus_joint) payload["focus_joint"] = *prep.focus_joint;
+        payload["any_clipped"] = any_clipped;
+        if (args.ground_shadow) payload["any_shadow_clipped"] = any_shadow_clipped;
+    };
 
     ScopedImage captured;
     std::string io_err;
@@ -2462,8 +2760,9 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
                 {"framing", framingToJson(pv.framing)},
                 {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
             };
+            attachScopeFields(payload);
             if (args.fail_on_clipping) {
-                payload["check_passed"] = !any_clipped;
+                payload["check_passed"] = framing_check_passed;
             }
             return hookOk(payload, /*wrote_files=*/true, prep.warnings, std::move(written_paths));
         }
@@ -2484,15 +2783,15 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
             {"width", prep.tile_width},
             {"height", prep.tile_height},
             {"supersample", prep.supersample_factor},
-            {"any_clipped", any_clipped},
             {"views", std::move(views_json)},
             {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
         };
+        attachScopeFields(payload);
         if (max_recommended_ortho_h) {
             payload["recommended_ortho_height"] = *max_recommended_ortho_h;
         }
         if (args.fail_on_clipping) {
-            payload["check_passed"] = !any_clipped;
+            payload["check_passed"] = framing_check_passed;
         }
         return hookOk(payload, /*wrote_files=*/true, prep.warnings, std::move(written_paths));
     }
@@ -2566,15 +2865,15 @@ agent::HookResult runPreparedRender(SceneFramebuffer& capture_fb, const urdf::Ro
         {"label_bar_height", prep.label_bar_height},
         {"supersample", prep.supersample_factor},
         {"grid", json::array({prep.grid_cols, prep.grid_rows})},
-        {"any_clipped", any_clipped},
         {"views", std::move(views_json)},
         {"skipped_bounds_geometries", prep.skipped_bounds_geometries},
     };
+    attachScopeFields(payload);
     if (max_recommended_ortho_h) {
         payload["recommended_ortho_height"] = *max_recommended_ortho_h;
     }
     if (args.fail_on_clipping) {
-        payload["check_passed"] = !any_clipped;
+        payload["check_passed"] = framing_check_passed;
     }
     return hookOk(payload, /*wrote_files=*/true, prep.warnings, {args.output});
 }

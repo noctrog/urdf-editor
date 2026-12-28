@@ -167,6 +167,14 @@ struct FramingReport {
     std::vector<std::string> clipped_edges;
     // Auto-fit orthographic height in meters for this view (populated when projection == "ortho").
     std::optional<float> recommended_ortho_height;
+    // Projected ground-shadow framing diagnostics (populated when ground_shadow is enabled).
+    bool has_shadow_bounds = false;
+    float shadow_u_min = 0.0F;
+    float shadow_v_min = 0.0F;
+    float shadow_u_max = 0.0F;
+    float shadow_v_max = 0.0F;
+    bool shadow_clipped = false;
+    std::vector<std::string> shadow_clipped_edges;
 };
 
 // Output layout mode for a render command.
@@ -217,6 +225,13 @@ struct PreparedRender {
     std::set<const urdf::LinkNode*> colliding_links;
     // Count of geometries skipped during AABB calculation (e.g. missing mesh files).
     size_t skipped_bounds_geometries = 0;
+    // Framing scope evaluated for auto-fit and clipping diagnostics:
+    // "robot", "link", "link_subtree", "joint_child", or "joint_subtree".
+    std::string framing_scope = "robot";
+    // Resolved focused link name when framing a single link, subtree, or joint child.
+    std::optional<std::string> focus_link;
+    // Resolved focused joint name when focus_joint was specified.
+    std::optional<std::string> focus_joint;
     // Non-fatal warnings surfaced in the render response envelope (e.g. missing meshes).
     std::vector<std::string> warnings;
 };

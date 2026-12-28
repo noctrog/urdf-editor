@@ -2540,6 +2540,12 @@ OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::strin
     const double o_tx = outer_mat.m12;
     const double o_ty = outer_mat.m13;
     const double o_tz = outer_mat.m14;
+    // Unit cylinder axis in link space (local Z transformed by outer_mat) used to verify axial
+    // separation between adjacent float32-rounded slices even under rotation + large translation.
+    const double axis_len = std::sqrt(o_r02 * o_r02 + o_r12 * o_r12 + o_r22 * o_r22);
+    const double ax_x = (has_outer && axis_len > 1e-12) ? (o_r02 / axis_len) : 0.0;
+    const double ax_y = (has_outer && axis_len > 1e-12) ? (o_r12 / axis_len) : 0.0;
+    const double ax_z = (has_outer && axis_len > 1e-12) ? (o_r22 / axis_len) : 1.0;
     for (size_t i = 0; i < parts.size(); ++i) {
         urdf::Origin final_origin = parts[i].origin;
         if (has_outer) {
@@ -2567,11 +2573,26 @@ OpResult<AddCompoundResult> addCompoundToLink(EditContext& ctx, const std::strin
                 const double sx = static_cast<double>(final_origin.xyz.x) - prev_tapered_xyz->x;
                 const double sy = static_cast<double>(final_origin.xyz.y) - prev_tapered_xyz->y;
                 const double sz = static_cast<double>(final_origin.xyz.z) - prev_tapered_xyz->z;
-                const double step_dist = std::sqrt(sx * sx + sy * sy + sz * sz);
-                // Keep lower spacing within 5e-5 of ideal_slice_len so float32 rounding never
-                // creates an inter-slice overlap exceeding compute-inertia's 1e-4*r_min tolerance.
-                if (step_dist < (1.0 - 5e-5) * ideal_slice_len ||
-                    step_dist > 1.05 * ideal_slice_len) {
+                const double axial_sep = sx * ax_x + sy * ax_y + sz * ax_z;
+                const double lx_lat = sx - axial_sep * ax_x;
+                const double ly_lat = sy - axial_sep * ax_y;
+                const double lz_lat = sz - axial_sep * ax_z;
+                const double lateral_err =
+                    std::sqrt(lx_lat * lx_lat + ly_lat * ly_lat + lz_lat * lz_lat);
+                const auto* prev_cyl = parts[i - 1].geometry.as<urdf::Cylinder>();
+                const auto* curr_cyl = parts[i].geometry.as<urdf::Cylinder>();
+                const double min_pair_r =
+                    (prev_cyl && curr_cyl)
+                        ? std::min(static_cast<double>(prev_cyl->radius),
+                                   static_cast<double>(curr_cyl->radius))
+                        : static_cast<double>(std::max(spec.bottom_radius, spec.top_radius));
+                // Keep axial separation within [-5e-5 * ideal_slice_len, +min(2% * slice, 5% *
+                // min_r)] and lateral drift <= 5% of the narrower slice radius so adjacent slices
+                // neither overlap beyond compute-inertia's tolerance nor detach into visible gaps.
+                const double max_axial_gap = std::min(0.02 * ideal_slice_len, 0.05 * min_pair_r);
+                if (axial_sep < (1.0 - 5e-5) * ideal_slice_len ||
+                    axial_sep > ideal_slice_len + max_axial_gap ||
+                    lateral_err > 0.05 * min_pair_r) {
                     distorted = true;
                 }
             }

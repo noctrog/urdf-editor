@@ -1434,6 +1434,349 @@ TEST_CASE(
             CHECK(hr_p2.written_paths[0] == (dir.path / "ok_dir" / "p2.png").string());
         }
 
+        // 8. Ground-shadow clipping detection & opt-in --frame-shadow auto-fit, focus_subtree
+        //    framing scope, and blank-scene fail_on_clipping gate.
+        {
+            auto sub_robot = buildRobotChecked(R"(
+                <robot name="subtree_shadow_bot">
+                    <link name="base_link">
+                        <visual>
+                            <origin xyz="0 0 0.5"/>
+                            <geometry><box size="0.4 0.4 1.0"/></geometry>
+                        </visual>
+                    </link>
+                    <link name="wrist_link">
+                        <visual>
+                            <origin xyz="0 0 0.05"/>
+                            <geometry><box size="0.1 0.1 0.1"/></geometry>
+                        </visual>
+                    </link>
+                    <link name="finger_link">
+                        <visual>
+                            <origin xyz="0 0 0.25"/>
+                            <geometry><box size="0.04 0.04 0.3"/></geometry>
+                        </visual>
+                    </link>
+                    <joint name="j_wrist" type="revolute">
+                        <parent link="base_link"/><child link="wrist_link"/>
+                        <origin xyz="0 0 1.0"/><axis xyz="0 1 0"/>
+                        <limit lower="-1" upper="1" effort="5" velocity="2"/>
+                    </joint>
+                    <joint name="j_finger" type="fixed">
+                        <parent link="wrist_link"/><child link="finger_link"/>
+                        <origin xyz="0 0 0.1"/>
+                    </joint>
+                </robot>
+            )");
+
+            // Tight top view with ground_shadow=true, frame_shadow=false: robot fits, shadow
+            // extends past frame -> shadow_clipped=true while check_passed remains true.
+            agent::RenderSceneArgs sh_only;
+            sh_only.output = (dir.path / "shadow_clip_check.png").string();
+            sh_only.width = 160;
+            sh_only.height = 160;
+            sh_only.explicit_size = true;
+            sh_only.view = "top";
+            sh_only.projection = "ortho";
+            sh_only.margin = 0.02F;
+            sh_only.lighting = "studio";
+            sh_only.ground_shadow = true;
+            sh_only.frame_shadow = false;
+            sh_only.fail_on_clipping = true;
+            sh_only.supersample = false;
+            const agent::HookResult hr_sh_only = session.render(sub_robot, sh_only);
+            REQUIRE(hr_sh_only.ok);
+            const json m_sh_only = json::parse(hr_sh_only.result_json);
+            CHECK(m_sh_only["framing_scope"] == "robot");
+            CHECK(m_sh_only["framing"]["clipped"] == false);
+            CHECK(m_sh_only["framing"]["shadow_clipped"] == true);
+            CHECK(m_sh_only["any_shadow_clipped"] == true);
+            CHECK(m_sh_only["check_passed"] == true);
+
+            // Enabling frame_shadow=true auto-fits BOTH robot and shadow -> shadow_clipped=false!
+            agent::RenderSceneArgs sh_fit = sh_only;
+            sh_fit.output = (dir.path / "shadow_framed.png").string();
+            sh_fit.frame_shadow = true;
+            const agent::HookResult hr_sh_fit = session.render(sub_robot, sh_fit);
+            REQUIRE(hr_sh_fit.ok);
+            const json m_sh_fit = json::parse(hr_sh_fit.result_json);
+            CHECK(m_sh_fit["framing"]["clipped"] == false);
+            CHECK(m_sh_fit["framing"]["shadow_clipped"] == false);
+            CHECK(m_sh_fit["any_shadow_clipped"] == false);
+            CHECK(m_sh_fit["check_passed"] == true);
+            CHECK(m_sh_fit["camera"]["ortho_height"].get<double>() >
+                  m_sh_only["camera"]["ortho_height"].get<double>());
+
+            // Exact analytical shadow silhouette for rotated cylinder (P1-1): r=1, len=1 at
+            // (0,0,5) with yaw=pi/16, zero margin, default lighting (1.2, 0.8, 1.5 -> kx=-0.8,
+            // ky=-0.533333): shadow + cylinder spans X in [-5.4, +1.0] (6.4 m) and Y in
+            // [-3.9333, +1.0] (4.9333 m).
+            auto cyl_sh_bot = buildRobotChecked(R"(
+                <robot name="cyl_shadow_bot">
+                    <link name="base_link">
+                        <visual>
+                            <origin xyz="0 0 5" rpy="0 0 0.19634954"/>
+                            <geometry><cylinder radius="1" length="1"/></geometry>
+                        </visual>
+                        <collision>
+                            <origin xyz="0 0 -10"/>
+                            <geometry><box size="0.5 0.5 0.5"/></geometry>
+                        </collision>
+                    </link>
+                </robot>
+            )");
+            agent::RenderSceneArgs cyl_sh;
+            cyl_sh.output = (dir.path / "cyl_shadow_exact.png").string();
+            cyl_sh.width = 160;
+            cyl_sh.height = 160;
+            cyl_sh.explicit_size = true;
+            cyl_sh.view = "top";
+            cyl_sh.projection = "ortho";
+            cyl_sh.margin = 0.0F;
+            cyl_sh.lighting = "default";
+            cyl_sh.overlays = std::vector<std::string>{"visuals"};
+            cyl_sh.ground_shadow = true;
+            cyl_sh.frame_shadow = true;
+            cyl_sh.fail_on_clipping = true;
+            cyl_sh.supersample = false;
+            render::PreparedRender prep_cyl_sh;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(cyl_sh_bot, cyl_sh, prep_cyl_sh).has_value());
+            CHECK(prep_cyl_sh.opts.ground_shadow_z == doctest::Approx(0.0));
+            // Exact analytical shadow extent covers full 6.4m X span ([-5.4, +1.0]) without 16-gon
+            // underestimation (which gave 6.380785m at yaw=pi/16).
+            CHECK(prep_cyl_sh.views[0].cam.fovy == doctest::Approx(6.4F).epsilon(1e-4));
+            CHECK(prep_cyl_sh.views[0].framing.shadow_clipped == false);
+            CHECK(prep_cyl_sh.views[0].framing.has_shadow_bounds);
+            CHECK(prep_cyl_sh.views[0].framing.shadow_u_min == doctest::Approx(0.0F).epsilon(1e-3));
+
+            // Focused root subtree produces the exact same ground_shadow_z and camera height as
+            // whole-robot render, ignoring the hidden collision box at Z=-10 (P2-4).
+            agent::RenderSceneArgs cyl_sh_foc = cyl_sh;
+            cyl_sh_foc.focus_link = "base_link";
+            cyl_sh_foc.focus_subtree = true;
+            render::PreparedRender prep_cyl_foc;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(cyl_sh_bot, cyl_sh_foc, prep_cyl_foc).has_value());
+            CHECK(prep_cyl_foc.opts.ground_shadow_z == doctest::Approx(0.0));
+            CHECK(prep_cyl_foc.views[0].cam.fovy == doctest::Approx(prep_cyl_sh.views[0].cam.fovy));
+            CHECK(prep_cyl_foc.framing_scope == "link_subtree");
+
+            // Exact analytical perspective sphere-shadow bounds and auto-fit (pass 2 P1-1):
+            // sphere r=1 at (0,0,2), perspective 2048x3072 fov=90, default lighting.
+            // At eye=[-5.605, 0, 2] looking at [0,0,2], the continuous projected shadow ellipse
+            // exceeds u=1.0001 on the right edge (sampled 32-gon underestimated u=0.999065).
+            auto sph_sh_bot = buildRobotChecked(R"(
+                <robot name="sph_shadow_persp">
+                    <link name="base_link">
+                        <visual>
+                            <origin xyz="0 0 2"/>
+                            <geometry><sphere radius="1"/></geometry>
+                        </visual>
+                    </link>
+                </robot>
+            )");
+            agent::RenderSceneArgs sph_clip;
+            sph_clip.output = (dir.path / "sph_shadow_persp_clip.png").string();
+            sph_clip.width = 2048;
+            sph_clip.height = 3072;
+            sph_clip.explicit_size = true;
+            sph_clip.projection = "persp";
+            sph_clip.fov_deg = 90.0F;
+            sph_clip.eye = Vector3{-5.605F, 0.0F, 2.0F};
+            sph_clip.target = Vector3{0.0F, 0.0F, 2.0F};
+            sph_clip.auto_fit = false;
+            sph_clip.lighting = "default";
+            sph_clip.overlays = std::vector<std::string>{"visuals"};
+            sph_clip.ground_shadow = true;
+            sph_clip.frame_shadow = true;
+            sph_clip.fail_on_clipping = true;
+            sph_clip.supersample = false;
+            render::PreparedRender prep_sph_clip;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(sph_sh_bot, sph_clip, prep_sph_clip).has_value());
+            CHECK(prep_sph_clip.views[0].framing.has_shadow_bounds);
+            CHECK(prep_sph_clip.views[0].framing.shadow_u_max > 1.0005F);
+            CHECK(prep_sph_clip.views[0].framing.shadow_clipped == true);
+            CHECK(std::find(prep_sph_clip.views[0].framing.shadow_clipped_edges.begin(),
+                            prep_sph_clip.views[0].framing.shadow_clipped_edges.end(),
+                            "right") != prep_sph_clip.views[0].framing.shadow_clipped_edges.end());
+
+            // With auto_fit=true and margin=0, exact frustum-plane support computes standoff >=
+            // 5.610 m and guarantees shadow_clipped == false.
+            agent::RenderSceneArgs sph_fit = sph_clip;
+            sph_fit.auto_fit = true;
+            sph_fit.margin = 0.0F;
+            render::PreparedRender prep_sph_fit;
+            REQUIRE_FALSE(
+                render::prepareRenderRequest(sph_sh_bot, sph_fit, prep_sph_fit).has_value());
+            CHECK(Vector3Distance(prep_sph_fit.views[0].cam.position,
+                                  prep_sph_fit.views[0].cam.target) > 5.610F);
+            CHECK(prep_sph_fit.views[0].framing.shadow_clipped == false);
+
+            // Analytical near-plane barrel intersection for a rotated cylinder straddling z =
+            // near_clip reports exact u_max = 1.005 and includes "right" in clipped_edges
+            // (pass 3 P2-1).
+            auto near_cyl_bot = buildRobotChecked(R"(
+                <robot name="near_cyl_barrel">
+                    <link name="base_link">
+                        <visual>
+                            <origin xyz="0 -0.015 0" rpy="1.5707963 0.19634954 0"/>
+                            <geometry><cylinder radius="0.0101" length="0.02"/></geometry>
+                        </visual>
+                    </link>
+                </robot>
+            )");
+            agent::RenderSceneArgs near_cyl_args;
+            near_cyl_args.output = (dir.path / "near_cyl_barrel.png").string();
+            near_cyl_args.width = 160;
+            near_cyl_args.height = 160;
+            near_cyl_args.explicit_size = true;
+            near_cyl_args.projection = "persp";
+            near_cyl_args.fov_deg = 90.0F;
+            near_cyl_args.eye = Vector3{0.0F, 0.0F, 0.0F};
+            near_cyl_args.target = Vector3{0.0F, -1.0F, 0.0F};
+            near_cyl_args.auto_fit = false;
+            near_cyl_args.overlays = std::vector<std::string>{"visuals"};
+            near_cyl_args.supersample = false;
+            render::PreparedRender prep_near_cyl;
+            REQUIRE_FALSE(render::prepareRenderRequest(near_cyl_bot, near_cyl_args, prep_near_cyl)
+                              .has_value());
+            CHECK(prep_near_cyl.views[0].framing.clipped == true);
+            CHECK(prep_near_cyl.views[0].framing.u_max == doctest::Approx(1.005F).epsilon(1e-3));
+            CHECK(std::find(prep_near_cyl.views[0].framing.clipped_edges.begin(),
+                            prep_near_cyl.views[0].framing.clipped_edges.end(),
+                            "right") != prep_near_cyl.views[0].framing.clipped_edges.end());
+            near_cyl_bot.reset();
+
+            // focus_joint with focus_subtree=true frames wrist + finger_link (larger ortho
+            // height than focus_subtree=false) while excluding a distant sibling link.
+            auto sib_robot = buildRobotChecked(R"(
+                <robot name="sibling_subtree_bot">
+                    <link name="base_link">
+                        <visual><geometry><box size="0.4 0.4 0.4"/></geometry></visual>
+                    </link>
+                    <link name="far_sibling">
+                        <visual><geometry><box size="0.4 0.4 0.4"/></geometry></visual>
+                    </link>
+                    <link name="wrist_link">
+                        <visual>
+                            <origin xyz="0 0 0.05"/>
+                            <geometry><box size="0.1 0.1 0.1"/></geometry>
+                        </visual>
+                    </link>
+                    <link name="finger_link">
+                        <visual>
+                            <origin xyz="0 0 0.25"/>
+                            <geometry><box size="0.04 0.04 0.3"/></geometry>
+                        </visual>
+                    </link>
+                    <joint name="j_sib" type="fixed">
+                        <parent link="base_link"/><child link="far_sibling"/>
+                        <origin xyz="0 8 0"/>
+                    </joint>
+                    <joint name="j_wrist" type="revolute">
+                        <parent link="base_link"/><child link="wrist_link"/>
+                        <origin xyz="0 0 1.0"/><axis xyz="0 1 0"/>
+                        <limit lower="-1" upper="1" effort="5" velocity="2"/>
+                    </joint>
+                    <joint name="j_finger" type="fixed">
+                        <parent link="wrist_link"/><child link="finger_link"/>
+                        <origin xyz="0 0 0.1"/>
+                    </joint>
+                </robot>
+            )");
+            agent::RenderSceneArgs fj_child;
+            fj_child.output = (dir.path / "fj_child.png").string();
+            fj_child.width = 128;
+            fj_child.height = 128;
+            fj_child.explicit_size = true;
+            fj_child.view = "front";
+            fj_child.projection = "ortho";
+            fj_child.focus_joint = "j_wrist";
+            fj_child.focus_subtree = false;
+            fj_child.supersample = false;
+            const agent::HookResult hr_fjc = session.render(sib_robot, fj_child);
+            REQUIRE(hr_fjc.ok);
+            const json m_fjc = json::parse(hr_fjc.result_json);
+            CHECK(m_fjc["framing_scope"] == "joint_child");
+            CHECK(m_fjc["focus_joint"] == "j_wrist");
+            CHECK(m_fjc["focus_link"] == "wrist_link");
+
+            agent::RenderSceneArgs fj_sub = fj_child;
+            fj_sub.output = (dir.path / "fj_sub.png").string();
+            fj_sub.focus_subtree = true;
+            const agent::HookResult hr_fjs = session.render(sib_robot, fj_sub);
+            REQUIRE(hr_fjs.ok);
+            const json m_fjs = json::parse(hr_fjs.result_json);
+            CHECK(m_fjs["framing_scope"] == "joint_subtree");
+            CHECK(m_fjs["camera"]["ortho_height"].get<double>() >
+                  m_fjc["camera"]["ortho_height"].get<double>() * 1.5);
+            // Must exclude far_sibling at Y=8 (front-view screen width would otherwise be > 8 m).
+            CHECK(m_fjs["camera"]["ortho_height"].get<double>() < 2.0);
+
+            // Blank-scene QA gates (P1-2):
+            // 1. Empty robot with fail_on_clipping=true -> valid=false, check_passed=false.
+            auto blank_robot =
+                buildRobotChecked(R"(<robot name="blank"><link name="base"/></robot>)");
+            agent::RenderSceneArgs blank_args;
+            blank_args.output = (dir.path / "blank_fail.png").string();
+            blank_args.width = 96;
+            blank_args.height = 96;
+            blank_args.explicit_size = true;
+            blank_args.fail_on_clipping = true;
+            blank_args.supersample = false;
+            const agent::HookResult hr_blank = session.render(blank_robot, blank_args);
+            REQUIRE(hr_blank.ok);
+            const json m_blank = json::parse(hr_blank.result_json);
+            CHECK(m_blank["framing"]["valid"] == false);
+            CHECK(m_blank["check_passed"] == false);
+            REQUIRE_FALSE(hr_blank.warnings.empty());
+            CHECK(hr_blank.warnings[0].find("No renderable geometry") != std::string::npos);
+
+            // 2. Empty joint focus with fail_on_clipping=true -> valid=false, check_passed=false.
+            auto empty_jt2 = buildRobotChecked(R"(
+                <robot name="empty_jt_fail">
+                    <link name="base_link"/>
+                    <link name="empty_child"/>
+                    <joint name="empty_j" type="fixed">
+                        <parent link="base_link"/><child link="empty_child"/>
+                        <origin xyz="0.3 0.1 0.2"/>
+                    </joint>
+                </robot>
+            )");
+            agent::RenderSceneArgs ej_fail = blank_args;
+            ej_fail.output = (dir.path / "empty_jt_fail.png").string();
+            ej_fail.focus_joint = "empty_j";
+            const agent::HookResult hr_ej_fail = session.render(empty_jt2, ej_fail);
+            REQUIRE(hr_ej_fail.ok);
+            const json m_ej_fail = json::parse(hr_ej_fail.result_json);
+            CHECK(m_ej_fail["framing"]["valid"] == false);
+            CHECK(m_ej_fail["check_passed"] == false);
+            REQUIRE_FALSE(hr_ej_fail.warnings.empty());
+            CHECK(hr_ej_fail.warnings[0].find("joint_child") != std::string::npos);
+            CHECK(hr_ej_fail.warnings[0].find("background/overlays") == std::string::npos);
+
+            // 3. Disabled geometry overlays (overlays=["grid"]) with fail_on_clipping=true ->
+            //    valid=false, check_passed=false even on a robot with visuals.
+            agent::RenderSceneArgs hidden_args = blank_args;
+            hidden_args.output = (dir.path / "hidden_overlays_fail.png").string();
+            hidden_args.overlays = std::vector<std::string>{"grid"};
+            const agent::HookResult hr_hidden = session.render(sub_robot, hidden_args);
+            REQUIRE(hr_hidden.ok);
+            const json m_hidden = json::parse(hr_hidden.result_json);
+            CHECK(m_hidden["framing"]["valid"] == false);
+            CHECK(m_hidden["check_passed"] == false);
+            REQUIRE_FALSE(hr_hidden.warnings.empty());
+
+            sph_sh_bot.reset();
+            cyl_sh_bot.reset();
+            sib_robot.reset();
+            empty_jt2.reset();
+            sub_robot.reset();
+            blank_robot.reset();
+        }
+
         jt_robot.reset();
     }
 

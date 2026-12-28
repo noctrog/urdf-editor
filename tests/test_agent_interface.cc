@@ -1419,16 +1419,15 @@ TEST_CASE("Headless render CLI routing, flag validation, and overwrite guards") 
         return cli::shouldRunHeadless(static_cast<int>(argv.size()), argv.data());
     };
 
-    // --agent-bridge --headless routes to App (hidden bridge), whereas bare --headless errors in
-    // CLI.
+    // Both --agent-bridge --headless and standalone --headless route to App (hidden bridge).
     CHECK_FALSE(shouldHeadless({"urdf-editor", "--agent-bridge", "--headless", "bot.urdf"}));
-    CHECK(shouldHeadless({"urdf-editor", "--headless", "bot.urdf"}));
+    CHECK_FALSE(shouldHeadless({"urdf-editor", "--headless", "bot.urdf"}));
     CHECK(shouldHeadless({"urdf-editor", "render", "bot.urdf", "-o", "out.png"}));
 
     {
         std::ostringstream out, err;
         CHECK(cli::runHeadless({"--headless"}, out, err) == 2);
-        CHECK(err.str().find("--agent-bridge") != std::string::npos);
+        CHECK(err.str().find("--headless") != std::string::npos);
     }
 
     TempDir dir("urdf_hrender");

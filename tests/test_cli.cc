@@ -646,7 +646,7 @@ TEST_CASE(
     CHECK(cli::shouldRunHeadless(5, headless_num_v));
 
     char* headless_only[] = {prog, headless, file};
-    CHECK(cli::shouldRunHeadless(3, headless_only));
+    CHECK_FALSE(cli::shouldRunHeadless(3, headless_only));
 
     char* gui_bridge_headless[] = {prog, bridge, headless, file};
     CHECK_FALSE(cli::shouldRunHeadless(4, gui_bridge_headless));
@@ -662,7 +662,7 @@ TEST_CASE(
     {
         std::ostringstream out, err;
         CHECK(cli::runHeadless({"--headless"}, out, err) == 2);
-        CHECK(err.str().find("--agent-bridge") != std::string::npos);
+        CHECK(err.str().find("--headless") != std::string::npos);
     }
 
     {

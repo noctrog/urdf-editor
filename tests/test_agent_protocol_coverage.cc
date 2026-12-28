@@ -861,8 +861,7 @@ TEST_CASE("agent_protocol: render argument parsing, colors, projections, and ran
 
     {
         auto rep_hex8 = runReq(
-            {{"cmd", "render"},
-             {"args", {{"output", "/tmp/a.png"}, {"background", "#10203080"}, {"focus", ""}}}},
+            {{"cmd", "render"}, {"args", {{"output", "/tmp/a.png"}, {"background", "#10203080"}}}},
             ctx, hooks);
         CHECK(rep_hex8.ok);
         REQUIRE(captured.background.has_value());
@@ -2487,6 +2486,79 @@ TEST_CASE("agent_protocol: grouped batch undo, diagnostics, tapered_cylinder, an
         CHECK_FALSE(distorted_taper.ok);
         CHECK(distorted_taper.body["error"]["code"] == "invalid_argument");
 
+        // Rotated tapered_cylinder at large offset where Euclidean spacing and lateral drift
+        // (1.501 mm <= 2.5 mm = 5% of min radius) both pass, isolating the axial lower-bound
+        // overlap rejection (P2-1 / P2-3).
+        auto rot_distorted_taper =
+            runReq({{"cmd", "add-compound"},
+                    {"args",
+                     {{"link", "base"},
+                      {"target", "collision"},
+                      {"origin", {{"xyz", {16386.0, 0.0, 1025.0}}, {"rpy", {0.0, 0.03, 0.0}}}},
+                      {"shape",
+                       {{"type", "tapered_cylinder"},
+                        {"bottom_radius", 0.08},
+                        {"top_radius", 0.04},
+                        {"length", 0.10009765625},
+                        {"segments", 2}}}}}},
+                   ctx);
+        CHECK_FALSE(rot_distorted_taper.ok);
+        CHECK(rot_distorted_taper.body["error"]["code"] == "invalid_argument");
+
+        // Axis-aligned slender tapered_cylinder where float32 rounding opens a 0.78125 mm axial
+        // gap larger than either slice radius must be rejected (P2-2).
+        auto gap_distorted_taper = runReq({{"cmd", "add-compound"},
+                                           {"args",
+                                            {{"link", "base"},
+                                             {"target", "collision"},
+                                             {"origin", {{"xyz", {0.0, 0.0, 16385.0}}}},
+                                             {"shape",
+                                              {{"type", "tapered_cylinder"},
+                                               {"bottom_radius", 0.0005},
+                                               {"top_radius", 0.0003},
+                                               {"length", 0.1},
+                                               {"segments", 2}}}}}},
+                                          ctx);
+        CHECK_FALSE(gap_distorted_taper.ok);
+        CHECK(gap_distorted_taper.body["error"]["code"] == "invalid_argument");
+
+        // Slender rotated tapered_cylinder whose axial separation stays within tolerance
+        // (~0.999975) while lateral drift (~0.250 mm) exceeds 5% of min radius (0.0175 mm)
+        // isolates the lateral-drift rejection (P2-3 / pass 3 P2-2).
+        auto lat_distorted_taper =
+            runReq({{"cmd", "add-compound"},
+                    {"args",
+                     {{"link", "base"},
+                      {"target", "collision"},
+                      {"origin", {{"xyz", {16386.0, 0.0, 0.0}}, {"rpy", {0.0, 0.005, 0.0}}}},
+                      {"shape",
+                       {{"type", "tapered_cylinder"},
+                        {"bottom_radius", 0.0005},
+                        {"top_radius", 0.0003},
+                        {"length", 0.1},
+                        {"segments", 2}}}}}},
+                   ctx);
+        CHECK_FALSE(lat_distorted_taper.ok);
+        CHECK(lat_distorted_taper.body["error"]["code"] == "invalid_argument");
+
+        // batch --summary preserves add-compound generated index ranges.
+        auto sum_comp =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"summary", true},
+                      {"commands",
+                       json::array(
+                           {{{"cmd", "add-compound"},
+                             {"args",
+                              {{"link", "grp_l1"},
+                               {"target", "visual"},
+                               {"shape",
+                                {{"type", "capsule"}, {"radius", 0.02}, {"length", 0.05}}}}}}})}}}},
+                   ctx);
+        REQUIRE(sum_comp.ok);
+        REQUIRE(sum_comp.body["result"]["steps"][0].contains("result"));
+        CHECK(sum_comp.body["result"]["steps"][0]["result"]["visual_indices"].size() == 3U);
+
         // Extreme offset Z=1e6 collapses thin slices in float32 and is rejected upfront.
         auto collapsed_taper = runReq({{"cmd", "add-compound"},
                                        {"args",
@@ -2718,10 +2790,80 @@ TEST_CASE("agent_protocol: grouped batch undo, diagnostics, tapered_cylinder, an
         CHECK(cov.contains("total_links"));
         CHECK(cov.contains("eligible_pairs"));
         CHECK(cov.contains("links_without_collision"));
+        CHECK(cov.contains("links_without_collision_names"));
         CHECK(cov.contains("full_coverage"));
         CHECK(sc_cov.body["result"]["meets_full_coverage"] == cov["full_coverage"]);
         CHECK(sc_cov.body["check_passed"] == (sc_cov.body["result"]["collision_free"].get<bool>() &&
                                               cov["full_coverage"].get<bool>()));
+
+        // Empty 1-link robot has 1 link without collision -> full_coverage is false (not
+        // vacuously true) and links_without_collision_names names "base_link".
+        auto empty_bot =
+            buildRobotChecked(R"(<robot name="empty"><link name="base_link"/></robot>)");
+        ops::EditContext empty_ctx{empty_bot, nullptr, Shader{}};
+        auto sc_empty = runReq(
+            {{"cmd", "self-collision"}, {"args", {{"require_full_coverage", true}}}}, empty_ctx);
+        REQUIRE(sc_empty.ok);
+        CHECK(sc_empty.body["result"]["coverage"]["full_coverage"] == false);
+        CHECK(sc_empty.body["result"]["coverage"]["links_without_collision_names"] ==
+              json::array({"base_link"}));
+        CHECK(sc_empty.body["result"]["meets_full_coverage"] == false);
+        CHECK(sc_empty.body["check_passed"] == false);
+        REQUIRE(sc_empty.body.contains("warnings"));
+
+        // Failed batch semantic check preserves step warnings (P2-7).
+        auto batch_empty_sc =
+            runReq({{"cmd", "batch"},
+                    {"args",
+                     {{"commands", json::array({{{"cmd", "self-collision"},
+                                                 {"args", {{"require_full_coverage", true}}}}})}}}},
+                   empty_ctx);
+        CHECK_FALSE(batch_empty_sc.ok);
+        REQUIRE(batch_empty_sc.body["result"]["steps"][0].contains("warnings"));
+        CHECK_FALSE(batch_empty_sc.body["result"]["steps"][0]["warnings"].empty());
+
+        // History-free live hook returning changed=true followed by throwing get_active_robot()
+        // still preserves changed=true in the error response (P2-6).
+        {
+            ops::EditContext no_hist_ctx{empty_bot, nullptr, Shader{}};
+            agent::ExecutionHooks hook_throw;
+            bool new_called = false;
+            hook_throw.get_active_robot = [&]() -> urdf::RobotPtr {
+                if (new_called) throw std::runtime_error("sync boom");
+                return empty_bot;
+            };
+            hook_throw.on_new = [&](const agent::NewDocArgs&) -> agent::HookResult {
+                new_called = true;
+                return {true, true, false, R"({"created":true})", "", "", "", {}, {}};
+            };
+            auto h_err =
+                runReq({{"cmd", "new"}, {"args", {{"name", "fresh"}}}}, no_hist_ctx, hook_throw);
+            CHECK(new_called);
+            CHECK_FALSE(h_err.ok);
+            CHECK(h_err.changed);
+            CHECK(h_err.body["changed"] == true);
+        }
+
+        // Flat joint map passed to set-pose gives a helpful wrapper hint.
+        auto flat_sp = runReq({{"cmd", "set-pose"}, {"args", {{"shoulder", 0.2}}}}, ctx);
+        CHECK_FALSE(flat_sp.ok);
+        CHECK(flat_sp.body["error"]["message"].get<std::string>().find("\"joints\"") !=
+              std::string::npos);
+
+        // Metadata hook throwing during success-envelope construction still preserves changed=true
+        // in the caught error response (P2-3).
+        agent::ExecutionHooks meta_throw_hooks;
+        int rev_calls = 0;
+        meta_throw_hooks.get_document_revision = [&]() -> uint64_t {
+            if (++rev_calls == 2) throw std::runtime_error("metadata revision boom");
+            return history.revision();
+        };
+        auto meta_err = runReq({{"cmd", "rename-robot"}, {"args", {{"name", "meta_throw_bot"}}}},
+                               ctx, meta_throw_hooks);
+        CHECK_FALSE(meta_err.ok);
+        CHECK(meta_err.changed);
+        CHECK(meta_err.body["changed"] == true);
+        CHECK(meta_err.body["error"]["code"] == "internal_error");
     }
 
     // 5. Capabilities exposes machine-readable Draft 2020-12 json_schema rooted at
@@ -2815,5 +2957,50 @@ TEST_CASE("agent_protocol: grouped batch undo, diagnostics, tapered_cylinder, an
                               {"views", json::array({{{"view", "front"}, {"auto_fit", false}}})}}}},
                            ctx, rhooks)
                         .ok);
+        // Top-level auto_fit:false without eye, focus_subtree without focus/focus_joint, and
+        // frame_shadow without ground_shadow are rejected to match the JSON Schema (P2-2).
+        CHECK_FALSE(
+            runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"auto_fit", false}}}}, ctx,
+                   rhooks)
+                .ok);
+        CHECK_FALSE(
+            runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"focus_subtree", true}}}},
+                   ctx, rhooks)
+                .ok);
+        CHECK_FALSE(
+            runReq({{"cmd", "render"}, {"args", {{"output", "a.png"}, {"frame_shadow", true}}}},
+                   ctx, rhooks)
+                .ok);
+        // Empty and null focus / focus_joint values are rejected consistently with the JSON Schema
+        // (P2-5).
+        CHECK_FALSE(
+            runReq({{"cmd", "render"},
+                    {"args", {{"output", "a.png"}, {"focus", ""}, {"focus_subtree", true}}}},
+                   ctx, rhooks)
+                .ok);
+        CHECK_FALSE(runReq({{"cmd", "render"},
+                            {"args",
+                             {{"output", "a.png"},
+                              {"focus", "base"},
+                              {"focus_joint", nullptr},
+                              {"focus_subtree", true}}}},
+                           ctx, rhooks)
+                        .ok);
+        CHECK_FALSE(
+            runReq({{"cmd", "render"},
+                    {"args", {{"output", "a.png"}, {"focus", "base"}, {"focus_joint", ""}}}},
+                   ctx, rhooks)
+                .ok);
+        auto ok_sub_sh = runReq({{"cmd", "render"},
+                                 {"args",
+                                  {{"output", "a.png"},
+                                   {"focus_joint", "shoulder"},
+                                   {"focus_subtree", true},
+                                   {"ground_shadow", true},
+                                   {"frame_shadow", true}}}},
+                                ctx, rhooks);
+        REQUIRE(ok_sub_sh.ok);
+        CHECK(captured.focus_subtree == true);
+        CHECK(captured.frame_shadow == true);
     }
 }
