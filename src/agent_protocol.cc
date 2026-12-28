@@ -3164,276 +3164,302 @@ std::string buildCapabilitiesJson(bool pretty) {
          "enforces strict joint checks, while set-pose --yaml enforces them when --strict is "
          "passed)"},
     };
-    json vec3_schema = {
-        {"type", "array"}, {"items", {{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}};
-    json pos_vec3_schema = {{"type", "array"},
-                            {"items", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                            {"minItems", 3},
-                            {"maxItems", 3}};
-    json origin_schema = {
-        {"type", "object"},
-        {"additionalProperties", false},
-        {"properties", {{"xyz", {{"$ref", "#/$defs/vec3"}}}, {"rpy", {{"$ref", "#/$defs/vec3"}}}}},
-    };
-    json preset_enum = json::array({"iso", "front", "back", "left", "right", "top", "bottom"});
-    json bg_schema = {
-        {"oneOf", json::array({
-                      {{"type", "string"}, {"pattern", "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"}},
-                      {{"type", "array"},
-                       {"items", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
-                       {"minItems", 3},
-                       {"maxItems", 4}},
-                  })},
-    };
-    json json_schema = {
-        {"$schema", "https://json-schema.org/draft/2020-12/schema"},
-        {"title", "urdf-editor Agent Protocol"},
-        {"$ref", "#/$defs/request_envelope"},
-        {"$defs",
-         {
-             {"vec3", vec3_schema},
-             {"origin", origin_schema},
-             {"render_background", bg_schema},
-             {"geometry",
-              {{"oneOf",
-                json::array({
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "size"})},
-                     {"properties", {{"type", {{"const", "box"}}}, {"size", pos_vec3_schema}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "radius", "length"})},
-                     {"properties",
-                      {{"type", {{"const", "cylinder"}}},
-                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "radius"})},
-                     {"properties",
-                      {{"type", {{"const", "sphere"}}},
-                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "filename"})},
-                     {"properties",
-                      {{"type", {{"const", "mesh"}}},
-                       {"filename", {{"type", "string"}, {"minLength", 1}}},
-                       {"scale", {{"$ref", "#/$defs/vec3"}}}}}},
-                })}}},
-             {"compound_shape",
-              {{"oneOf",
-                json::array({
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "radius", "length"})},
-                     {"properties",
-                      {{"type", {{"const", "capsule"}}},
-                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "size", "radius"})},
-                     {"properties",
-                      {{"type", {{"const", "rounded_box"}}},
-                       {"size", pos_vec3_schema},
-                       {"radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "bottom_radius", "top_radius", "length"})},
-                     {"anyOf",
-                      json::array({
-                          {{"properties",
-                            {{"bottom_radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                          {{"properties",
-                            {{"top_radius", {{"type", "number"}, {"exclusiveMinimum", 0}}}}}},
-                      })},
-                     {"properties",
-                      {{"type", {{"const", "tapered_cylinder"}}},
-                       {"bottom_radius", {{"type", "number"}, {"minimum", 0}}},
-                       {"top_radius", {{"type", "number"}, {"minimum", 0}}},
-                       {"length", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"segments",
-                        {{"type", "integer"},
-                         {"minimum", 2},
-                         {"maximum", ops::kMaxTaperedSegments}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"type", "text"})},
-                     {"properties",
-                      {{"type", {{"const", "label"}}},
-                       {"text",
-                        {{"type", "string"}, {"minLength", 1}, {"maxLength", ops::kMaxLabelChars}}},
-                       {"height", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"thickness", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"stroke_width", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                       {"align", {{"enum", json::array({"left", "center", "right"})}}}}}},
-                })}}},
-             {"render_view_spec",
-              {{"oneOf",
-                json::array({
-                    {{"type", "string"},
-                     {"minLength", 1},
-                     {"maxLength", 64},
-                     {"pattern", "^[ -~]{1,64}$"}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"view"})},
-                     {"properties",
-                      {{"name",
-                        {{"type", "string"},
-                         {"minLength", 1},
-                         {"maxLength", 64},
-                         {"pattern", "^[ -~]{1,64}$"}}},
-                       {"view", {{"type", "string"}, {"minLength", 1}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"anyOf", json::array({{{"required", json::array({"azimuth_deg"})}},
-                                            {{"required", json::array({"elevation_deg"})}}})},
-                     {"properties",
-                      {{"name",
-                        {{"type", "string"},
-                         {"minLength", 1},
-                         {"maxLength", 64},
-                         {"pattern", "^[ -~]{1,64}$"}}},
-                       {"azimuth_deg", {{"type", "number"}}},
-                       {"elevation_deg",
-                        {{"type", "number"}, {"minimum", -90}, {"maximum", 90}}}}}},
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"eye"})},
-                     {"properties",
-                      {{"name",
-                        {{"type", "string"},
-                         {"minLength", 1},
-                         {"maxLength", 64},
-                         {"pattern", "^[ -~]{1,64}$"}}},
-                       {"eye", {{"$ref", "#/$defs/vec3"}}},
-                       {"target", {{"$ref", "#/$defs/vec3"}}},
-                       {"auto_fit", {{"type", "boolean"}}}}}},
-                })}}},
-             {"render_args",
-              {{"type", "object"},
-               {"additionalProperties", false},
-               {"required", json::array({"output"})},
-               {"dependentRequired",
-                {{"auto_fit", json::array({"eye"})}, {"target", json::array({"eye"})}}},
-               {"allOf", json::array({
-                             {{"not", {{"required", json::array({"focus", "focus_joint"})}}}},
-                             {{"not", {{"required", json::array({"view", "views"})}}}},
-                             {{"not", {{"required", json::array({"view", "eye"})}}}},
-                             {{"not", {{"required", json::array({"view", "azimuth_deg"})}}}},
-                             {{"not", {{"required", json::array({"view", "elevation_deg"})}}}},
-                             {{"not", {{"required", json::array({"views", "eye"})}}}},
-                             {{"not", {{"required", json::array({"views", "azimuth_deg"})}}}},
-                             {{"not", {{"required", json::array({"views", "elevation_deg"})}}}},
-                             {{"not", {{"required", json::array({"eye", "azimuth_deg"})}}}},
-                             {{"not", {{"required", json::array({"eye", "elevation_deg"})}}}},
-                             {{"if",
-                               {{"properties", {{"projection", {{"const", "ortho"}}}}},
-                                {"required", json::array({"projection"})}}},
-                              {"then", {{"not", {{"required", json::array({"fov_deg"})}}}}}},
-                             {{"if",
-                               {{"not",
-                                 {{"properties", {{"projection", {{"const", "ortho"}}}}},
-                                  {"required", json::array({"projection"})}}}}},
-                              {"then", {{"not", {{"required", json::array({"ortho_height"})}}}}}},
-                         })},
-               {"properties",
-                {{"output", {{"type", "string"}, {"minLength", 1}}},
-                 {"width",
-                  {{"type", "integer"}, {"minimum", kMinRenderDim}, {"maximum", kMaxRenderDim}}},
-                 {"height",
-                  {{"type", "integer"}, {"minimum", kMinRenderDim}, {"maximum", kMaxRenderDim}}},
-                 {"view", {{"enum", preset_enum}}},
-                 {"views",
-                  {{"type", "array"},
-                   {"minItems", 1},
-                   {"maxItems", 12},
-                   {"items", {{"$ref", "#/$defs/render_view_spec"}}}}},
-                 {"projection", {{"enum", json::array({"persp", "ortho"})}}},
-                 {"focus", {{"type", "string"}}},
-                 {"focus_joint", {{"type", "string"}}},
-                 {"azimuth_deg", {{"type", "number"}}},
-                 {"elevation_deg", {{"type", "number"}, {"minimum", -90}, {"maximum", 90}}},
-                 {"eye", {{"$ref", "#/$defs/vec3"}}},
-                 {"target", {{"$ref", "#/$defs/vec3"}}},
-                 {"auto_fit", {{"type", "boolean"}}},
-                 {"overlays",
-                  {{"type", "array"},
-                   {"items",
-                    {{"enum", json::array({"visuals", "collisions", "frames", "inertials", "grid",
-                                           "xray", "self-collisions"})}}}}},
-                 {"margin", {{"type", "number"}, {"minimum", 0}, {"exclusiveMaximum", 0.45}}},
-                 {"ortho_height", {{"type", "number"}, {"exclusiveMinimum", 0}}},
-                 {"fov_deg",
-                  {{"type", "number"}, {"exclusiveMinimum", 1}, {"exclusiveMaximum", 170}}},
-                 {"background", {{"$ref", "#/$defs/render_background"}}},
-                 {"supersample", {{"type", "boolean"}}},
-                 {"labels", {{"type", "boolean"}}},
-                 {"fail_on_clipping", {{"type", "boolean"}}},
-                 {"ground_shadow", {{"type", "boolean"}}},
-                 {"lighting", {{"enum", json::array({"default", "studio"})}}},
-                 {"overwrite", {{"type", "boolean"}}}}}}},
-             {"batch_args",
-              {{"type", "object"},
-               {"additionalProperties", false},
-               {"required", json::array({"commands"})},
-               {"allOf", json::array({
-                             {{"if",
-                               {{"properties", {{"group_undo", {{"const", true}}}}},
-                                {"required", json::array({"group_undo"})}}},
-                              {"then",
-                               {{"properties",
-                                 {{"commands",
-                                   {{"items",
-                                     {{"properties",
-                                       {{"cmd",
-                                         {{"not",
-                                           {{"enum", json::array({"new", "open", "reload", "undo",
-                                                                  "redo"})}}}}}}}}}}}}}}}},
-                         })},
-               {"properties",
-                {{"commands",
-                  {{"type", "array"},
-                   {"maxItems", kMaxBatchSteps},
-                   {"items",
-                    {{"type", "object"},
-                     {"additionalProperties", false},
-                     {"required", json::array({"cmd"})},
-                     {"properties",
-                      {{"cmd", {{"type", "string"}}}, {"args", {{"type", "object"}}}}}}}}},
-                 {"stop_on_check_failure", {{"type", "boolean"}}},
-                 {"summary", {{"type", "boolean"}}},
-                 {"group_undo", {{"type", "boolean"}}}}}}},
-             {"request_envelope",
-              {{"type", "object"},
-               {"description",
-                "Request envelope schema plus reusable $defs for geometry, compound_shape, "
-                "render_args, and batch_args (enforced for cmd='render' and cmd='batch'; see "
-                "'commands' for all other per-command argument contracts)."},
-               {"additionalProperties", false},
-               {"required", json::array({"cmd"})},
-               {"allOf", json::array({
-                             {{"if", {{"properties", {{"cmd", {{"const", "render"}}}}}}},
-                              {"then",
-                               {{"required", json::array({"args"})},
-                                {"properties", {{"args", {{"$ref", "#/$defs/render_args"}}}}}}}},
-                             {{"if", {{"properties", {{"cmd", {{"const", "batch"}}}}}}},
-                              {"then",
-                               {{"required", json::array({"args"})},
-                                {"properties", {{"args", {{"$ref", "#/$defs/batch_args"}}}}}}}},
-                         })},
-               {"properties",
-                {{"protocol", {{"const", kProtocolVersion}}},
-                 {"id", {{"type", "string"}}},
-                 {"cmd", {{"type", "string"}}},
-                 {"args", {{"type", "object"}}},
-                 {"expected_document_id", {{"type", "string"}, {"minLength", 1}}},
-                 {"expected_revision", {{"type", "integer"}, {"minimum", 0}}}}}}},
-         }},
-    };
+    // Parse the Draft 2020-12 schema from a raw JSON literal (then patch compile-time bounds)
+    // to keep AST depth flat for compiler and clang-tidy static analysis.
+    json json_schema = json::parse(R"JSON({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "urdf-editor Agent Protocol",
+        "$ref": "#/$defs/request_envelope",
+        "$defs": {
+            "vec3": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 3,
+                "maxItems": 3
+            },
+            "pos_vec3": {
+                "type": "array",
+                "items": {"type": "number", "exclusiveMinimum": 0},
+                "minItems": 3,
+                "maxItems": 3
+            },
+            "origin": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "xyz": {"$ref": "#/$defs/vec3"},
+                    "rpy": {"$ref": "#/$defs/vec3"}
+                }
+            },
+            "render_background": {
+                "oneOf": [
+                    {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"},
+                    {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 4}
+                ]
+            },
+            "geometry": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "size"],
+                        "properties": {
+                            "type": {"const": "box"},
+                            "size": {"$ref": "#/$defs/pos_vec3"}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "radius", "length"],
+                        "properties": {
+                            "type": {"const": "cylinder"},
+                            "radius": {"type": "number", "exclusiveMinimum": 0},
+                            "length": {"type": "number", "exclusiveMinimum": 0}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "radius"],
+                        "properties": {
+                            "type": {"const": "sphere"},
+                            "radius": {"type": "number", "exclusiveMinimum": 0}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "filename"],
+                        "properties": {
+                            "type": {"const": "mesh"},
+                            "filename": {"type": "string", "minLength": 1},
+                            "scale": {"$ref": "#/$defs/vec3"}
+                        }
+                    }
+                ]
+            },
+            "compound_shape": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "radius", "length"],
+                        "properties": {
+                            "type": {"const": "capsule"},
+                            "radius": {"type": "number", "exclusiveMinimum": 0},
+                            "length": {"type": "number", "exclusiveMinimum": 0}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "size", "radius"],
+                        "properties": {
+                            "type": {"const": "rounded_box"},
+                            "size": {"$ref": "#/$defs/pos_vec3"},
+                            "radius": {"type": "number", "exclusiveMinimum": 0}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "bottom_radius", "top_radius", "length"],
+                        "anyOf": [
+                            {"properties": {"bottom_radius": {"type": "number", "exclusiveMinimum": 0}}},
+                            {"properties": {"top_radius": {"type": "number", "exclusiveMinimum": 0}}}
+                        ],
+                        "properties": {
+                            "type": {"const": "tapered_cylinder"},
+                            "bottom_radius": {"type": "number", "minimum": 0},
+                            "top_radius": {"type": "number", "minimum": 0},
+                            "length": {"type": "number", "exclusiveMinimum": 0},
+                            "segments": {"type": "integer", "minimum": 2, "maximum": 32}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "text"],
+                        "properties": {
+                            "type": {"const": "label"},
+                            "text": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "height": {"type": "number", "exclusiveMinimum": 0},
+                            "thickness": {"type": "number", "exclusiveMinimum": 0},
+                            "stroke_width": {"type": "number", "exclusiveMinimum": 0},
+                            "align": {"enum": ["left", "center", "right"]}
+                        }
+                    }
+                ]
+            },
+            "render_view_spec": {
+                "oneOf": [
+                    {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[ -~]{1,64}$"},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["view"],
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[ -~]{1,64}$"},
+                            "view": {"type": "string", "minLength": 1}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "anyOf": [
+                            {"required": ["azimuth_deg"]},
+                            {"required": ["elevation_deg"]}
+                        ],
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[ -~]{1,64}$"},
+                            "azimuth_deg": {"type": "number"},
+                            "elevation_deg": {"type": "number", "minimum": -90, "maximum": 90}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["eye"],
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[ -~]{1,64}$"},
+                            "eye": {"$ref": "#/$defs/vec3"},
+                            "target": {"$ref": "#/$defs/vec3"},
+                            "auto_fit": {"type": "boolean"}
+                        }
+                    }
+                ]
+            },
+            "render_args": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["output"],
+                "dependentRequired": {
+                    "auto_fit": ["eye"],
+                    "target": ["eye"]
+                },
+                "allOf": [
+                    {"not": {"required": ["focus", "focus_joint"]}},
+                    {"not": {"required": ["view", "views"]}},
+                    {"not": {"required": ["view", "eye"]}},
+                    {"not": {"required": ["view", "azimuth_deg"]}},
+                    {"not": {"required": ["view", "elevation_deg"]}},
+                    {"not": {"required": ["views", "eye"]}},
+                    {"not": {"required": ["views", "azimuth_deg"]}},
+                    {"not": {"required": ["views", "elevation_deg"]}},
+                    {"not": {"required": ["eye", "azimuth_deg"]}},
+                    {"not": {"required": ["eye", "elevation_deg"]}},
+                    {
+                        "if": {"properties": {"projection": {"const": "ortho"}}, "required": ["projection"]},
+                        "then": {"not": {"required": ["fov_deg"]}}
+                    },
+                    {
+                        "if": {"not": {"properties": {"projection": {"const": "ortho"}}, "required": ["projection"]}},
+                        "then": {"not": {"required": ["ortho_height"]}}
+                    }
+                ],
+                "properties": {
+                    "output": {"type": "string", "minLength": 1},
+                    "width": {"type": "integer", "minimum": 64, "maximum": 4096},
+                    "height": {"type": "integer", "minimum": 64, "maximum": 4096},
+                    "view": {"enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
+                    "views": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/render_view_spec"}},
+                    "projection": {"enum": ["persp", "ortho"]},
+                    "focus": {"type": "string"},
+                    "focus_joint": {"type": "string"},
+                    "azimuth_deg": {"type": "number"},
+                    "elevation_deg": {"type": "number", "minimum": -90, "maximum": 90},
+                    "eye": {"$ref": "#/$defs/vec3"},
+                    "target": {"$ref": "#/$defs/vec3"},
+                    "auto_fit": {"type": "boolean"},
+                    "overlays": {"type": "array", "items": {"enum": ["visuals", "collisions", "frames", "inertials", "grid", "xray", "self-collisions"]}},
+                    "margin": {"type": "number", "minimum": 0, "exclusiveMaximum": 0.45},
+                    "ortho_height": {"type": "number", "exclusiveMinimum": 0},
+                    "fov_deg": {"type": "number", "exclusiveMinimum": 1, "exclusiveMaximum": 170},
+                    "background": {"$ref": "#/$defs/render_background"},
+                    "supersample": {"type": "boolean"},
+                    "labels": {"type": "boolean"},
+                    "fail_on_clipping": {"type": "boolean"},
+                    "ground_shadow": {"type": "boolean"},
+                    "lighting": {"enum": ["default", "studio"]},
+                    "overwrite": {"type": "boolean"}
+                }
+            },
+            "batch_args": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["commands"],
+                "allOf": [
+                    {
+                        "if": {"properties": {"group_undo": {"const": true}}, "required": ["group_undo"]},
+                        "then": {
+                            "properties": {
+                                "commands": {
+                                    "items": {
+                                        "properties": {
+                                            "cmd": {"not": {"enum": ["new", "open", "reload", "undo", "redo"]}}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ],
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "maxItems": 2000,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["cmd"],
+                            "properties": {
+                                "cmd": {"type": "string"},
+                                "args": {"type": "object"}
+                            }
+                        }
+                    },
+                    "stop_on_check_failure": {"type": "boolean"},
+                    "summary": {"type": "boolean"},
+                    "group_undo": {"type": "boolean"}
+                }
+            },
+            "request_envelope": {
+                "type": "object",
+                "description": "Request envelope schema plus reusable $defs for geometry, compound_shape, render_args, and batch_args (enforced for cmd='render' and cmd='batch'; see 'commands' for all other per-command argument contracts).",
+                "additionalProperties": false,
+                "required": ["cmd"],
+                "allOf": [
+                    {
+                        "if": {"properties": {"cmd": {"const": "render"}}},
+                        "then": {"required": ["args"], "properties": {"args": {"$ref": "#/$defs/render_args"}}}
+                    },
+                    {
+                        "if": {"properties": {"cmd": {"const": "batch"}}},
+                        "then": {"required": ["args"], "properties": {"args": {"$ref": "#/$defs/batch_args"}}}
+                    }
+                ],
+                "properties": {
+                    "protocol": {"const": 1},
+                    "id": {"type": "string"},
+                    "cmd": {"type": "string"},
+                    "args": {"type": "object"},
+                    "expected_document_id": {"type": "string", "minLength": 1},
+                    "expected_revision": {"type": "integer", "minimum": 0}
+                }
+            }
+        }
+    })JSON");
+    json& defs = json_schema["$defs"];
+    defs["compound_shape"]["oneOf"][2]["properties"]["segments"]["maximum"] =
+        ops::kMaxTaperedSegments;
+    defs["compound_shape"]["oneOf"][3]["properties"]["text"]["maxLength"] = ops::kMaxLabelChars;
+    defs["render_args"]["properties"]["width"]["minimum"] = kMinRenderDim;
+    defs["render_args"]["properties"]["width"]["maximum"] = kMaxRenderDim;
+    defs["render_args"]["properties"]["height"]["minimum"] = kMinRenderDim;
+    defs["render_args"]["properties"]["height"]["maximum"] = kMaxRenderDim;
+    defs["batch_args"]["properties"]["commands"]["maxItems"] = kMaxBatchSteps;
+    defs["request_envelope"]["properties"]["protocol"]["const"] = kProtocolVersion;
     json cap = {
         {"protocol", kProtocolVersion},
         {"units",
