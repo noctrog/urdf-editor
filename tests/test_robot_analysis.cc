@@ -4,6 +4,8 @@
 #include <raymath.h>
 #include <robot.h>
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -650,14 +652,54 @@ TEST_CASE("computeGeometryWorldBounds: exact rotated sphere/cylinder bounds and 
         CHECK((tilted.max_pt.z - tilted.min_pt.z) == doctest::Approx(0.10F).epsilon(1e-4));
     }
 
-    // 3. Cached CPU mesh bounds support negative scale and invalidate when the mesh file changes.
+    // 3. Cached CPU mesh bounds use an owned temp dir, handle negative scale, recover from
+    //    same-size/same-mtime corrupt loads, and invalidate on both size-only and mtime-only edits.
     {
-        const std::filesystem::path tmp_obj =
-            std::filesystem::temp_directory_path() / "urdf_editor_mesh_cache_test.obj";
+        struct ScopedDir {
+            std::filesystem::path path;
+            bool owned = false;
+            ScopedDir() {
+                static std::atomic<uint64_t> counter{0};
+                for (int attempt = 0; attempt < 32; ++attempt) {
+                    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                    const auto candidate = std::filesystem::temp_directory_path() /
+                                           ("urdf_mesh_cache_" + std::to_string(stamp) + "_" +
+                                            std::to_string(++counter));
+                    std::error_code ec;
+                    if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                        path = candidate;
+                        owned = true;
+                        break;
+                    }
+                }
+            }
+            ~ScopedDir() {
+                if (owned && !path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(path, ec);
+                }
+            }
+        } tmp_dir;
+        REQUIRE(tmp_dir.owned);
+
+        const std::filesystem::path tmp_obj = tmp_dir.path / "cache.obj";
+        const std::string valid_v1 = "v 0 0 0\nv 1 0 0\nv 0 2 0\nv 0 0 3\nf 1 2 3\nf 1 2 4\n";
+        const std::string corrupt_same_size(valid_v1.size(), 'x');
         {
-            std::ofstream out(tmp_obj);
-            out << "v 0 0 0\nv 1 0 0\nv 0 2 0\nv 0 0 3\nf 1 2 3\nf 1 2 4\n";
+            std::ofstream out(tmp_obj, std::ios::binary);
+            out.write(corrupt_same_size.data(),
+                      static_cast<std::streamsize>(corrupt_same_size.size()));
         }
+        const auto pinned_mtime = std::filesystem::last_write_time(tmp_obj);
+        const urdf::Geometry m_unit(urdf::Mesh("cache.obj", tmp_obj.string(), {1.0F, 1.0F, 1.0F}));
+        CHECK_FALSE(urdf::computeGeometryLocalBounds(m_unit).valid);
+
+        // Replace with valid OBJ of identical size and timestamp: must succeed (no negative cache).
+        {
+            std::ofstream out(tmp_obj, std::ios::binary);
+            out.write(valid_v1.data(), static_cast<std::streamsize>(valid_v1.size()));
+        }
+        std::filesystem::last_write_time(tmp_obj, pinned_mtime);
         const urdf::Geometry m1(urdf::Mesh("cache.obj", tmp_obj.string(), {-1.0F, 2.0F, 1.0F}));
         const urdf::LocalBounds b1 = urdf::computeGeometryLocalBounds(m1);
         REQUIRE(b1.valid);
@@ -666,19 +708,29 @@ TEST_CASE("computeGeometryWorldBounds: exact rotated sphere/cylinder bounds and 
         CHECK(b1.max_pt.y == doctest::Approx(4.0F));
         CHECK(b1.max_pt.z == doctest::Approx(3.0F));
 
-        // Rewrite with a larger file size so (file_size, mtime) invalidates the cache entry.
+        // Same-size rewrite with a shifted timestamp invalidates the cache.
         {
-            std::ofstream out(tmp_obj);
-            out << "# resized mesh\nv 0 0 0\nv 4 0 0\nv 0 5 0\nv 0 0 6\nf 1 2 3\nf 1 2 4\n";
+            std::ofstream out(tmp_obj, std::ios::binary);
+            out << "v 0 0 0\nv 4 0 0\nv 0 5 0\nv 0 0 6\nf 1 2 3\nf 1 2 4\n";
         }
-        const urdf::Geometry m2(urdf::Mesh("cache.obj", tmp_obj.string(), {1.0F, 1.0F, 1.0F}));
-        const urdf::LocalBounds b2 = urdf::computeGeometryLocalBounds(m2);
+        const auto shifted_mtime = pinned_mtime + std::chrono::seconds(2);
+        std::filesystem::last_write_time(tmp_obj, shifted_mtime);
+        const urdf::LocalBounds b2 = urdf::computeGeometryLocalBounds(m_unit);
         REQUIRE(b2.valid);
         CHECK(b2.max_pt.x == doctest::Approx(4.0F));
         CHECK(b2.max_pt.y == doctest::Approx(5.0F));
         CHECK(b2.max_pt.z == doctest::Approx(6.0F));
 
-        std::error_code ec;
-        std::filesystem::remove(tmp_obj, ec);
+        // Larger-size rewrite with preserved timestamp also invalidates the cache.
+        {
+            std::ofstream out(tmp_obj, std::ios::binary);
+            out << "# larger\nv 0 0 0\nv 7 0 0\nv 0 8 0\nv 0 0 9\nf 1 2 3\nf 1 2 4\n";
+        }
+        std::filesystem::last_write_time(tmp_obj, shifted_mtime);
+        const urdf::LocalBounds b3 = urdf::computeGeometryLocalBounds(m_unit);
+        REQUIRE(b3.valid);
+        CHECK(b3.max_pt.x == doctest::Approx(7.0F));
+        CHECK(b3.max_pt.y == doctest::Approx(8.0F));
+        CHECK(b3.max_pt.z == doctest::Approx(9.0F));
     }
 }

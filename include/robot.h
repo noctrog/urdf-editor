@@ -889,9 +889,9 @@ struct LocalBounds {
 LocalBounds computeGeometryLocalBounds(const Geometry& geometry,
                                        const Model* loaded_model = nullptr);
 
-// Computes the tight world-space axis-aligned bounding box for geometry transformed by world_mat.
-// Uses analytical world extents for Sphere, Cylinder, and Box (rotation-invariant for spheres and
-// axially spun cylinders) and cached local AABB corners for Mesh geometries.
+// Computes the world-space axis-aligned bounding box for geometry transformed by world_mat.
+// Uses exact analytical world extents for Sphere, Cylinder, and Box (rotation-invariant for
+// spheres and axially spun cylinders) and transforms the 8 local AABB corners for Mesh geometries.
 //
 // Args:
 //   geometry: URDF primitive or mesh shape to measure.

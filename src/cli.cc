@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <loguru.hpp>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -389,25 +390,35 @@ urdf::RobotPtr loadRobotFromDisk(const std::string& input_file,
 bool parsePoseTextStrict(const std::string& raw_text, const std::string& source_label,
                          std::map<std::string, float>& out_map, std::string& error_out) {
     out_map.clear();
-    std::string trimmed = raw_text;
-    if (trimmed.size() >= 3 && static_cast<unsigned char>(trimmed[0]) == 0xEF &&
-        static_cast<unsigned char>(trimmed[1]) == 0xBB &&
-        static_cast<unsigned char>(trimmed[2]) == 0xBF) {
-        trimmed.erase(0, 3);
+    size_t bad_off = 0;
+    if (!editor::isValidUtf8WithoutNul(raw_text, bad_off)) {
+        error_out = fmt::format("pose file '{}' contains invalid UTF-8 or NUL byte at offset {}.",
+                                source_label, bad_off);
+        return false;
     }
-    trimmed = editor::trimWhitespace(trimmed);
-    if (trimmed.empty()) {
+
+    std::string no_bom = raw_text;
+    editor::stripUtf8Bom(no_bom);
+    // Only skip RFC 8259 JSON whitespace when sniffing '{' so forbidden control chars like \v/\f
+    // are still rejected by strict JSON validation instead of stripped.
+    size_t first_non_json_ws = 0;
+    while (first_non_json_ws < no_bom.size() &&
+           (no_bom[first_non_json_ws] == ' ' || no_bom[first_non_json_ws] == '\t' ||
+            no_bom[first_non_json_ws] == '\r' || no_bom[first_non_json_ws] == '\n')) {
+        ++first_non_json_ws;
+    }
+    if (first_non_json_ws == no_bom.size()) {
         error_out = fmt::format("pose file '{}' is empty.", source_label);
         return false;
     }
 
-    if (trimmed.front() == '{') {
+    if (no_bom[first_non_json_ws] == '{') {
         std::string json_err;
-        if (!agent::validateStrictJson(trimmed, json_err)) {
+        if (!agent::validateStrictJson(no_bom, json_err)) {
             error_out = fmt::format("pose file '{}' has invalid JSON: {}", source_label, json_err);
             return false;
         }
-        const json parsed = json::parse(trimmed, nullptr, /*allow_exceptions=*/false);
+        const json parsed = json::parse(no_bom, nullptr, /*allow_exceptions=*/false);
         if (parsed.is_discarded() || !parsed.is_object()) {
             error_out = fmt::format(
                 "pose file '{}' must be a JSON object mapping joint names to "
@@ -468,7 +479,7 @@ bool applyPoseFile(const std::string& pose_file, urdf::Robot& robot, std::string
             fmt::format("pose file '{}' does not exist or is not a regular file.", pose_file);
         return false;
     }
-    std::ifstream pose_in(pose_file);
+    std::ifstream pose_in(pose_file, std::ios::binary);
     if (!pose_in.is_open()) {
         error_out = fmt::format("could not open pose file '{}'.", pose_file);
         return false;
@@ -567,7 +578,7 @@ void printLiveUsage(std::ostream& out) {
         << "              [--fov DEG] [--margin F] [--bg #RRGGBB[AA]|r,g,b[,a]] [--focus L]\n"
         << "              [--aa|--no-aa] [--overlays "
            "visuals,collisions,frames,inertials,grid,xray,self-collisions]\n"
-        << "              (default overlays: visuals,frames,grid; pass --overlays visuals for "
+        << "              (default overlays: visuals,grid; pass --overlays visuals for "
            "clean "
            "renders)\n"
         << "              [--size WxH]\n\n"
@@ -590,6 +601,7 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
     json pose_joints = json::object();
     json xacro_args = json::array();
     bool has_pose_joints = false;
+    bool strict_flag_set = false;
 
     auto trackInput = [&](const std::string& p) {
         if (referenced_input_files && !p.empty() && p != "-") {
@@ -653,6 +665,14 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
             if (!v) return 2;
             args_json[sit->second] = *v;
         } else if (auto bit = kBoolFlags.find(tok); bit != kBoolFlags.end()) {
+            if (tok == "--strict") {
+                if (args_json.contains("strict") && args_json["strict"].is_boolean() &&
+                    !args_json["strict"].get<bool>()) {
+                    err << "Error: conflicting --strict flag and 'strict: false' in --args.\n";
+                    return 2;
+                }
+                strict_flag_set = true;
+            }
             args_json[bit->second.first] = bit->second.second;
         } else if (auto uit = kUintFlags.find(tok); uit != kUintFlags.end()) {
             auto v = needVal(tok.c_str());
@@ -680,6 +700,26 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
             if (!parsed.is_object()) {
                 err << "Error: " << tok << " must contain a JSON object.\n";
                 return 2;
+            }
+            if (strict_flag_set && parsed.contains("strict") && parsed["strict"].is_boolean() &&
+                !parsed["strict"].get<bool>()) {
+                err << "Error: conflicting --strict flag and 'strict: false' in " << tok << ".\n";
+                return 2;
+            }
+            if (parsed.contains("joints") && args_json.contains("joints")) {
+                if (!args_json["joints"].is_object() || !parsed["joints"].is_object()) {
+                    err << "Error: 'joints' in " << tok << " must be a JSON object.\n";
+                    return 2;
+                }
+                for (auto it = parsed["joints"].begin(); it != parsed["joints"].end(); ++it) {
+                    if (args_json["joints"].contains(it.key())) {
+                        err << "Error: duplicate joint '" << it.key()
+                            << "' across multiple --args/--args-file inputs.\n";
+                        return 2;
+                    }
+                    args_json["joints"][it.key()] = it.value();
+                }
+                parsed.erase("joints");
             }
             args_json.update(parsed);
         } else if (tok == "--axis") {
@@ -768,6 +808,10 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 err << "Error: --set expects joint=value with a finite number.\n";
                 return 2;
             }
+            if (pose_joints.contains(k)) {
+                err << "Error: duplicate joint '" << k << "' specified via --set/--yaml.\n";
+                return 2;
+            }
             pose_joints[k] = num;
             has_pose_joints = true;
         } else if (tok == "--yaml") {
@@ -787,6 +831,10 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
                 return 2;
             }
             for (const auto& [k, val] : parsed_pose) {
+                if (pose_joints.contains(k)) {
+                    err << "Error: duplicate joint '" << k << "' specified via --set/--yaml.\n";
+                    return 2;
+                }
                 pose_joints[k] = static_cast<double>(val);
                 has_pose_joints = true;
             }
@@ -972,7 +1020,22 @@ int parseCommandArgsJson(const std::string& cmd, const std::vector<std::string>&
     }
 
     if (has_pose_joints) {
-        args_json["joints"] = std::move(pose_joints);
+        if (args_json.contains("joints")) {
+            if (!args_json["joints"].is_object()) {
+                err << "Error: 'joints' in --args must be a JSON object.\n";
+                return 2;
+            }
+            for (auto it = pose_joints.begin(); it != pose_joints.end(); ++it) {
+                if (args_json["joints"].contains(it.key())) {
+                    err << "Error: duplicate joint '" << it.key()
+                        << "' specified in both --args and --set/--yaml.\n";
+                    return 2;
+                }
+                args_json["joints"][it.key()] = it.value();
+            }
+        } else {
+            args_json["joints"] = std::move(pose_joints);
+        }
     }
     if (!xacro_args.empty()) {
         args_json["xacro_args"] = std::move(xacro_args);
@@ -1089,21 +1152,26 @@ int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, s
         return flushOutput(out, err);
     }
 
+    auto parsePidOperand = [&](size_t& idx, std::optional<int64_t>& dst) -> bool {
+        if (idx + 1 >= args.size()) {
+            err << "Error: --pid requires an integer PID.\n";
+            return false;
+        }
+        int64_t p = 0;
+        if (!parseSingleInt64(args[++idx], p) || p <= 0) {
+            err << "Error: --pid must be a positive integer.\n";
+            return false;
+        }
+        dst = p;
+        return true;
+    };
+
     const std::string& sub = args[1];
     if (sub == "list") {
         std::optional<int64_t> filter_pid;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--pid") {
-                if (i + 1 >= args.size()) {
-                    err << "Error: --pid requires an integer PID.\n";
-                    return 2;
-                }
-                int64_t p = 0;
-                if (!parseSingleInt64(args[++i], p) || p <= 0) {
-                    err << "Error: --pid must be a positive integer.\n";
-                    return 2;
-                }
-                filter_pid = p;
+                if (!parsePidOperand(i, filter_pid)) return 2;
             } else {
                 err << "Error: unknown option '" << args[i] << "' for 'live list'.\n";
                 return 2;
@@ -1142,16 +1210,7 @@ int runLiveSubcommand(const std::vector<std::string>& args, std::ostream& out, s
     for (size_t i = 2; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "--pid") {
-            if (i + 1 >= args.size()) {
-                err << "Error: --pid requires an integer PID.\n";
-                return 2;
-            }
-            int64_t p = 0;
-            if (!parseSingleInt64(args[++i], p) || p <= 0) {
-                err << "Error: --pid must be a positive integer.\n";
-                return 2;
-            }
-            explicit_pid = p;
+            if (!parsePidOperand(i, explicit_pid)) return 2;
         } else if (a == "--match-file") {
             if (i + 1 >= args.size() || args[i + 1].empty()) {
                 err << "Error: --match-file requires a non-empty path.\n";
@@ -1607,16 +1666,14 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
         robot->forwardKinematics();
     } else {
         auto emitEarlyErr = [&](const std::string& code, const std::string& msg) {
-            json env = json::parse(
-                agent::makeErrorResponseJson("", cmd, code, msg, "", "", 0, 0, /*pretty=*/false),
-                nullptr, /*allow_exceptions=*/false);
+            const std::string raw =
+                agent::makeErrorResponseJson("", cmd, code, msg, "", "", 0, 0, /*pretty=*/true);
+            json env = json::parse(raw, nullptr, /*allow_exceptions=*/false);
             if (!env.is_discarded() && env.is_object()) {
                 env["output_written"] = false;
                 out << env.dump(2) << '\n';
             } else {
-                out << agent::makeErrorResponseJson("", cmd, code, msg, "", "", 0, 0,
-                                                    /*pretty=*/true)
-                    << '\n';
+                out << raw << '\n';
             }
         };
         std::string load_err;
@@ -1625,14 +1682,13 @@ int runHeadlessSubcommand(const std::vector<std::string>& args,
             emitEarlyErr("load_failed", load_err);
             return 1;
         }
+        robot->forwardKinematics();
         if (!pose_file.empty()) {
             std::string pose_err;
             if (!applyPoseFile(pose_file, *robot, pose_err, pose_warnings)) {
                 emitEarlyErr("pose_failed", pose_err);
                 return 1;
             }
-        } else {
-            robot->forwardKinematics();
         }
     }
 
@@ -1879,7 +1935,7 @@ void printUsage(std::ostream& out, const std::string& prog_name) {
         << "  --aa | --no-aa            Force or disable 2x supersampling (default: auto <=2048)\n"
         << "  --focus <link>            Frame a specific link instead of the whole robot\n"
         << "  --overlays visuals,collisions,frames,inertials,grid,xray,self-collisions\n"
-        << "                            (default: visuals,frames,grid; use --overlays visuals for "
+        << "                            (default: visuals,grid; use --overlays visuals for "
            "clean renders)\n"
         << "  --size WxH                Image/tile dimensions in 64..4096 (default 1024x768; "
            "640x480/tile on contact sheets)\n\n"

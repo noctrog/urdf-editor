@@ -376,26 +376,39 @@ bool isPhysicalInertia(const Inertia& inertia) {
 
 namespace {
 
-// Thread-safe cache of unscaled CPU mesh LocalBounds keyed by (resolved_path, file_size, mtime)
-// so repeated headless bounds/kinematics checks do not re-parse unchanged mesh files via Assimp.
+// Process-wide mutex-protected cache of unscaled CPU mesh LocalBounds keyed by
+// (resolved_path, file_size, mtime) so repeated headless bounds/kinematics checks do not re-parse
+// unchanged mesh files via Assimp. Only successful loads whose metadata remained stable across
+// reading are cached; same-size replacements preserving mtime are not detected.
 LocalBounds loadCachedMeshUnitBounds(const std::string& resolved_path) {
     struct CacheEntry {
+        // File byte length captured when bounds were computed.
         uintmax_t file_size = 0;
+        // Filesystem last-write timestamp ticks used to detect in-place edits.
         int64_t mtime_ticks = 0;
+        // Cached unscaled local-space AABB (always valid; failed loads are never cached).
         LocalBounds bounds;
     };
     static std::mutex cache_mu;
     static std::map<std::string, CacheEntry> cache;
 
-    std::error_code ec;
-    if (resolved_path.empty() || !std::filesystem::is_regular_file(resolved_path, ec) || ec) {
+    auto readMetadata = [](const std::string& path, uintmax_t& out_size,
+                           int64_t& out_ticks) -> bool {
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) return false;
+        out_size = std::filesystem::file_size(path, ec);
+        if (ec) return false;
+        const auto mtime = std::filesystem::last_write_time(path, ec);
+        if (ec) return false;
+        out_ticks = static_cast<int64_t>(mtime.time_since_epoch().count());
+        return true;
+    };
+
+    uintmax_t fsize = 0;
+    int64_t ticks = 0;
+    if (!readMetadata(resolved_path, fsize, ticks)) {
         return LocalBounds{};
     }
-    const uintmax_t fsize = std::filesystem::file_size(resolved_path, ec);
-    if (ec) return LocalBounds{};
-    const auto mtime = std::filesystem::last_write_time(resolved_path, ec);
-    if (ec) return LocalBounds{};
-    const int64_t ticks = static_cast<int64_t>(mtime.time_since_epoch().count());
 
     {
         std::lock_guard<std::mutex> lock(cache_mu);
@@ -414,7 +427,12 @@ LocalBounds loadCachedMeshUnitBounds(const std::string& resolved_path) {
         computed.valid = true;
     }
 
-    {
+    // Re-check file metadata after import and skip negative caching so transient I/O errors or
+    // mid-read replacements cannot pin invalid/stale bounds.
+    uintmax_t post_size = 0;
+    int64_t post_ticks = 0;
+    if (computed.valid && readMetadata(resolved_path, post_size, post_ticks) &&
+        post_size == fsize && post_ticks == ticks) {
         std::lock_guard<std::mutex> lock(cache_mu);
         if (cache.size() >= 512) {
             cache.clear();
@@ -424,6 +442,7 @@ LocalBounds loadCachedMeshUnitBounds(const std::string& resolved_path) {
     return computed;
 }
 
+// Scales unscaled local mesh bounds in double precision, handling negative scale components.
 LocalBounds scaleLocalBounds(const LocalBounds& unit, Vector3 scale) {
     LocalBounds out;
     if (!unit.valid || !isFiniteVec3(scale)) return out;
@@ -517,6 +536,18 @@ LocalBounds computeGeometryWorldBounds(const Geometry& geometry, const Matrix& w
         return b;
     };
 
+    auto norm3 = [](float a, float b, float c) -> double {
+        const double da = a;
+        const double db = b;
+        const double dc = c;
+        return std::sqrt(da * da + db * db + dc * dc);
+    };
+    auto norm2 = [](float a, float b) -> double {
+        const double da = a;
+        const double db = b;
+        return std::sqrt(da * da + db * db);
+    };
+
     const double cx = world_mat.m12;
     const double cy = world_mat.m13;
     const double cz = world_mat.m14;
@@ -524,16 +555,9 @@ LocalBounds computeGeometryWorldBounds(const Geometry& geometry, const Matrix& w
     if (const auto* sph = geometry.as<Sphere>()) {
         if (!isPositiveFinite(sph->radius)) return out;
         const double r = sph->radius;
-        const double hx = r * std::sqrt(static_cast<double>(world_mat.m0) * world_mat.m0 +
-                                        static_cast<double>(world_mat.m4) * world_mat.m4 +
-                                        static_cast<double>(world_mat.m8) * world_mat.m8);
-        const double hy = r * std::sqrt(static_cast<double>(world_mat.m1) * world_mat.m1 +
-                                        static_cast<double>(world_mat.m5) * world_mat.m5 +
-                                        static_cast<double>(world_mat.m9) * world_mat.m9);
-        const double hz = r * std::sqrt(static_cast<double>(world_mat.m2) * world_mat.m2 +
-                                        static_cast<double>(world_mat.m6) * world_mat.m6 +
-                                        static_cast<double>(world_mat.m10) * world_mat.m10);
-        return finishSymmetric(cx, cy, cz, hx, hy, hz);
+        return finishSymmetric(cx, cy, cz, r * norm3(world_mat.m0, world_mat.m4, world_mat.m8),
+                               r * norm3(world_mat.m1, world_mat.m5, world_mat.m9),
+                               r * norm3(world_mat.m2, world_mat.m6, world_mat.m10));
     }
 
     if (const auto* cyl = geometry.as<Cylinder>()) {
@@ -541,14 +565,11 @@ LocalBounds computeGeometryWorldBounds(const Geometry& geometry, const Matrix& w
         const double r = cyl->radius;
         const double hl = 0.5 * static_cast<double>(cyl->length);
         const double hx = hl * std::abs(static_cast<double>(world_mat.m8)) +
-                          r * std::sqrt(static_cast<double>(world_mat.m0) * world_mat.m0 +
-                                        static_cast<double>(world_mat.m4) * world_mat.m4);
+                          r * norm2(world_mat.m0, world_mat.m4);
         const double hy = hl * std::abs(static_cast<double>(world_mat.m9)) +
-                          r * std::sqrt(static_cast<double>(world_mat.m1) * world_mat.m1 +
-                                        static_cast<double>(world_mat.m5) * world_mat.m5);
+                          r * norm2(world_mat.m1, world_mat.m5);
         const double hz = hl * std::abs(static_cast<double>(world_mat.m10)) +
-                          r * std::sqrt(static_cast<double>(world_mat.m2) * world_mat.m2 +
-                                        static_cast<double>(world_mat.m6) * world_mat.m6);
+                          r * norm2(world_mat.m2, world_mat.m6);
         return finishSymmetric(cx, cy, cz, hx, hy, hz);
     }
 
@@ -1270,7 +1291,7 @@ Vector3 computeEdgeContactPoint(const WorldCollisionShape& a, int axis_a,
     return closestSegmentsMidpoint(p1, q1, p2, q2);
 }
 
-// Expands stats's world bounding box with geometry's tight analytical world AABB.
+// Expands stats's world bounding box with geometry's world AABB.
 bool expandWorldBounds(const Geometry& geom, const Matrix& world_mat, const Model* loaded,
                        RobotStats& stats) {
     const LocalBounds wb = computeGeometryWorldBounds(geom, world_mat, loaded);

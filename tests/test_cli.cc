@@ -1686,9 +1686,27 @@ TEST_CASE(
   <joint name="j1" type="revolute">
     <parent link="base_link"/>
     <child link="arm"/>
+    <origin xyz="1.0 0.0 0.0" rpy="0 0 0"/>
     <limit lower="-3.0" upper="3.0" effort="10" velocity="2"/>
   </joint>
 </robot>)";
+    }
+
+    // 0. All-zero --pose must still execute initial forwardKinematics() so translated links keep
+    //    their real world transform instead of identity.
+    const std::filesystem::path zero_pose = dir.path / "zero.json";
+    {
+        std::ofstream f(zero_pose);
+        f << R"({"j1": 0.0})";
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-transform", urdf_path.string(), "--link", "arm", "--pose",
+                                zero_pose.string()},
+                               out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == true);
+        CHECK(resp["result"]["xyz"][0].get<double>() == doctest::Approx(1.0));
     }
 
     // 1. Strict JSON pose (flat and wrapped {"joints": ...}) works with --pose and set-pose --yaml.
@@ -1767,6 +1785,83 @@ TEST_CASE(
         CHECK(resp["ok"] == false);
         CHECK(resp["error"]["code"] == "load_failed");
         CHECK(resp["output_written"] == false);
+    }
+
+    // 3b. Invalid UTF-8, NUL bytes, malformed YAML escapes/comments/colons, and forbidden JSON
+    //     whitespace are rejected cleanly without throwing unhandled JSON serialization errors.
+    const std::vector<std::pair<std::string, std::string>> bad_poses = {
+        {"bad_utf8.yaml", std::string("j1\xFF: 0.2\n")},
+        {"nul_comment.yaml", std::string("j1: 0.2 # ok") + '\0' + "\n"},
+        {"bad_escape.yaml", "\"j\\1\": 0.2\n"},
+        {"bad_unicode_esc.yaml", "\"\\u006a1\": 0.2\n"},
+        {"hash_suffix.yaml", "j1: 1.6#rad\n"},
+        {"extra_colon.yaml", "j1: bad: 0.9\n"},
+        {"vtab_val.yaml", "j1: \v0.4\n"},
+        {"ff_val.yaml", "j1: 0.4\f\n"},
+        {"vtab_json.json", "\v{\"j1\": 0.2}"},
+    };
+    for (const auto& [fname, content] : bad_poses) {
+        const std::filesystem::path p = dir.path / fname;
+        {
+            std::ofstream f(p, std::ios::binary);
+            f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"get-pose", urdf_path.string(), "--pose", p.string()}, out, err) ==
+              1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "pose_failed");
+        CHECK(resp["output_written"] == false);
+    }
+
+    // 3c. Scientific notation YAML and mixing --args with --set under --strict (must merge, never
+    //     silently drop invalid joints from --args).
+    {
+        const std::filesystem::path sci_yaml = dir.path / "sci.yaml";
+        {
+            std::ofstream f(sci_yaml, std::ios::binary);
+            f << "'j1': -1.5e-2 # valid inline comment\n";
+        }
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless(
+                  {"get-joint", urdf_path.string(), "--joint", "j1", "--pose", sci_yaml.string()},
+                  out, err) == 0);
+        const json resp = json::parse(out.str());
+        CHECK(resp["result"]["q"].get<double>() == doctest::Approx(-0.015));
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"set-pose", urdf_path.string(), "--strict", "--args",
+                                R"({"joints":{"bogus":1.0}})", "--set", "j1=0.5", "--dry-run"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "not_found");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"set-pose", urdf_path.string(), "--args",
+                                R"({"joints":{"j1":1.0}})", "--set", "j1=0.5", "--dry-run"},
+                               out, err) == 2);
+    }
+    // Repeated --args merge joints (preserving bogus keys under --strict) and reject conflicting
+    // --strict vs strict:false overrides.
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"set-pose", urdf_path.string(), "--strict", "--args",
+                                R"({"joints":{"bogus":1.0}})", "--args", R"({"joints":{"j1":0.5}})",
+                                "--dry-run"},
+                               out, err) == 1);
+        const json resp = json::parse(out.str());
+        CHECK(resp["ok"] == false);
+        CHECK(resp["error"]["code"] == "not_found");
+    }
+    {
+        std::ostringstream out, err;
+        CHECK(cli::runHeadless({"set-pose", urdf_path.string(), "--strict", "--args",
+                                R"({"strict":false,"joints":{"j1":0.5}})", "--dry-run"},
+                               out, err) == 2);
     }
 
     // 4. live list --pid filters instances and rejects invalid operands / unknown flags.

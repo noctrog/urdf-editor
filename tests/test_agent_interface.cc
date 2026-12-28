@@ -2757,9 +2757,19 @@ TEST_CASE(
         REQUIRE(gp_json["result"]["joints"].size() == 1);
         CHECK(gp_json["result"]["joints"][0]["lower"].is_null());
         CHECK(gp_json["result"]["joints"][0]["upper"].is_null());
+
+        // Continuous limit JSON from get-joint round-trips cleanly through update-joint.
+        const auto rt_up = agent::executeRequest(
+            json{{"cmd", "update-joint"},
+                 {"args",
+                  {{"joint", "wheel_j"}, {"patch", {{"limit", gj_json["result"]["limit"]}}}}}}
+                .dump(),
+            rctx);
+        CHECK(rt_up.ok);
     }
 
-    // 2. No-op set-pose leaves pose_revision unchanged; set-pose strict rejects atomically.
+    // 2. No-op set-pose (including reset with nonzero mimic offset) leaves pose_revision
+    //    unchanged; set-pose strict rejects atomically.
     {
         auto robot = buildRobotChecked(R"(
             <robot name="pose_rev_bot">
@@ -2774,7 +2784,7 @@ TEST_CASE(
                 <joint name="j_mimic" type="revolute">
                     <parent link="base_link"/><child link="l2"/>
                     <limit lower="-2" upper="2" effort="10" velocity="1"/>
-                    <mimic joint="j1" multiplier="-1" offset="0"/>
+                    <mimic joint="j1" multiplier="-1" offset="0.5"/>
                 </joint>
                 <joint name="j_fixed" type="fixed">
                     <parent link="base_link"/><child link="l3"/>
@@ -2784,6 +2794,15 @@ TEST_CASE(
         CommandBuffer history;
         ops::EditContext ctx{robot, &history, Shader{}};
         const uint64_t rev0 = robot->poseRevision();
+        CHECK(mustJoint(*robot, "j_mimic")->q == doctest::Approx(0.5F));
+
+        // Reset when leader is already at 0 must not spuriously treat mimic offset 0.5 as changed.
+        const auto reset_noop =
+            agent::executeRequest(R"({"cmd":"set-pose","args":{"reset":true}})", ctx);
+        REQUIRE(reset_noop.ok);
+        CHECK(json::parse(reset_noop.json)["changed"] == false);
+        CHECK(robot->poseRevision() == rev0);
+        CHECK(mustJoint(*robot, "j_mimic")->q == doctest::Approx(0.5F));
 
         // Unknown-only non-strict set-pose is a no-op and must not bump pose_revision.
         const auto noop = agent::executeRequest(
@@ -2822,7 +2841,7 @@ TEST_CASE(
         CHECK(ok_j["changed"] == true);
         CHECK(ok_j["pose_revision"].get<uint64_t>() == rev0 + 1);
         CHECK(mustJoint(*robot, "j1")->q == doctest::Approx(0.5F));
-        CHECK(mustJoint(*robot, "j_mimic")->q == doctest::Approx(-0.5F));
+        CHECK(mustJoint(*robot, "j_mimic")->q == doctest::Approx(0.0F));
 
         // Repeating the same pose value is a no-op and keeps pose_revision unchanged.
         const auto repeat = agent::executeRequest(

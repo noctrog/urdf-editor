@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <map>
 #include <optional>
@@ -506,20 +507,117 @@ inline std::map<std::string, float> parseJointPositionsYaml(const std::string& t
     return out;
 }
 
-// Strictly parses "joint_name: value" YAML lines using locale-independent numeric parsing.
-// Rejects malformed lines, trailing tokens (e.g. "1.6rad"), non-finite/overflow values, and
-// duplicate keys, populating error_out with the offending line number.
+// Strips a leading UTF-8 byte-order mark (EF BB BF) in place if present.
+inline void stripUtf8Bom(std::string& text) {
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+}
+
+// Validates that text contains well-formed UTF-8 without embedded NUL bytes.
+//
+// Args:
+//   text: Input byte sequence to validate.
+//   bad_offset: Receives the zero-based byte index of the first invalid byte on failure.
+//
+// Returns:
+//   True when every byte belongs to a valid non-NUL UTF-8 code point; false otherwise.
+inline bool isValidUtf8WithoutNul(const std::string& text, size_t& bad_offset) {
+    const size_t n = text.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(text[i]);
+        if (b0 == 0x00) {
+            bad_offset = i;
+            return false;
+        }
+        if (b0 <= 0x7F) {
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        uint32_t cp = 0;
+        uint32_t min_cp = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            len = 2;
+            cp = b0 & 0x1FU;
+            min_cp = 0x80U;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            len = 3;
+            cp = b0 & 0x0FU;
+            min_cp = 0x800U;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            len = 4;
+            cp = b0 & 0x07U;
+            min_cp = 0x10000U;
+        } else {
+            bad_offset = i;
+            return false;
+        }
+        if (i + len > n) {
+            bad_offset = i;
+            return false;
+        }
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char bk = static_cast<unsigned char>(text[i + k]);
+            if ((bk & 0xC0U) != 0x80U) {
+                bad_offset = i + k;
+                return false;
+            }
+            cp = (cp << 6) | (bk & 0x3FU);
+        }
+        if (cp < min_cp || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+            bad_offset = i;
+            return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+// Strictly parses flat "joint_name: value" YAML lines using locale-independent numeric parsing.
+// Rejects invalid UTF-8, embedded NUL bytes, malformed quotes/escapes, trailing tokens (e.g.
+// "1.6rad" or "1.6#rad"), non-finite/overflow values, and duplicate keys.
+//
+// Args:
+//   text: Raw flat YAML text.
+//   out: Cleared before parsing; populated on success and cleared again on any failure.
+//   error_out: Populated with a diagnostic message (with line number for line-level errors).
+//
+// Returns:
+//   True when at least one valid entry was parsed without errors; false otherwise.
 inline bool parseJointPositionsYamlStrict(const std::string& text,
                                           std::map<std::string, float>& out,
                                           std::string& error_out) {
     out.clear();
-    std::string input = text;
-    if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
-        static_cast<unsigned char>(input[1]) == 0xBB &&
-        static_cast<unsigned char>(input[2]) == 0xBF) {
-        input.erase(0, 3);
+    size_t bad_off = 0;
+    if (!isValidUtf8WithoutNul(text, bad_off)) {
+        error_out = "contains invalid UTF-8 or NUL byte at offset " + std::to_string(bad_off) + ".";
+        return false;
     }
 
+    std::string input = text;
+    stripUtf8Bom(input);
+
+    auto failLine = [&](size_t line_no, const std::string& msg) -> bool {
+        out.clear();
+        error_out = "line " + std::to_string(line_no) + ": " + msg;
+        return false;
+    };
+
+    // Reject vertical-tab and form-feed control characters in strict YAML lines.
+    auto trimYamlHorizontalWs = [](const std::string& s) -> std::string {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+        return s.substr(b, e - b);
+    };
+
+    // Strips a YAML comment ('#' at start of line or preceded by horizontal whitespace outside
+    // quotes).
     auto stripCommentOutsideQuotes = [](const std::string& raw) -> std::string {
         char quote = '\0';
         bool escaped = false;
@@ -533,35 +631,21 @@ inline bool parseJointPositionsYamlStrict(const std::string& text,
                 escaped = true;
                 continue;
             }
+            if (quote == '\'' && c == '\'' && i + 1 < raw.size() && raw[i + 1] == '\'') {
+                ++i;
+                continue;
+            }
             if (quote != '\0') {
                 if (c == quote) quote = '\0';
                 continue;
             }
             if (c == '"' || c == '\'') {
                 quote = c;
-            } else if (c == '#') {
+            } else if (c == '#' && (i == 0 || raw[i - 1] == ' ' || raw[i - 1] == '\t')) {
                 return raw.substr(0, i);
             }
         }
         return raw;
-    };
-
-    auto unquoteKey = [](std::string key) -> std::string {
-        if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
-            std::string unescaped;
-            unescaped.reserve(key.size() - 2);
-            for (size_t i = 1; i + 1 < key.size(); ++i) {
-                if (key[i] == '\\' && i + 2 < key.size()) {
-                    ++i;
-                }
-                unescaped.push_back(key[i]);
-            }
-            return unescaped;
-        }
-        if (key.size() >= 2 && key.front() == '\'' && key.back() == '\'') {
-            return key.substr(1, key.size() - 2);
-        }
-        return key;
     };
 
     std::map<std::string, size_t> seen_line;
@@ -570,34 +654,128 @@ inline bool parseJointPositionsYamlStrict(const std::string& text,
     size_t line_no = 0;
     while (std::getline(iss, raw_line)) {
         ++line_no;
-        std::string line = trimWhitespace(stripCommentOutsideQuotes(raw_line));
+        if (!raw_line.empty() && raw_line.back() == '\r') {
+            raw_line.pop_back();
+        }
+        for (unsigned char ch : raw_line) {
+            if (ch < 0x20 && ch != '\t') {
+                return failLine(line_no, "contains forbidden control character.");
+            }
+        }
+        std::string line = trimYamlHorizontalWs(stripCommentOutsideQuotes(raw_line));
         if (line.empty()) continue;
-        if (line.size() >= 2 && line[0] == '-' &&
-            std::isspace(static_cast<unsigned char>(line[1]))) {
-            line = trimWhitespace(line.substr(2));
+        if (line.size() >= 2 && line[0] == '-' && (line[1] == ' ' || line[1] == '\t')) {
+            line = trimYamlHorizontalWs(line.substr(2));
         }
 
-        const size_t colon = line.rfind(':');
-        if (colon == std::string::npos) {
-            error_out = "line " + std::to_string(line_no) +
-                        ": expected 'joint_name: value' (got '" + line + "').";
-            return false;
+        std::string key;
+        std::string val_str;
+        if (!line.empty() && (line.front() == '"' || line.front() == '\'')) {
+            const char q = line.front();
+            size_t pos = 1;
+            bool closed = false;
+            while (pos < line.size()) {
+                const char c = line[pos];
+                if (q == '"') {
+                    if (c == '\\') {
+                        if (pos + 1 >= line.size()) {
+                            return failLine(line_no, "unterminated escape in double-quoted key.");
+                        }
+                        const char esc = line[++pos];
+                        switch (esc) {
+                            case '"':
+                                key.push_back('"');
+                                break;
+                            case '\\':
+                                key.push_back('\\');
+                                break;
+                            case '/':
+                                key.push_back('/');
+                                break;
+                            case 't':
+                                key.push_back('\t');
+                                break;
+                            case 'n':
+                                key.push_back('\n');
+                                break;
+                            case 'r':
+                                key.push_back('\r');
+                                break;
+                            case 'b':
+                                key.push_back('\b');
+                                break;
+                            case 'f':
+                                key.push_back('\f');
+                                break;
+                            default: {
+                                const unsigned char ub = static_cast<unsigned char>(esc);
+                                if (ub >= 0x20 && ub <= 0x7E) {
+                                    return failLine(line_no, std::string("unsupported escape '\\") +
+                                                                 esc + "' in quoted joint name.");
+                                }
+                                return failLine(
+                                    line_no,
+                                    "unsupported non-ASCII or control escape in quoted joint "
+                                    "name.");
+                            }
+                        }
+                        ++pos;
+                        continue;
+                    }
+                    if (c == '"') {
+                        closed = true;
+                        ++pos;
+                        break;
+                    }
+                    key.push_back(c);
+                    ++pos;
+                } else {
+                    if (c == '\'') {
+                        if (pos + 1 < line.size() && line[pos + 1] == '\'') {
+                            key.push_back('\'');
+                            pos += 2;
+                            continue;
+                        }
+                        closed = true;
+                        ++pos;
+                        break;
+                    }
+                    key.push_back(c);
+                    ++pos;
+                }
+            }
+            if (!closed) {
+                return failLine(line_no, "unterminated quoted joint name.");
+            }
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+                ++pos;
+            }
+            if (pos >= line.size() || line[pos] != ':') {
+                return failLine(line_no, "expected ':' after quoted joint name.");
+            }
+            val_str = trimYamlHorizontalWs(line.substr(pos + 1));
+        } else {
+            const size_t colon = line.find(':');
+            if (colon == std::string::npos) {
+                return failLine(line_no, "expected 'joint_name: value' (got '" + line + "').");
+            }
+            key = trimYamlHorizontalWs(line.substr(0, colon));
+            val_str = trimYamlHorizontalWs(line.substr(colon + 1));
+            if (key.find('"') != std::string::npos || key.find('\'') != std::string::npos) {
+                return failLine(line_no,
+                                "unexpected quote inside unquoted joint name '" + key + "'.");
+            }
         }
-        const std::string key = unquoteKey(trimWhitespace(line.substr(0, colon)));
-        const std::string val_str = trimWhitespace(line.substr(colon + 1));
+
         if (key.empty()) {
-            error_out = "line " + std::to_string(line_no) + ": empty joint name.";
-            return false;
+            return failLine(line_no, "empty joint name.");
         }
         if (val_str.empty()) {
-            error_out = "line " + std::to_string(line_no) + ": missing numeric value for joint '" +
-                        key + "'.";
-            return false;
+            return failLine(line_no, "missing numeric value for joint '" + key + "'.");
         }
         if (auto prev = seen_line.find(key); prev != seen_line.end()) {
-            error_out = "line " + std::to_string(line_no) + ": duplicate joint '" + key +
-                        "' (first defined on line " + std::to_string(prev->second) + ").";
-            return false;
+            return failLine(line_no, "duplicate joint '" + key + "' (first defined on line " +
+                                         std::to_string(prev->second) + ").");
         }
 
         std::istringstream num_in(val_str);
@@ -606,9 +784,8 @@ inline bool parseJointPositionsYamlStrict(const std::string& text,
         char trailing = '\0';
         if (!(num_in >> dval) || (num_in >> trailing) || !std::isfinite(dval) ||
             std::abs(dval) > static_cast<double>(std::numeric_limits<float>::max())) {
-            error_out = "line " + std::to_string(line_no) + ": invalid numeric value '" + val_str +
-                        "' for joint '" + key + "' (expected a finite number in radians/meters).";
-            return false;
+            return failLine(line_no, "invalid numeric value '" + val_str + "' for joint '" + key +
+                                         "' (expected a finite number in radians/meters).");
         }
         seen_line[key] = line_no;
         out[key] = static_cast<float>(dval);

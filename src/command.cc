@@ -1271,6 +1271,164 @@ void RenameMaterialCommand::undo() {
     applied_ = false;
 }
 
+namespace {
+
+// Returns true when all 16 entries of a 4x4 transform matrix are finite.
+bool isFiniteTransform(const Matrix& m) {
+    const float v[16] = {m.m0, m.m1, m.m2,  m.m3,  m.m4,  m.m5,  m.m6,  m.m7,
+                         m.m8, m.m9, m.m10, m.m11, m.m12, m.m13, m.m14, m.m15};
+    for (float f : v) {
+        if (!std::isfinite(f)) return false;
+    }
+    return true;
+}
+
+// Validates that attaching subtree_root beneath attach_parent produces finite composed world
+// transforms, mimic evaluations, and geometry world bounds across the entire robot tree (including
+// any existing branches affected by reactivated dangling mimics, on both initial attach and redo).
+std::optional<CommandResult> validateAttachingSubtreeKinematics(
+    const urdf::Robot& robot, const urdf::LinkNodePtr& attach_parent,
+    const urdf::JointNodePtr& subtree_root) {
+    const urdf::LinkNodePtr root = robot.getRoot();
+    if (!root || !attach_parent || !subtree_root) return std::nullopt;
+
+    // Index current robot joints plus all joints inside the attaching subtree to resolve mimics.
+    std::map<std::string, const urdf::JointNode*> joints_by_name;
+    robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
+        if (jn && joints_by_name.count(jn->joint.name) == 0) {
+            joints_by_name[jn->joint.name] = jn.get();
+        }
+    });
+    std::function<void(const urdf::JointNodePtr&)> indexSubtree =
+        [&](const urdf::JointNodePtr& jn) {
+            if (!jn) return;
+            joints_by_name[jn->joint.name] = jn.get();
+            if (jn->child) {
+                for (const auto& cj : jn->child->children) {
+                    indexSubtree(cj);
+                }
+            }
+        };
+    indexSubtree(subtree_root);
+
+    std::map<std::string, float> resolved_q;
+    std::set<std::string> visiting;
+    std::optional<CommandResult> err;
+
+    std::function<float(const urdf::JointNode*)> evalQ = [&](const urdf::JointNode* jn) -> float {
+        if (!jn) return 0.0F;
+        if (auto it = resolved_q.find(jn->joint.name); it != resolved_q.end()) {
+            return it->second;
+        }
+        float q = jn->q;
+        if (jn->joint.mimic && !jn->joint.mimic->joint.empty()) {
+            if (visiting.insert(jn->joint.name).second) {
+                if (auto target = joints_by_name.find(jn->joint.mimic->joint);
+                    target != joints_by_name.end()) {
+                    const float leader_q = evalQ(target->second);
+                    const double derived = static_cast<double>(leader_q) *
+                                               static_cast<double>(jn->joint.mimic->multiplier) +
+                                           static_cast<double>(jn->joint.mimic->offset);
+                    if (!std::isfinite(derived) ||
+                        std::abs(derived) >
+                            static_cast<double>(std::numeric_limits<float>::max())) {
+                        err = CommandResult::Rejected(
+                            "invalid_argument",
+                            fmt::format("Mimic evaluation for joint '{}' overflows finite float "
+                                        "range.",
+                                        jn->joint.name));
+                        visiting.erase(jn->joint.name);
+                        return 0.0F;
+                    }
+                    q = static_cast<float>(derived);
+                }
+                visiting.erase(jn->joint.name);
+            }
+        }
+        resolved_q[jn->joint.name] = q;
+        return q;
+    };
+
+    auto checkGeom = [&](const urdf::Geometry& geom, const std::optional<urdf::Origin>& origin,
+                         const Model* loaded, const Matrix& w_t_l) -> bool {
+        const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
+        const Matrix world_mat = MatrixMultiply(local_mat, w_t_l);
+        if (!isFiniteTransform(world_mat)) return false;
+        if (urdf::computeGeometryWorldBounds(geom, world_mat, loaded).valid) return true;
+        return !urdf::computeGeometryLocalBounds(geom, loaded).valid;
+    };
+
+    std::function<bool(const urdf::LinkNode*, const Matrix&)> walkLink;
+    auto walkJoint = [&](const urdf::JointNode* jn, const Matrix& w_t_p) -> bool {
+        if (!jn || !jn->child) return true;
+        const Matrix p_t_j = jn->joint.origin ? jn->joint.origin->toMatrix() : MatrixIdentity();
+        Matrix j_t_c = MatrixIdentity();
+        if (jn->joint.isArticulated()) {
+            const float q_eff = evalQ(jn);
+            if (err) return false;
+            const Vector3 ax = jn->joint.axis ? jn->joint.axis->xyz : Vector3{1.0F, 0.0F, 0.0F};
+            const float ax_len = Vector3Length(ax);
+            if (ax_len > 1e-6F) {
+                const Vector3 unit_ax = Vector3Scale(ax, 1.0F / ax_len);
+                if (jn->joint.type == urdf::Joint::kPrismatic) {
+                    const Vector3 d = Vector3Scale(unit_ax, q_eff);
+                    j_t_c = MatrixTranslate(d.x, d.y, d.z);
+                } else {
+                    j_t_c = MatrixRotate(unit_ax, q_eff);
+                }
+            }
+        }
+        // MatrixMultiply(right, left) applies left * right in standard mathematical order.
+        const Matrix w_t_c = MatrixMultiply(MatrixMultiply(j_t_c, p_t_j), w_t_p);
+        return walkLink(jn->child.get(), w_t_c);
+    };
+
+    walkLink = [&](const urdf::LinkNode* link, const Matrix& w_t_l) -> bool {
+        if (!link) return true;
+        if (!isFiniteTransform(w_t_l)) {
+            err = CommandResult::Rejected(
+                "invalid_argument",
+                fmt::format("World transform for link '{}' overflows finite float range.",
+                            link->link.name));
+            return false;
+        }
+        for (size_t i = 0; i < link->link.visual.size(); ++i) {
+            if (!checkGeom(link->link.visual[i].geometry, link->link.visual[i].origin,
+                           link->visualModel(i), w_t_l)) {
+                err = CommandResult::Rejected(
+                    "invalid_argument",
+                    fmt::format("Visual {} on link '{}' overflows finite float bounds.", i,
+                                link->link.name));
+                return false;
+            }
+        }
+        for (size_t i = 0; i < link->link.collision.size(); ++i) {
+            if (!checkGeom(link->link.collision[i].geometry, link->link.collision[i].origin,
+                           link->collisionModel(i), w_t_l)) {
+                err = CommandResult::Rejected(
+                    "invalid_argument",
+                    fmt::format("Collision {} on link '{}' overflows finite float bounds.", i,
+                                link->link.name));
+                return false;
+            }
+        }
+        for (const auto& cj : link->children) {
+            if (!walkJoint(cj.get(), w_t_l)) return false;
+        }
+        if (link == attach_parent.get()) {
+            if (!walkJoint(subtree_root.get(), w_t_l)) return false;
+        }
+        return true;
+    };
+
+    if (!walkLink(root.get(), root->w_T_l) && err) {
+        return err;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 AttachSubtreeCommand::AttachSubtreeCommand(urdf::LinkNodePtr source, urdf::RobotPtr robot,
                                            const Shader& shader)
     : source_(std::move(source)), robot_(std::move(robot)), shader_(shader) {}
@@ -1291,6 +1449,10 @@ CommandResult AttachSubtreeCommand::execute() {
         if (auto err = validateAttachingSubtreeMimics(
                 *robot_, created_joint_,
                 "Reattaching cloned/mirrored subtree would create a mimic cycle.")) {
+            return *err;
+        }
+        if (auto err =
+                validateAttachingSubtreeKinematics(*robot_, attach_parent_, created_joint_)) {
             return *err;
         }
         saved_mimic_q_ = snapshotMimicPositions(*robot_);
@@ -1321,6 +1483,9 @@ CommandResult AttachSubtreeCommand::execute() {
                 *robot_, built.joint,
                 "Cloning or mirroring this subtree would create a mimic cycle via an "
                 "existing mimic reference.")) {
+            return *err;
+        }
+        if (auto err = validateAttachingSubtreeKinematics(*robot_, attach_parent_, built.joint)) {
             return *err;
         }
         // Build GPU models before attaching so exceptions cannot leave a partial tree.

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -512,6 +513,17 @@ bool initHiddenGlWindow(const char* title, int trace_log_level, std::string& err
             "run under xvfb-run).";
         return false;
     }
+    // Raylib 5.5's InitPlatform() aborts when glfwGetMonitors() returns 0 (e.g. sleeping macOS
+    // display or displayless host) and InitWindow() ignores that failure before calling rlglInit().
+    int monitor_count = 0;
+    GLFWmonitor** monitors = glfwGetMonitors(&monitor_count);
+    if (monitors == nullptr || monitor_count <= 0) {
+        glfwTerminate();
+        error_out =
+            "No active display monitor detected for hidden OpenGL window (wake the display or "
+            "run under xvfb-run on displayless Linux).";
+        return false;
+    }
     // Probe hidden OpenGL 3.3 context creation before calling raylib 5.5's InitWindow(), which
     // ignores InitPlatform() failure and proceeds into rlglInit() with NULL GL pointers.
     glfwDefaultWindowHints();
@@ -768,32 +780,119 @@ void computeAutoClipPlanes(PreparedView& pv, const ops::BoundsInfo& bounds) {
 
 // Tight camera-projectable geometry samples collected from visible robot links.
 struct FramingSamples {
-    // Exact world-space spheres (center + radius) projected analytically.
+    // Exact world-space sphere projected analytically during framing and clipping checks.
     struct WorldSphere {
+        // World-space sphere center in meters.
         Vector3 center{};
+        // Effective world-space sphere radius in meters.
         float radius = 0.0F;
     };
+    // Exact world-space cylinder (basis columns + radius/half-length) for analytical ortho
+    // support extents and 32-slice + axis-aligned radial cap sampling in perspective views.
+    struct WorldCylinder {
+        // World-space cylinder center in meters.
+        Vector3 center{};
+        // Transformed local +X, +Y, and +Z columns of the cylinder's world transform.
+        Vector3 axis_x{};
+        Vector3 axis_y{};
+        Vector3 axis_z{};
+        // Cylinder radius in meters.
+        float radius = 0.0F;
+        // Cylinder half-length along local Z in meters.
+        float half_length = 0.0F;
+    };
+    // Exact world-space spheres from Sphere geometries.
     std::vector<WorldSphere> spheres;
-    // Tight world-space sample points (box/mesh OBB corners and 16-gon cylinder cap rings).
+    // Exact world-space cylinders from Cylinder geometries.
+    std::vector<WorldCylinder> cylinders;
+    // Tight world-space sample points (box and mesh OBB corners).
     std::vector<Vector3> points;
-    bool empty() const { return spheres.empty() && points.empty(); }
+    // Number of active-overlay geometries skipped because local bounds could not be computed.
+    size_t skipped_geometries = 0;
+    // True if any valid active-overlay geometry overflowed finite float coordinates.
+    bool overflowed = false;
+
+    // Returns true when no projectable points, spheres, or cylinders were collected.
+    bool empty() const { return spheres.empty() && cylinders.empty() && points.empty(); }
 };
 
+// Returns the exact support half-extent of a world-space cylinder along unit direction dir.
+double cylinderSupport(const FramingSamples::WorldCylinder& cyl, Vector3 dir) {
+    const double dz = std::abs(static_cast<double>(Vector3DotProduct(cyl.axis_z, dir)));
+    const double dx = static_cast<double>(Vector3DotProduct(cyl.axis_x, dir));
+    const double dy = static_cast<double>(Vector3DotProduct(cyl.axis_y, dir));
+    return static_cast<double>(cyl.half_length) * dz +
+           static_cast<double>(cyl.radius) * std::hypot(dx, dy);
+}
+
+// Evaluates a point on the cylinder cap ring at direction (cos_a, sin_a) and cap sign z_sign
+// (-1/+1).
+Vector3 cylinderCapPoint(const FramingSamples::WorldCylinder& cyl, float cos_a, float sin_a,
+                         float z_sign) {
+    const float rx = cyl.radius * cos_a;
+    const float ry = cyl.radius * sin_a;
+    const float hz = z_sign * cyl.half_length;
+    return {
+        cyl.center.x + rx * cyl.axis_x.x + ry * cyl.axis_y.x + hz * cyl.axis_z.x,
+        cyl.center.y + rx * cyl.axis_x.y + ry * cyl.axis_y.y + hz * cyl.axis_z.y,
+        cyl.center.z + rx * cyl.axis_x.z + ry * cyl.axis_y.z + hz * cyl.axis_z.z,
+    };
+}
+
+// Invokes fn for the 32 rendered cap vertices on both ends of cyl plus camera-aligned radial
+// cap extremes along right and cam_up for perspective framing and clipping checks.
+template <typename Fn>
+void forEachCylinderPerspectivePoint(const FramingSamples::WorldCylinder& cyl, Vector3 right,
+                                     Vector3 cam_up, Fn&& fn) {
+    constexpr int kCylinderSlices = 32;
+    for (int k = 0; k < kCylinderSlices; ++k) {
+        const float ang = (2.0F * PI * static_cast<float>(k)) / static_cast<float>(kCylinderSlices);
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        fn(cylinderCapPoint(cyl, ca, sa, -1.0F));
+        fn(cylinderCapPoint(cyl, ca, sa, 1.0F));
+    }
+    const Vector3 dirs[2] = {right, cam_up};
+    for (const Vector3& d : dirs) {
+        const double dx = static_cast<double>(Vector3DotProduct(cyl.axis_x, d));
+        const double dy = static_cast<double>(Vector3DotProduct(cyl.axis_y, d));
+        const double norm = std::hypot(dx, dy);
+        if (norm > 1e-8) {
+            const float ca = static_cast<float>(dx / norm);
+            const float sa = static_cast<float>(dy / norm);
+            fn(cylinderCapPoint(cyl, ca, sa, -1.0F));
+            fn(cylinderCapPoint(cyl, ca, sa, 1.0F));
+            fn(cylinderCapPoint(cyl, -ca, -sa, -1.0F));
+            fn(cylinderCapPoint(cyl, -ca, -sa, 1.0F));
+        }
+    }
+}
+
+// Collects tight per-geometry framing samples from links matching focus_link and active overlays
+// (including self-collision highlighted links' collision geometry).
 FramingSamples collectFramingSamples(const urdf::Robot& robot,
                                      const std::optional<std::string>& focus_link,
-                                     bool show_visuals, bool show_collisions) {
+                                     bool show_visuals, bool show_collisions,
+                                     const std::set<const urdf::LinkNode*>* colliding_links) {
     FramingSamples out;
-    const bool use_vis = show_visuals || (!show_visuals && !show_collisions);
-    const bool use_col = show_collisions || (!show_visuals && !show_collisions);
+    const bool neither_overlay = !show_visuals && !show_collisions && (colliding_links == nullptr);
+    const bool use_vis = show_visuals || neither_overlay;
+    const bool use_col = show_collisions || neither_overlay;
 
     auto addGeom = [&](const urdf::Geometry& geom, const std::optional<urdf::Origin>& origin,
                        const Model* loaded, const Matrix& link_world) {
         const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
         const Matrix world_mat = MatrixMultiply(local_mat, link_world);
         if (const auto* sph = geom.as<urdf::Sphere>()) {
-            if (!std::isfinite(sph->radius) || sph->radius <= 0.0F) return;
+            if (!std::isfinite(sph->radius) || sph->radius <= 0.0F) {
+                ++out.skipped_geometries;
+                return;
+            }
             const Vector3 c = {world_mat.m12, world_mat.m13, world_mat.m14};
-            if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) return;
+            if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) {
+                out.overflowed = true;
+                return;
+            }
             const float sx = std::sqrt(world_mat.m0 * world_mat.m0 + world_mat.m1 * world_mat.m1 +
                                        world_mat.m2 * world_mat.m2);
             const float sy = std::sqrt(world_mat.m4 * world_mat.m4 + world_mat.m5 * world_mat.m5 +
@@ -803,45 +902,54 @@ FramingSamples collectFramingSamples(const urdf::Robot& robot,
             const float r = sph->radius * std::max({sx, sy, sz});
             if (std::isfinite(r) && r > 0.0F) {
                 out.spheres.push_back({c, r});
+            } else {
+                out.overflowed = true;
             }
             return;
         }
         if (const auto* cyl = geom.as<urdf::Cylinder>()) {
             if (!std::isfinite(cyl->radius) || cyl->radius <= 0.0F || !std::isfinite(cyl->length) ||
                 cyl->length <= 0.0F) {
+                ++out.skipped_geometries;
                 return;
             }
-            constexpr int kRingSamples = 16;
-            const float hz = cyl->length * 0.5F;
-            for (int k = 0; k < kRingSamples; ++k) {
-                const float ang =
-                    (2.0F * PI * static_cast<float>(k)) / static_cast<float>(kRingSamples);
-                const float x = cyl->radius * std::cos(ang);
-                const float y = cyl->radius * std::sin(ang);
-                for (float z : {-hz, hz}) {
-                    const Vector3 p = Vector3Transform({x, y, z}, world_mat);
-                    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
-                        out.points.push_back(p);
-                    }
-                }
+            const Vector3 c = {world_mat.m12, world_mat.m13, world_mat.m14};
+            const Vector3 ax = {world_mat.m0, world_mat.m1, world_mat.m2};
+            const Vector3 ay = {world_mat.m4, world_mat.m5, world_mat.m6};
+            const Vector3 az = {world_mat.m8, world_mat.m9, world_mat.m10};
+            auto finiteV = [](Vector3 v) {
+                return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+            };
+            if (!finiteV(c) || !finiteV(ax) || !finiteV(ay) || !finiteV(az)) {
+                out.overflowed = true;
+                return;
             }
+            out.cylinders.push_back({c, ax, ay, az, cyl->radius, cyl->length * 0.5F});
             return;
         }
         const urdf::LocalBounds local = urdf::computeGeometryLocalBounds(geom, loaded);
-        if (!local.valid) return;
+        if (!local.valid) {
+            ++out.skipped_geometries;
+            return;
+        }
         const float xs[2] = {local.min_pt.x, local.max_pt.x};
         const float ys[2] = {local.min_pt.y, local.max_pt.y};
         const float zs[2] = {local.min_pt.z, local.max_pt.z};
+        std::array<Vector3, 8> corners{};
+        size_t idx = 0;
         for (float x : xs) {
             for (float y : ys) {
                 for (float z : zs) {
                     const Vector3 p = Vector3Transform({x, y, z}, world_mat);
-                    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
-                        out.points.push_back(p);
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                        out.overflowed = true;
+                        return;
                     }
+                    corners[idx++] = p;
                 }
             }
         }
+        out.points.insert(out.points.end(), corners.begin(), corners.end());
     };
 
     robot.forEveryLink([&](const urdf::LinkNodePtr& link) {
@@ -852,13 +960,74 @@ FramingSamples collectFramingSamples(const urdf::Robot& robot,
                         link->visualModel(i), link->w_T_l);
             }
         }
-        if (use_col) {
+        const bool link_is_highlighted =
+            colliding_links != nullptr && colliding_links->count(link.get()) > 0;
+        if (use_col || link_is_highlighted) {
             for (size_t i = 0; i < link->link.collision.size(); ++i) {
                 addGeom(link->link.collision[i].geometry, link->link.collision[i].origin,
                         link->collisionModel(i), link->w_T_l);
             }
         }
     });
+    return out;
+}
+
+// Computes an overflow-safe double-precision AABB (BoundsInfo) from collected framing samples.
+ops::BoundsInfo framingSamplesBounds(const FramingSamples& samples) {
+    ops::BoundsInfo out;
+    out.skipped_geometries = samples.skipped_geometries;
+    if (samples.empty()) return out;
+    double mn_x = std::numeric_limits<double>::infinity();
+    double mn_y = std::numeric_limits<double>::infinity();
+    double mn_z = std::numeric_limits<double>::infinity();
+    double mx_x = -std::numeric_limits<double>::infinity();
+    double mx_y = -std::numeric_limits<double>::infinity();
+    double mx_z = -std::numeric_limits<double>::infinity();
+    auto expand = [&](double lo_x, double lo_y, double lo_z, double hi_x, double hi_y,
+                      double hi_z) {
+        mn_x = std::min(mn_x, lo_x);
+        mn_y = std::min(mn_y, lo_y);
+        mn_z = std::min(mn_z, lo_z);
+        mx_x = std::max(mx_x, hi_x);
+        mx_y = std::max(mx_y, hi_y);
+        mx_z = std::max(mx_z, hi_z);
+    };
+    for (const Vector3& p : samples.points) {
+        expand(p.x, p.y, p.z, p.x, p.y, p.z);
+    }
+    for (const auto& sph : samples.spheres) {
+        const double r = sph.radius;
+        expand(static_cast<double>(sph.center.x) - r, static_cast<double>(sph.center.y) - r,
+               static_cast<double>(sph.center.z) - r, static_cast<double>(sph.center.x) + r,
+               static_cast<double>(sph.center.y) + r, static_cast<double>(sph.center.z) + r);
+    }
+    for (const auto& cyl : samples.cylinders) {
+        const double hx = cylinderSupport(cyl, {1.0F, 0.0F, 0.0F});
+        const double hy = cylinderSupport(cyl, {0.0F, 1.0F, 0.0F});
+        const double hz = cylinderSupport(cyl, {0.0F, 0.0F, 1.0F});
+        expand(static_cast<double>(cyl.center.x) - hx, static_cast<double>(cyl.center.y) - hy,
+               static_cast<double>(cyl.center.z) - hz, static_cast<double>(cyl.center.x) + hx,
+               static_cast<double>(cyl.center.y) + hy, static_cast<double>(cyl.center.z) + hz);
+    }
+    const double cx = 0.5 * (mn_x + mx_x);
+    const double cy = 0.5 * (mn_y + mx_y);
+    const double cz = 0.5 * (mn_z + mx_z);
+    const double sx = mx_x - mn_x;
+    const double sy = mx_y - mn_y;
+    const double sz = mx_z - mn_z;
+    auto fitsFloat = [](double v) {
+        return std::isfinite(v) && std::abs(v) <= static_cast<double>(FLT_MAX);
+    };
+    if (!fitsFloat(mn_x) || !fitsFloat(mn_y) || !fitsFloat(mn_z) || !fitsFloat(mx_x) ||
+        !fitsFloat(mx_y) || !fitsFloat(mx_z) || !fitsFloat(cx) || !fitsFloat(cy) ||
+        !fitsFloat(cz) || !fitsFloat(sx) || !fitsFloat(sy) || !fitsFloat(sz)) {
+        return out;
+    }
+    out.min_pt = {static_cast<float>(mn_x), static_cast<float>(mn_y), static_cast<float>(mn_z)};
+    out.max_pt = {static_cast<float>(mx_x), static_cast<float>(mx_y), static_cast<float>(mx_z)};
+    out.center = {static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(cz)};
+    out.size = {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(sz)};
+    out.valid = true;
     return out;
 }
 
@@ -896,14 +1065,14 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
         }
     };
 
-    for (const Vector3& pt : samples.points) {
+    auto projectPoint = [&](const Vector3& pt) {
         const Vector3 rel = Vector3Subtract(pt, cam.position);
         const float x_cam = Vector3DotProduct(rel, right);
         const float y_cam = Vector3DotProduct(rel, cam_up);
         const float z_cam = Vector3DotProduct(rel, forward);
         if (static_cast<double>(z_cam) <= near_clip) {
             clipped_near = true;
-            continue;
+            return;
         }
         if (static_cast<double>(z_cam) >= far_clip) {
             clipped_far = true;
@@ -912,10 +1081,41 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
             (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_h : (z_cam * tan_half_fov);
         const float half_w =
             (cam.projection == CAMERA_ORTHOGRAPHIC) ? ortho_half_w : (half_h * aspect);
-        if (half_h <= 1e-6F || half_w <= 1e-6F) continue;
+        if (half_h <= 1e-6F || half_w <= 1e-6F) return;
         const float su = 0.5F + 0.5F * (x_cam / half_w);
         const float sv = 0.5F - 0.5F * (y_cam / half_h);
         expandUv(su, su, sv, sv);
+    };
+
+    for (const Vector3& pt : samples.points) {
+        projectPoint(pt);
+    }
+
+    for (const auto& cyl : samples.cylinders) {
+        if (cam.projection == CAMERA_ORTHOGRAPHIC) {
+            const Vector3 rel = Vector3Subtract(cyl.center, cam.position);
+            const double xc = static_cast<double>(Vector3DotProduct(rel, right));
+            const double yc = static_cast<double>(Vector3DotProduct(rel, cam_up));
+            const double zc = static_cast<double>(Vector3DotProduct(rel, forward));
+            const double rx = cylinderSupport(cyl, right);
+            const double ry = cylinderSupport(cyl, cam_up);
+            const double rz = cylinderSupport(cyl, forward);
+            if (zc - rz <= near_clip) {
+                clipped_near = true;
+                if (zc + rz <= near_clip) continue;
+            }
+            if (zc + rz >= far_clip) {
+                clipped_far = true;
+            }
+            if (ortho_half_h <= 1e-6F || ortho_half_w <= 1e-6F) continue;
+            const float u0 = static_cast<float>(0.5 + 0.5 * ((xc - rx) / ortho_half_w));
+            const float u1 = static_cast<float>(0.5 + 0.5 * ((xc + rx) / ortho_half_w));
+            const float v0 = static_cast<float>(0.5 - 0.5 * ((yc + ry) / ortho_half_h));
+            const float v1 = static_cast<float>(0.5 - 0.5 * ((yc - ry) / ortho_half_h));
+            expandUv(u0, u1, v0, v1);
+        } else {
+            forEachCylinderPerspectivePoint(cyl, right, cam_up, projectPoint);
+        }
     }
 
     for (const auto& sph : samples.spheres) {
@@ -942,6 +1142,9 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
             const double th_y = static_cast<double>(tan_half_fov);
             const double th_x = th_y * static_cast<double>(aspect);
             if (th_y <= 1e-6 || th_x <= 1e-6) continue;
+            // Computes the exact tangent slopes x/z (or y/z) of the two lines from the origin
+            // tangent to a 2D circle at (c, z) with radius rad; requires the sphere to lie
+            // strictly in front of the camera plane (z > rad) and outside the camera origin.
             auto sphereTanBounds = [](double c, double z, double rad, double& t_min,
                                       double& t_max) -> bool {
                 const double d2 = c * c + z * z;
@@ -967,6 +1170,7 @@ FramingReport computeFramingReport(const Camera& cam, float aspect, const Framin
         }
     }
 
+    rep.has_screen_bounds = any_projected;
     rep.valid = any_projected || clipped_near || clipped_far;
     constexpr float kClipEps = 1e-4F;
     if (any_projected) {
@@ -1197,14 +1401,20 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         return err;
     }
 
-    auto bounds_res = ops::computeBounds(*robot, args.focus_link);
-    if (!bounds_res.ok || !bounds_res.value) {
-        return hookErr(bounds_res.error.code, bounds_res.error.message, "focus");
+    if (args.focus_link) {
+        auto focus_res = ops::findLinkStrict(*robot, *args.focus_link);
+        if (!focus_res.ok || !focus_res.value) {
+            return hookErr(focus_res.error.code, focus_res.error.message, "focus");
+        }
     }
-    const ops::BoundsInfo bounds = *bounds_res.value;
-    out.skipped_bounds_geometries = bounds.skipped_geometries;
     const FramingSamples samples = collectFramingSamples(
-        *robot, args.focus_link, out.opts.show_visuals, out.opts.show_collisions);
+        *robot, args.focus_link, out.opts.show_visuals, out.opts.show_collisions,
+        out.highlight_self_collisions ? &out.colliding_links : nullptr);
+    const ops::BoundsInfo bounds = framingSamplesBounds(samples);
+    if (samples.overflowed || (!samples.empty() && !bounds.valid)) {
+        return hookErr("invalid_argument", "Framed scene bounds overflow finite float range.");
+    }
+    out.skipped_bounds_geometries = samples.skipped_geometries;
     if (out.skipped_bounds_geometries > 0) {
         if (!bounds.valid || samples.empty()) {
             out.warnings.push_back(fmt::format(
@@ -1218,8 +1428,15 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
                 out.skipped_bounds_geometries));
         }
     }
-    if (args.ortho_height && std::abs(args.margin - 0.08F) > 1e-5F) {
-        out.warnings.push_back("'margin' is ignored when explicit 'ortho_height' is specified.");
+    const int proj_mode = (args.projection == "ortho") ? CAMERA_ORTHOGRAPHIC : CAMERA_PERSPECTIVE;
+    if (std::abs(args.margin - 0.08F) > 1e-5F) {
+        if (args.ortho_height) {
+            out.warnings.push_back(
+                "'margin' is ignored when explicit 'ortho_height' is specified.");
+        } else if (args.eye && proj_mode == CAMERA_PERSPECTIVE) {
+            out.warnings.push_back(
+                "'margin' is ignored when explicit 'eye' is specified in perspective projection.");
+        }
     }
     const Vector3 center = bounds.valid ? bounds.center : Vector3Zero();
     const float aspect =
@@ -1227,7 +1444,6 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
     const float fill = std::clamp(1.0F - 2.0F * args.margin, 0.1F, 1.0F);
     const float persp_fov = args.fov_deg.value_or(45.0F);
     const Vector3 world_up{0.0F, 0.0F, 1.0F};
-    const int proj_mode = (args.projection == "ortho") ? CAMERA_ORTHOGRAPHIC : CAMERA_PERSPECTIVE;
 
     auto projectedExtents = [&](const Vector3& view_dir, float& half_w, float& half_h,
                                 float& half_d) {
@@ -1251,6 +1467,15 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)) + sph.radius);
             half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)) + sph.radius);
             half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)) + sph.radius);
+        }
+        for (const auto& cyl : samples.cylinders) {
+            const Vector3 d = Vector3Subtract(cyl.center, center);
+            half_w = std::max(half_w, std::abs(Vector3DotProduct(d, right)) +
+                                          static_cast<float>(cylinderSupport(cyl, right)));
+            half_h = std::max(half_h, std::abs(Vector3DotProduct(d, cam_up)) +
+                                          static_cast<float>(cylinderSupport(cyl, cam_up)));
+            half_d = std::max(half_d, std::abs(Vector3DotProduct(d, view_dir)) +
+                                          static_cast<float>(cylinderSupport(cyl, view_dir)));
         }
     };
 
@@ -1284,12 +1509,18 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
             const float sin_y = tan_y / std::sqrt(1.0F + tan_y * tan_y);
             const float sin_x = tan_x / std::sqrt(1.0F + tan_x * tan_x);
             float dist = !samples.empty() ? 0.25F : 1.5F;
-            for (const Vector3& pt : samples.points) {
+            auto fitPoint = [&](const Vector3& pt) {
                 const Vector3 d = Vector3Subtract(pt, center);
                 const float u = std::abs(Vector3DotProduct(d, right));
                 const float v = std::abs(Vector3DotProduct(d, cam_up));
                 const float w = Vector3DotProduct(d, view_dir);
                 dist = std::max({dist, u / tan_x - w, v / tan_y - w, 0.05F - w});
+            };
+            for (const Vector3& pt : samples.points) {
+                fitPoint(pt);
+            }
+            for (const auto& cyl : samples.cylinders) {
+                forEachCylinderPerspectivePoint(cyl, right, cam_up, fitPoint);
             }
             for (const auto& sph : samples.spheres) {
                 const Vector3 d = Vector3Subtract(sph.center, center);
@@ -1375,6 +1606,20 @@ std::optional<agent::HookResult> prepareRenderRequest(const urdf::RobotPtr& robo
         out.views.push_back(std::move(pv));
     }
 
+    auto isFiniteVec = [](Vector3 v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    for (const auto& pv : out.views) {
+        const float cam_dist = Vector3Distance(pv.cam.position, pv.cam.target);
+        if (!isFiniteVec(pv.cam.position) || !isFiniteVec(pv.cam.target) ||
+            !isFiniteVec(pv.cam.up) || !std::isfinite(pv.cam.fovy) || pv.cam.fovy <= 0.0F ||
+            !std::isfinite(cam_dist) || cam_dist < 1e-4F) {
+            return hookErr("invalid_argument",
+                           "Derived camera parameters overflow finite float range or collapse to "
+                           "a degenerate view.");
+        }
+    }
+
     return std::nullopt;
 }
 
@@ -1405,7 +1650,7 @@ json framingToJson(const FramingReport& framing) {
         {"clipped", framing.clipped},
         {"clipped_edges", framing.clipped_edges},
     };
-    if (framing.valid) {
+    if (framing.has_screen_bounds) {
         framing_json["screen_min"] = json::array({framing.u_min, framing.v_min});
         framing_json["screen_max"] = json::array({framing.u_max, framing.v_max});
     }

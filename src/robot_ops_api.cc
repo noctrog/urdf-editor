@@ -207,9 +207,9 @@ bool areGeometryWorldBoundsFinite(const urdf::Geometry& geom,
     const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
     const Matrix world_mat = MatrixMultiply(local_mat, link_world);
     if (!isFiniteMatrix(world_mat)) return false;
-    const urdf::LocalBounds local = urdf::computeGeometryLocalBounds(geom, loaded_model);
-    if (!local.valid) return true;
-    return urdf::computeGeometryWorldBounds(geom, world_mat, loaded_model).valid;
+    if (urdf::computeGeometryWorldBounds(geom, world_mat, loaded_model).valid) return true;
+    // Distinguish unmeasurable/missing local geometry (allowed) from world transform overflow.
+    return !urdf::computeGeometryLocalBounds(geom, loaded_model).valid;
 }
 
 // Virtual edits overlaid onto a robot during read-only prospective kinematics validation.
@@ -421,21 +421,22 @@ void collectSubtreeNames(const urdf::JointNodePtr& root_joint, std::vector<std::
     }
 }
 
-// Computes tight world bounds for one geometry placed at link_world * origin.
+// Computes world bounds for one geometry placed at link_world * origin.
 // Returns false if transformed bounds overflow finite float range.
 bool accumulateGeometryBounds(const urdf::Geometry& geom, const std::optional<urdf::Origin>& origin,
                               const Model* loaded_model, const Matrix& link_world,
                               BoundsInfo& out) {
-    const urdf::LocalBounds local = urdf::computeGeometryLocalBounds(geom, loaded_model);
-    if (!local.valid) {
-        ++out.skipped_geometries;
-        return true;
-    }
-
     const Matrix local_mat = origin ? origin->toMatrix() : MatrixIdentity();
     const Matrix world_mat = MatrixMultiply(local_mat, link_world);
     const urdf::LocalBounds wb = urdf::computeGeometryWorldBounds(geom, world_mat, loaded_model);
-    if (!wb.valid) return false;
+    if (!wb.valid) {
+        // Distinguish unmeasurable/missing local geometry (skipped) from world transform overflow.
+        if (!urdf::computeGeometryLocalBounds(geom, loaded_model).valid) {
+            ++out.skipped_geometries;
+            return true;
+        }
+        return false;
+    }
     if (!out.valid) {
         out.min_pt = wb.min_pt;
         out.max_pt = wb.max_pt;
@@ -668,12 +669,10 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
     bool changed = false;
     if (reset_first) {
         robot.forEveryJoint([&](const urdf::JointNodePtr& jn) {
-            float target_q = 0.0F;
             if (jn->joint.isArticulated() && !jn->joint.isMimic()) {
                 const editor::JointRange range = editor::jointMotionRange(jn->joint);
-                target_q = std::clamp(0.0F, range.min, range.max);
+                candidate_q[jn->joint.name] = std::clamp(0.0F, range.min, range.max);
             }
-            candidate_q[jn->joint.name] = target_q;
         });
     }
 
@@ -758,6 +757,7 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
         }
     }
 
+    // Skip FK on no-op requests so robot.poseRevision() only advances when q actually changes.
     if (changed) {
         robot.forwardKinematics();
     }
@@ -1126,15 +1126,27 @@ OpResult<urdf::SubtreeCloneResult> cloneSubtree(EditContext& ctx, const std::str
         return OpResult<urdf::SubtreeCloneResult>::Failure(found.error.code, found.error.message,
                                                            "link");
     }
-    if (!(*found.value)->parent.lock()) {
+    auto parent_joint = (*found.value)->parent.lock();
+    if (!parent_joint) {
         return OpResult<urdf::SubtreeCloneResult>::Failure(
             "invalid_argument", "Cannot clone or mirror the root link.", "link");
     }
+    if (!parent_joint->parent.lock()) {
+        return OpResult<urdf::SubtreeCloneResult>::Failure(
+            "not_found", "Source link parent is missing.", "link");
+    }
+
     auto cmd = std::make_shared<CloneSubtreeCommand>(*found.value, ctx.robot, ctx.shader, options);
     const CommandResult res = runCommand(ctx, cmd);
     if (!res.ok()) {
-        const std::string err_field =
-            (res.code == "invalid_argument" && !options.replace_str.empty()) ? "replace" : "link";
+        std::string err_field = "link";
+        if (res.code == "invalid_argument") {
+            if (options.root_origin && res.message.find("overflow") != std::string::npos) {
+                err_field = "origin";
+            } else if (!options.replace_str.empty()) {
+                err_field = "replace";
+            }
+        }
         return OpResult<urdf::SubtreeCloneResult>::Failure(res.code, res.message, err_field);
     }
     return OpResult<urdf::SubtreeCloneResult>::Success(cmd->cloneResult(), res.applied());

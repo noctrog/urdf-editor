@@ -99,7 +99,12 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
     robot->forEveryJoint([&](const JointNodePtr& j) { joint_names.insert(j->joint.name); });
 
     const Vector3 s = mirror_opts ? mirrorSigns(mirror_opts->axis) : Vector3{1.0F, 1.0F, 1.0F};
-    const bool use_clone_replace = !mirror_opts && clone_opts && !clone_opts->find_str.empty();
+    const std::string find_str =
+        mirror_opts ? mirror_opts->find_str : (clone_opts ? clone_opts->find_str : std::string{});
+    const std::string replace_str = mirror_opts
+                                        ? mirror_opts->replace_str
+                                        : (clone_opts ? clone_opts->replace_str : std::string{});
+    const bool apply_find_replace = (mirror_opts != nullptr) || !find_str.empty();
     std::vector<JointNodePtr> created_joints;
 
     auto mirrorGeom = [&](Geometry geom) -> Geometry {
@@ -116,14 +121,10 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
     auto nextName = [&](const std::string& orig, std::set<std::string>& used) -> std::string {
         std::string name;
         if (mirror_opts) {
-            name = uniqueMirrorName(orig, mirror_opts->find_str, mirror_opts->replace_str, used);
-        } else if (use_clone_replace) {
-            std::string candidate =
-                applyMirrorName(orig, clone_opts->find_str, clone_opts->replace_str);
-            if (candidate.empty()) {
-                candidate = orig;
-            }
-            name = deduplicateName(candidate, used, "_copy");
+            name = uniqueMirrorName(orig, find_str, replace_str, used);
+        } else if (!find_str.empty()) {
+            std::string candidate = applyMirrorName(orig, find_str, replace_str);
+            name = deduplicateName(candidate.empty() ? orig : candidate, used, "_copy");
         } else {
             name = deduplicateName(orig, used, "_copy");
         }
@@ -132,16 +133,9 @@ SubtreeCloneResult cloneSubtreeImpl(const LinkNodePtr& source, const LinkNodePtr
     };
 
     auto renameOptionalElementName = [&](std::optional<std::string>& opt_name) {
-        if (!opt_name) return;
-        if (mirror_opts) {
-            const std::string renamed =
-                applyMirrorName(*opt_name, mirror_opts->find_str, mirror_opts->replace_str);
-            opt_name = renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
-        } else if (use_clone_replace) {
-            const std::string renamed =
-                applyMirrorName(*opt_name, clone_opts->find_str, clone_opts->replace_str);
-            opt_name = renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
-        }
+        if (!opt_name || !apply_find_replace) return;
+        const std::string renamed = applyMirrorName(*opt_name, find_str, replace_str);
+        opt_name = renamed.empty() ? std::nullopt : std::optional<std::string>(renamed);
     };
 
     std::function<JointNodePtr(const JointNodePtr&, const LinkNodePtr&)> recurse =

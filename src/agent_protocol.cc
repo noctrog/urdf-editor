@@ -22,14 +22,21 @@ namespace {
 // Maximum allowed JSON object/array nesting depth to guard against deeply nested payloads.
 constexpr int kMaxJsonDepth = 32;
 
-// Rejects embedded NUL bytes and checks depth / duplicate object keys while parsing JSON.
+// Serializes JSON safely without throwing on non-UTF-8 bytes in error diagnostics.
+std::string dumpSafeJson(const json& j, int indent) {
+    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+}
+
+// Rejects invalid UTF-8 / embedded NUL bytes and checks depth / duplicate keys while parsing JSON.
 bool parseStrictJson(const std::string& input, json& out, std::string& error_out) {
     if (input.size() > kMaxRequestBytes) {
         error_out = fmt::format("Request exceeds maximum size ({} bytes).", kMaxRequestBytes);
         return false;
     }
-    if (input.find('\0') != std::string::npos) {
-        error_out = "Request JSON contains an embedded NUL byte.";
+    size_t bad_off = 0;
+    if (!editor::isValidUtf8WithoutNul(input, bad_off)) {
+        error_out =
+            fmt::format("Request JSON contains invalid UTF-8 or NUL byte at offset {}.", bad_off);
         return false;
     }
 
@@ -472,7 +479,10 @@ bool readCollisionFull(const json& val, urdf::Collision& out, const std::string&
 }
 
 // Parses a URDF joint limit object {lower?, upper?, effort?, velocity?}.
-bool readLimit(const json& val, urdf::Limit& out, const std::string& field, ops::OpError& err) {
+// When allow_null_pos_limits is true (continuous joints), explicit null lower/upper fields are
+// accepted so JSON emitted by get-joint round-trips cleanly through update-joint/add-joint.
+bool readLimitWithNullPolicy(const json& val, urdf::Limit& out, const std::string& field,
+                             bool allow_null_pos_limits, ops::OpError& err) {
     if (auto unk = rejectUnknownKeys(val, {"lower", "upper", "effort", "velocity"}, field)) {
         err = *unk;
         return false;
@@ -481,8 +491,15 @@ bool readLimit(const json& val, urdf::Limit& out, const std::string& field, ops:
     float upper = 0.0F;
     float effort = 0.0F;
     float velocity = 0.0F;
-    if (!readOptFloat(val, "lower", lower, field, err) ||
-        !readOptFloat(val, "upper", upper, field, err) ||
+    auto readPosBound = [&](const char* key, float& dst) -> bool {
+        if (!val.contains(key)) return true;
+        if (allow_null_pos_limits && val[key].is_null()) {
+            dst = 0.0F;
+            return true;
+        }
+        return readOptFloat(val, key, dst, field, err);
+    };
+    if (!readPosBound("lower", lower) || !readPosBound("upper", upper) ||
         !readOptFloat(val, "effort", effort, field, err) ||
         !readOptFloat(val, "velocity", velocity, field, err)) {
         return false;
@@ -1677,11 +1694,16 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             }
             spec.type = *parsed;
         }
+        const bool allow_null_pos_limits = (spec.type == urdf::Joint::kContinuous);
+        auto parseLimit = [allow_null_pos_limits](const json& v, urdf::Limit& lim_out,
+                                                  const std::string& f, ops::OpError& e) {
+            return readLimitWithNullPolicy(v, lim_out, f, allow_null_pos_limits, e);
+        };
         if (!readOptNullable(args, "origin", "origin", spec.origin, urdf::Origin{}, readOrigin,
                              err) ||
             !readOptNullable(args, "axis", "axis", spec.axis, urdf::Axis{}, readAxis, err) ||
             !readOptNullable(args, "limit", "limit", spec.limit,
-                             urdf::Limit(0.0F, 0.0F, 0.0F, 0.0F), readLimit, err) ||
+                             urdf::Limit(0.0F, 0.0F, 0.0F, 0.0F), parseLimit, err) ||
             !readOptNullable(args, "dynamics", "dynamics", spec.dynamics, urdf::Dynamics{},
                              readDynamics, err) ||
             !readOptNullable(args, "mimic", "mimic", spec.mimic, urdf::Mimic{}, readMimic, err) ||
@@ -2040,11 +2062,23 @@ SingleResult dispatchSingle(const std::string& cmd, const json& args, ops::EditC
             }
             patch.type = parsed;
         }
+        urdf::Joint::Type effective_type = urdf::Joint::kFixed;
+        if (patch.type) {
+            effective_type = *patch.type;
+        } else if (auto existing = ops::findJointStrict(*ctx.robot, joint_name);
+                   existing.ok && existing.value) {
+            effective_type = (*existing.value)->joint.type;
+        }
+        const bool allow_null_pos_limits = (effective_type == urdf::Joint::kContinuous);
+        auto parseLimit = [allow_null_pos_limits](const json& v, urdf::Limit& lim_out,
+                                                  const std::string& f, ops::OpError& e) {
+            return readLimitWithNullPolicy(v, lim_out, f, allow_null_pos_limits, e);
+        };
         if (!readOptionalPatch(p, "origin", "patch.origin", patch.origin, urdf::Origin{},
                                readOrigin, err) ||
             !readOptionalPatch(p, "axis", "patch.axis", patch.axis, urdf::Axis{}, readAxis, err) ||
             !readOptionalPatch(p, "limit", "patch.limit", patch.limit,
-                               urdf::Limit(0.0F, 0.0F, 0.0F, 0.0F), readLimit, err) ||
+                               urdf::Limit(0.0F, 0.0F, 0.0F, 0.0F), parseLimit, err) ||
             !readOptionalPatch(p, "dynamics", "patch.dynamics", patch.dynamics, urdf::Dynamics{},
                                readDynamics, err) ||
             !readOptionalPatch(p, "mimic", "patch.mimic", patch.mimic, urdf::Mimic{}, readMimic,
@@ -2518,7 +2552,7 @@ std::string makeErrorResponseJson(const std::string& id, const std::string& cmd,
                                   uint64_t document_revision, uint64_t pose_revision, bool pretty) {
     json env = makeErrEnvelope(id, cmd, code, message, field, document_id, document_revision,
                                pose_revision);
-    return env.dump(pretty ? 2 : -1);
+    return dumpSafeJson(env, pretty ? 2 : -1);
 }
 
 std::string buildCapabilitiesJson(bool pretty) {
@@ -2552,7 +2586,9 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"type", "revolute|continuous|prismatic|fixed|floating|planar?"},
           {"origin", "origin?"},
           {"axis", "[x,y,z]?"},
-          {"limit", "{lower,upper,effort,velocity}?"},
+          {"limit",
+           "{lower?,upper?,effort?,velocity?}?(fields default to 0 when omitted; lower/upper "
+           "omitted or null for continuous)"},
           {"dynamics", "{damping,friction}?"},
           {"mimic", "{joint,multiplier?,offset?}?"},
           {"calibration", "{rising?,falling?}?"},
@@ -2638,7 +2674,7 @@ std::string buildCapabilitiesJson(bool pretty) {
           {"target", "vec3?"},
           {"overlays",
            "[visuals|collisions|frames|inertials|grid|xray|self-collisions]?(default "
-           "[visuals,frames,grid]; pass [visuals] for a clean render)"},
+           "[visuals,grid]; pass [visuals] for a clean render)"},
           {"margin", "float[0..0.45)?(default 0.08)"},
           {"ortho_height", "float>0?(ortho only, meters)"},
           {"fov_deg", "float(1..170)?(persp only, default 45)"},
@@ -2732,7 +2768,8 @@ std::string buildCapabilitiesJson(bool pretty) {
          "non-articulated, and mimic-driven joints; clamps out-of-range values with a warning)"},
         {"pose_yaml",
          "Strict flat YAML mapping 'joint_name: <radians_or_meters>' (also accepts JSON objects; "
-         "rejects malformed values, duplicate keys, unknown, or mimic-driven joints)"},
+         "rejects malformed values and duplicate keys; --pose always enforces strict joint "
+         "checks, while set-pose --yaml enforces them when --strict is passed)"},
     };
     json cap = {
         {"protocol", kProtocolVersion},
@@ -2804,10 +2841,10 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         const uint64_t cur_pose_rev = getPoseRev(ctx, hooks);
         auto failReq = [&](const std::string& code, const std::string& msg,
                            const std::string& field = "") -> DispatchResult {
-            return {
-                false, false,
-                makeErrEnvelope(id, cmd, code, msg, field, cur_doc_id, cur_doc_rev, cur_pose_rev)
-                    .dump(indent)};
+            return {false, false,
+                    dumpSafeJson(makeErrEnvelope(id, cmd, code, msg, field, cur_doc_id, cur_doc_rev,
+                                                 cur_pose_rev),
+                                 indent)};
         };
 
         json req;
@@ -2904,7 +2941,7 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
             if (!sr.result.is_null()) {
                 env["result"] = std::move(sr.result);
             }
-            return {false, sr.changed, env.dump(indent)};
+            return {false, sr.changed, dumpSafeJson(env, indent)};
         }
 
         json env =
@@ -2912,16 +2949,16 @@ DispatchResult executeRequest(const std::string& request_json, ops::EditContext&
         if (check_passed.has_value()) {
             env["check_passed"] = *check_passed;
         }
-        return {true, sr.changed, env.dump(indent)};
+        return {true, sr.changed, dumpSafeJson(env, indent)};
     } catch (const std::exception& e) {
         json env = makeErrEnvelope(id, cmd, "internal_error", e.what(), "", getDocId(hooks),
                                    getDocRev(ctx, hooks), getPoseRev(ctx, hooks));
-        return {false, false, env.dump(indent)};
+        return {false, false, dumpSafeJson(env, indent)};
     } catch (...) {
         json env =
             makeErrEnvelope(id, cmd, "internal_error", "Unexpected error while executing request.",
                             "", getDocId(hooks), getDocRev(ctx, hooks), getPoseRev(ctx, hooks));
-        return {false, false, env.dump(indent)};
+        return {false, false, dumpSafeJson(env, indent)};
     }
 }
 

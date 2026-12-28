@@ -534,6 +534,151 @@ TEST_CASE(
         CHECK(focus_prep.views[0].cam.target.z > full_prep.views[0].cam.target.z);
     }
 
+    // Analytical cylinder framing: unit-radius cylinder rotated 11.25 deg about Z has diameter 2m.
+    {
+        auto cyl_robot = buildRobotChecked(R"(
+            <robot name="cyl_bot">
+                <link name="base_link">
+                    <visual>
+                        <origin xyz="0 0 0" rpy="0 0 0.19634954"/>
+                        <geometry><cylinder radius="1.0" length="1.0"/></geometry>
+                    </visual>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs args;
+        args.output = out_png;
+        args.view = "front";
+        args.projection = "ortho";
+        args.width = 128;
+        args.height = 128;
+        args.explicit_size = true;
+        args.ortho_height = 1.98F;
+        render::PreparedRender prep;
+        REQUIRE_FALSE(render::prepareRenderRequest(cyl_robot, args, prep).has_value());
+        CHECK(prep.views[0].framing.clipped);
+        CHECK(hasEdge(prep.views[0].framing.clipped_edges, "left"));
+        CHECK(hasEdge(prep.views[0].framing.clipped_edges, "right"));
+
+        args.ortho_height = 2.02F;
+        REQUIRE_FALSE(render::prepareRenderRequest(cyl_robot, args, prep).has_value());
+        CHECK_FALSE(prep.views[0].framing.clipped);
+    }
+
+    // Tight rotated-sphere framing: auto-framed span must match (1 - 2*margin) = 0.84, proving no
+    // sqrt(2) corner inflation; camera inside sphere sets clipped=true with
+    // has_screen_bounds=false.
+    {
+        auto sph_robot = buildRobotChecked(R"(
+            <robot name="sph_tight_bot">
+                <link name="base_link">
+                    <visual>
+                        <origin xyz="0 0 0" rpy="0.785398 0.785398 0.785398"/>
+                        <geometry><sphere radius="0.5"/></geometry>
+                    </visual>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs args;
+        args.output = out_png;
+        args.view = "iso";
+        args.projection = "ortho";
+        args.margin = 0.08F;
+        args.width = 128;
+        args.height = 128;
+        args.explicit_size = true;
+        render::PreparedRender prep;
+        REQUIRE_FALSE(render::prepareRenderRequest(sph_robot, args, prep).has_value());
+        CHECK(prep.views[0].framing.has_screen_bounds);
+        CHECK_FALSE(prep.views[0].framing.clipped);
+        CHECK((prep.views[0].framing.u_max - prep.views[0].framing.u_min) ==
+              doctest::Approx(0.84F).epsilon(1e-2));
+        CHECK((prep.views[0].framing.v_max - prep.views[0].framing.v_min) ==
+              doctest::Approx(0.84F).epsilon(1e-2));
+
+        // Camera at sphere center: clipped on near plane without misleading [0, 0] screen bounds.
+        agent::RenderSceneArgs inside;
+        inside.output = out_png;
+        inside.projection = "persp";
+        inside.eye = Vector3{0.0F, 0.0F, 0.0F};
+        inside.target = Vector3{1.0F, 0.0F, 0.0F};
+        inside.margin = 0.2F;
+        REQUIRE_FALSE(render::prepareRenderRequest(sph_robot, inside, prep).has_value());
+        CHECK(prep.views[0].framing.valid);
+        CHECK_FALSE(prep.views[0].framing.has_screen_bounds);
+        CHECK(prep.views[0].framing.clipped);
+        CHECK(hasEdge(prep.views[0].framing.clipped_edges, "near"));
+        REQUIRE_FALSE(prep.warnings.empty());
+        CHECK(prep.warnings[0].find("margin") != std::string::npos);
+    }
+
+    // Self-collision overlay includes highlighted collision geometry in framing, while a hidden
+    // missing collision mesh does not trigger visuals-only skipped-geometry warnings.
+    {
+        auto sc_robot = buildRobotChecked(R"(
+            <robot name="sc_frame_bot">
+                <link name="base_link">
+                    <visual><geometry><box size="0.2 0.2 0.2"/></geometry></visual>
+                    <collision><origin xyz="0 0 2.0"/><geometry><box size="0.4 0.4 0.4"/></geometry></collision>
+                </link>
+                <link name="mid"/>
+                <link name="tip">
+                    <visual><geometry><box size="0.2 0.2 0.2"/></geometry></visual>
+                    <collision><origin xyz="0 0 2.0"/><geometry><box size="0.4 0.4 0.4"/></geometry></collision>
+                </link>
+                <joint name="j1" type="fixed"><parent link="base_link"/><child link="mid"/></joint>
+                <joint name="j2" type="fixed"><parent link="mid"/><child link="tip"/></joint>
+            </robot>
+        )");
+        agent::RenderSceneArgs vis_only;
+        vis_only.output = out_png;
+        vis_only.projection = "ortho";
+        vis_only.overlays = std::vector<std::string>{"visuals"};
+        render::PreparedRender p_vis;
+        REQUIRE_FALSE(render::prepareRenderRequest(sc_robot, vis_only, p_vis).has_value());
+
+        agent::RenderSceneArgs with_sc = vis_only;
+        with_sc.overlays = std::vector<std::string>{"visuals", "self-collisions"};
+        render::PreparedRender p_sc;
+        REQUIRE_FALSE(render::prepareRenderRequest(sc_robot, with_sc, p_sc).has_value());
+        CHECK(p_sc.views[0].cam.target.z > p_vis.views[0].cam.target.z + 0.5F);
+        CHECK_FALSE(p_sc.views[0].framing.clipped);
+    }
+    {
+        auto hidden_col_miss = buildRobotChecked(R"(
+            <robot name="hidden_col_miss">
+                <link name="base_link">
+                    <visual><geometry><box size="0.4 0.4 0.4"/></geometry></visual>
+                    <collision><geometry><mesh filename="/nonexistent_v2_qa/hidden.stl"/></geometry></collision>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs args;
+        args.output = out_png;
+        args.overlays = std::vector<std::string>{"visuals"};
+        render::PreparedRender prep;
+        REQUIRE_FALSE(render::prepareRenderRequest(hidden_col_miss, args, prep).has_value());
+        CHECK(prep.skipped_bounds_geometries == 0);
+        CHECK(prep.warnings.empty());
+    }
+    // Overflowing aggregate bounds (-2e38 to +2e38) must be rejected cleanly before GPU render.
+    {
+        auto huge_bot = buildRobotChecked(R"(
+            <robot name="huge_bot">
+                <link name="base_link">
+                    <visual><origin xyz="-2e38 0 0"/><geometry><sphere radius="1.0"/></geometry></visual>
+                    <visual><origin xyz="2e38 0 0"/><geometry><sphere radius="1.0"/></geometry></visual>
+                </link>
+            </robot>
+        )");
+        agent::RenderSceneArgs args;
+        args.output = out_png;
+        render::PreparedRender prep;
+        const auto err = render::prepareRenderRequest(huge_bot, args, prep);
+        REQUIRE(err.has_value());
+        CHECK(err->error_code == "invalid_argument");
+    }
+
     {
         const std::vector<std::string> all_seven = {"iso",   "front", "back",  "left",
                                                     "right", "top",   "bottom"};

@@ -3,6 +3,7 @@
 #include <raylib.h>
 #include <raymath.h>
 #include <robot.h>
+#include <robot_ops_api.h>
 
 #include <algorithm>
 #include <array>
@@ -359,4 +360,155 @@ TEST_CASE("CloneSubtreeCommand: find/replace renaming, root origin override, and
     buf.redo();
     REQUIRE(root->children.size() == 2);
     CHECK(root->children[1]->joint.name == "rl_hip_j");
+
+    // Prospective overflow check: cloning under a [2e38, 0, 0] parent with root_origin [2e38, 0, 0]
+    // must be rejected without mutating the robot or advancing history.
+    {
+        auto ov_root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto ov_robot = std::make_shared<urdf::Robot>(ov_root);
+        urdf::Joint jx("jx", "base_link", "lx", "fixed");
+        jx.origin = urdf::Origin({2e38F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        auto jx_n = std::make_shared<urdf::JointNode>(jx, ov_root, nullptr);
+        auto lx_n = std::make_shared<urdf::LinkNode>(urdf::Link("lx"), jx_n);
+        jx_n->child = lx_n;
+        ov_root->children.push_back(jx_n);
+
+        urdf::Joint jy("jy", "lx", "ly", "fixed");
+        auto jy_n = std::make_shared<urdf::JointNode>(jy, lx_n, nullptr);
+        auto ly_n = std::make_shared<urdf::LinkNode>(urdf::Link("ly"), jy_n);
+        jy_n->child = ly_n;
+        lx_n->children.push_back(jy_n);
+        ov_robot->forwardKinematics();
+
+        CommandBuffer ov_hist;
+        ops::EditContext ov_ctx{ov_robot, &ov_hist, Shader{}};
+        urdf::CloneOptions bad_opts;
+        bad_opts.root_origin = urdf::Origin({2e38F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        const auto res = ops::cloneSubtree(ov_ctx, "ly", bad_opts);
+        CHECK_FALSE(res.ok);
+        CHECK(res.error.code == "invalid_argument");
+        CHECK(res.error.field == "origin");
+        CHECK(lx_n->children.size() == 1);
+        CHECK(ov_hist.revision() == 0);
+    }
+
+    // Redo overflow check: cloning succeeds at slide=0, undo removes it, moving slide to 2e38
+    // causes redo to reject cleanly without reattaching a non-finite subtree.
+    {
+        auto redo_root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto redo_robot = std::make_shared<urdf::Robot>(redo_root);
+        urdf::Joint slide("slide", "base_link", "lx", "prismatic");
+        slide.axis = urdf::Axis({1.0F, 0.0F, 0.0F});
+        slide.limit = urdf::Limit(0.0F, 3e38F, 10.0F, 1.0F);
+        auto slide_n = std::make_shared<urdf::JointNode>(slide, redo_root, nullptr);
+        auto lx_n = std::make_shared<urdf::LinkNode>(urdf::Link("lx"), slide_n);
+        slide_n->child = lx_n;
+        redo_root->children.push_back(slide_n);
+
+        urdf::Joint jy("jy", "lx", "ly", "fixed");
+        auto jy_n = std::make_shared<urdf::JointNode>(jy, lx_n, nullptr);
+        auto ly_n = std::make_shared<urdf::LinkNode>(urdf::Link("ly"), jy_n);
+        jy_n->child = ly_n;
+        lx_n->children.push_back(jy_n);
+        redo_robot->forwardKinematics();
+
+        CommandBuffer redo_hist;
+        ops::EditContext redo_ctx{redo_robot, &redo_hist, Shader{}};
+        urdf::CloneOptions redo_opts;
+        redo_opts.root_origin = urdf::Origin({2e38F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+        REQUIRE(ops::cloneSubtree(redo_ctx, "ly", redo_opts).ok);
+        REQUIRE(lx_n->children.size() == 2);
+        const uint64_t rev_after_clone = redo_hist.revision();
+
+        REQUIRE(ops::undoSteps(redo_ctx, 1).ok);
+        REQUIRE(lx_n->children.size() == 1);
+        const uint64_t rev_after_undo = redo_hist.revision();
+        CHECK(rev_after_undo > rev_after_clone);
+
+        REQUIRE(ops::applyPose(*redo_robot, {{"slide", 2e38F}}, false, true).ok);
+        const auto redo_res = ops::redoSteps(redo_ctx, 1);
+        CHECK_FALSE(redo_res.ok);
+        CHECK(lx_n->children.size() == 1);
+        CHECK(redo_hist.revision() == rev_after_undo);
+    }
+
+    // Reactivated dangling mimic overflow check: cloning 'source' recreates 'a_copy' at q=2e38,
+    // which reactivates ancestor mimic 'f' to 2e38 so ancestor + child overflows finite float.
+    {
+        auto m_root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto m_robot = std::make_shared<urdf::Robot>(m_root);
+        CommandBuffer m_hist;
+        ops::EditContext m_ctx{m_robot, &m_hist, Shader{}};
+
+        auto addPrismatic = [&](const std::string& parent, const std::string& jname,
+                                const std::string& child,
+                                std::optional<urdf::Mimic> mimic = std::nullopt) {
+            ops::AddJointSpec s;
+            s.parent_link = parent;
+            s.joint_name = jname;
+            s.child_link = child;
+            s.type = urdf::Joint::kPrismatic;
+            s.axis = urdf::Axis({1.0F, 0.0F, 0.0F});
+            s.limit = urdf::Limit(0.0F, 3e38F, 10.0F, 1.0F);
+            s.mimic = mimic;
+            REQUIRE(ops::addJoint(m_ctx, s).ok);
+        };
+        addPrismatic("base_link", "a_copy", "tmp_link");
+        addPrismatic("base_link", "f", "existing", urdf::Mimic{"a_copy", 1.0F, 0.0F});
+        addPrismatic("existing", "a", "source");
+        REQUIRE(ops::deleteJoint(m_ctx, "a_copy").ok);
+        REQUIRE(ops::applyPose(*m_robot, {{"a", 2e38F}}, false, true).ok);
+
+        const uint64_t rev_before = m_hist.revision();
+        const auto clone_res = ops::cloneSubtree(m_ctx, "source");
+        CHECK_FALSE(clone_res.ok);
+        CHECK(clone_res.error.code == "invalid_argument");
+        CHECK(m_hist.revision() == rev_before);
+        CHECK_FALSE(ops::findJointStrict(*m_robot, "a_copy").ok);
+    }
+
+    // Fixed intermediate mimic joint (a -> fixed mid -> prismatic f): prospective validation
+    // must follow non-articulated mimic intermediates identically to runtime FK on attach & redo.
+    {
+        auto f_root = std::make_shared<urdf::LinkNode>(urdf::Link("base_link"), nullptr);
+        auto f_robot = std::make_shared<urdf::Robot>(f_root);
+        CommandBuffer f_hist;
+        ops::EditContext f_ctx{f_robot, &f_hist, Shader{}};
+
+        auto addJ = [&](const std::string& parent, const std::string& jname,
+                        const std::string& child, urdf::Joint::Type type,
+                        std::optional<urdf::Mimic> mimic = std::nullopt) {
+            ops::AddJointSpec s;
+            s.parent_link = parent;
+            s.joint_name = jname;
+            s.child_link = child;
+            s.type = type;
+            if (type == urdf::Joint::kPrismatic) {
+                s.axis = urdf::Axis({1.0F, 0.0F, 0.0F});
+                s.limit = urdf::Limit(0.0F, 3e38F, 10.0F, 1.0F);
+            }
+            s.mimic = mimic;
+            REQUIRE(ops::addJoint(f_ctx, s).ok);
+        };
+        addJ("base_link", "a", "la", urdf::Joint::kPrismatic);
+        addJ("base_link", "mid", "lmid", urdf::Joint::kFixed, urdf::Mimic{"a", 1.0F, 0.0F});
+        addJ("base_link", "f", "lf", urdf::Joint::kPrismatic, urdf::Mimic{"mid", 1.0F, 0.0F});
+        addJ("lf", "child_j", "source", urdf::Joint::kFixed);
+
+        urdf::CloneOptions ov_opts;
+        ov_opts.root_origin = urdf::Origin({2e38F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F});
+
+        // Initial attach fails when a == 2e38 (so f == 2e38 via fixed mid).
+        REQUIRE(ops::applyPose(*f_robot, {{"a", 2e38F}}, false, true).ok);
+        CHECK_FALSE(ops::cloneSubtree(f_ctx, "source", ov_opts).ok);
+        CHECK_FALSE(ops::findLinkStrict(*f_robot, "source_copy").ok);
+
+        // Succeeds at a == 0, undo removes it, moving a -> 2e38 rejects redo cleanly.
+        REQUIRE(ops::applyPose(*f_robot, {{"a", 0.0F}}, false, true).ok);
+        REQUIRE(ops::cloneSubtree(f_ctx, "source", ov_opts).ok);
+        REQUIRE(ops::undoSteps(f_ctx, 1).ok);
+        REQUIRE(ops::applyPose(*f_robot, {{"a", 2e38F}}, false, true).ok);
+        CHECK_FALSE(ops::redoSteps(f_ctx, 1).ok);
+        CHECK_FALSE(ops::findLinkStrict(*f_robot, "source_copy").ok);
+    }
 }

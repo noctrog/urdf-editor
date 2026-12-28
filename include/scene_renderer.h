@@ -139,17 +139,19 @@ void renderScene(const urdf::RobotPtr& robot, Shader lighting_shader,
                  const SceneRenderParams& params,
                  const std::function<void()>& extra_3d_overlays = nullptr);
 
-// Projected 8-corner AABB viewport framing diagnostics (normalized [0,1]x[0,1], origin top-left).
+// Projected per-geometry viewport framing diagnostics (normalized [0,1]x[0,1], origin top-left).
 struct FramingReport {
-    // True if at least one AABB corner was evaluated against the camera frustum.
+    // True if at least one geometry sample was evaluated against the camera frustum.
     bool valid = false;
+    // True if at least one geometry sample projected onto the image plane (u/v bounds are valid).
+    bool has_screen_bounds = false;
     // Minimum projected horizontal and vertical coordinates (top-left of screen-space bounds).
     float u_min = 0.0F;
     float v_min = 0.0F;
     // Maximum projected horizontal and vertical coordinates (bottom-right of screen-space bounds).
     float u_max = 0.0F;
     float v_max = 0.0F;
-    // True if any AABB corner falls outside the viewport or beyond the near/far clip planes.
+    // True if any geometry sample falls outside the viewport or beyond the near/far clip planes.
     bool clipped = false;
     // Names of clipped boundaries ("left", "right", "top", "bottom", "near", "far").
     std::vector<std::string> clipped_edges;
@@ -164,7 +166,7 @@ struct PreparedView {
     std::string name;
     // Destination PNG file path for this view (or the shared contact sheet path).
     std::string output;
-    // Configured raylib camera positioned to frame the target bounds.
+    // Configured raylib camera positioned to frame the target geometry samples.
     Camera cam{};
     // Near and far depth clip planes in meters applied during offscreen capture.
     double near_clip = 0.01;
@@ -173,7 +175,7 @@ struct PreparedView {
     FramingReport framing;
     // Unit direction from target toward camera (used for shared-scale ortho standoffs).
     Vector3 dir{};
-    // Half-extent of the target AABB along the view direction, in meters.
+    // Half-extent of the framed geometry samples along the view direction, in meters.
     float half_d = 0.0F;
 };
 
