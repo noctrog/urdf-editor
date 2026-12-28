@@ -724,10 +724,12 @@ OpResult<PoseApplyResult> applyPose(urdf::Robot& robot, const std::map<std::stri
         }
         if (!result.mimic_driven.empty()) {
             const std::string& name = result.mimic_driven.front();
-            auto it = joints_by_name.find(name);
-            const std::string leader = (it != joints_by_name.end() && it->second->joint.mimic)
-                                           ? it->second->joint.mimic->joint
-                                           : "";
+            std::string leader;
+            if (auto it = joints_by_name.find(name); it != joints_by_name.end()) {
+                if (const auto& mimic = it->second->joint.mimic) {
+                    leader = mimic->joint;
+                }
+            }
             const std::string msg =
                 leader.empty()
                     ? fmt::format("Joint '{}' is mimic-driven and cannot be set directly.", name)
