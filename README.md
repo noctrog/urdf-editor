@@ -8,16 +8,15 @@
 [![License](https://img.shields.io/github/license/noctrog/urdf-editor)](LICENSE)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
 
-This is a WYSIWYG editor that allows you to create, modify and
-visualize robots defined with [URDF](http://wiki.ros.org/urdf). The main goal of
-this project is to create an editor that does not depend on the ROS software
-stack and is platform agnostic, you only need a C++17 compiler.
+A cross-platform WYSIWYG [URDF](http://wiki.ros.org/urdf) editor for creating, modifying, validating, and visualizing robots **by hand or with agents** — with zero ROS dependencies. Works as a native desktop GUI (macOS, Linux, Windows), a headless JSON CLI with offscreen PNG rendering, or a live IPC-controlled GUI session via `--agent-bridge`.
 
 ![Editor screenshot](./resources/screenshot.png)
 
 # Features
 
 - Create new robots or load existing URDF / `.xacro` files (File dialog, drag-and-drop, or Open Recent; `.xacro` expands via the optional `xacro` CLI with `<xacro:arg>` overrides and saves safely as `.urdf`)
+- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `add-compound` for `capsule`/`rounded_box`/`tapered_cylinder`/`label`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `render` with studio lighting, ground shadows, and multi-view contact sheets, `batch`, `export-urdf`) for scripts, CI, and agents
+- Opt-in Live Agent Bridge (`--headless` for hidden background sessions, or `--agent-bridge` / `Tools -> Enable Agent Bridge` for a visible GUI) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs, plus a bundled `SKILL.md` (`urdf-editor skill install`)
 - Reload from disk (`Ctrl/Cmd+R`) and optional **Auto-Reload on Change** (preserves camera, joint poses, and selection while iterating on `.urdf` / `.xacro` files externally)
 - Interactive robot tree with drag-and-drop to reparent joints, right-click context menu (`Create Joint`, `Duplicate`, `Mirror Subtree...`, `Delete`), subtree duplication, and Mirror Subtree across X/Y/Z with automatic naming (`left`↔`right`, etc.)
 - 3D gizmo with optional grid/angle snapping (`Ctrl` or `View -> Gizmo Snap`) to position links and joints
@@ -29,8 +28,6 @@ stack and is platform agnostic, you only need a C++17 compiler.
 - Edit link properties: inertial (auto-compute inertia & CoM from primitive or mesh collision/visual), visual (one-click Copy to Collision or Fit Bounding Box/Cylinder/Sphere), collision
 - Multiple visuals and collisions per link
 - Geometry types: box, cylinder, sphere, mesh (`.dae`, `.stl`, `.obj`) preserving mesh-embedded `.dae`/`.obj` colors & textures when no URDF `<material>` overrides them
-- Headless JSON CLI (`validate`, `stats`, `self-collision`, `tree`, `add-joint`, `update-link`, `update-joint`, `add-compound` for `capsule`/`rounded_box`/`tapered_cylinder`/`label`, `mirror-subtree`, `compute-inertia`, `fit-collision`, `render` with studio lighting, ground shadows, and multi-view contact sheets, `batch`, `export-urdf`) for scripts, CI, and agents
-- Opt-in Live Agent Bridge (`--headless` for hidden background sessions, or `--agent-bridge` / `Tools -> Enable Agent Bridge` for a visible GUI) over local IPC for inspecting, editing (with undo/redo), and rendering offscreen PNGs, plus a bundled `SKILL.md` (`urdf-editor skill install`)
 - Full undo/redo for all operations
 - Save to URDF with built-in validation
 
@@ -91,6 +88,20 @@ cmake -B build -S .
 cmake --build build --config Release --parallel
 .\build\Release\urdf-editor.exe
 ```
+
+# Use with Agents
+
+`urdf-editor` ships with a bundled `SKILL.md` so any agent (Codex, Claude Code, Antigravity, etc.) can build, edit, validate, self-collision check, and visually inspect robots on its own:
+
+1. **Install the skill** into `~/.agents/skills/urdf-editor/`:
+   ```bash
+   ./urdf-editor skill install
+   ```
+2. **Design headlessly or watch it live:**
+   - **Headless (no window):** ask your agent to create or modify a robot from a prompt or reference image — it uses the headless CLI (`batch`, `add-compound`, `mirror-subtree`, `compute-inertia`, `validate --strict`, `self-collision --require-full-coverage`) and offscreen `render` contact sheets to inspect its own work.
+   - **Live GUI:** launch `./urdf-editor --agent-bridge` and let your agent pilot the open desktop window in real time over local IPC (with full undo/redo).
+
+See [Headless CLI & Live Agent Bridge](#headless-cli--live-agent-bridge) below for command examples.
 
 # Usage
 
